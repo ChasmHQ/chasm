@@ -37,6 +37,8 @@ pub type BuildInfo = std::sync::Arc<dyn Fn() -> anyhow::Result<Value> + Send + S
 pub struct Config {
     pub workspace: PathBuf,
     pub python: PathBuf,
+    /// `None` uses the existing Python worker; `Some` selects a trusted native payload.
+    pub native_worker: Option<PathBuf>,
     pub service_dir: PathBuf,
     pub example: PathBuf,
     pub port: u16,
@@ -47,6 +49,9 @@ pub struct Config {
     pub(crate) reason: Option<String>,
     #[cfg(test)]
     pub(crate) worker_script: Option<PathBuf>,
+    /// Override the child PATH only in tests that prove native operation without Python.
+    #[cfg(test)]
+    pub(crate) worker_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -63,9 +68,13 @@ impl Config {
             .map(|exe| service_dir(&exe, checkout, profile))
             .unwrap_or_else(|_| checkout.join("debugger"));
         let default_python = service_dir.join(WORKER_PYTHON);
+        let explicit_python = python.is_some();
         let python = python
             .or_else(|| std::env::var_os("CHASM_DEBUGGER_PYTHON").map(PathBuf::from))
             .unwrap_or(default_python);
+        // Never silently fall back to Python: even a path-resolution failure stays in
+        // native mode and is reported as an unavailable native payload.
+        let native_worker = if explicit_python { None } else { Some(crate::native_payload::worker().unwrap_or_default()) };
         let mut reason = None;
         let providers: BTreeMap<String, String> = match std::env::var("CHASM_DEBUGGER_PROVIDERS") {
             Ok(raw) => match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
@@ -120,6 +129,7 @@ impl Config {
         Self {
             workspace,
             python,
+            native_worker,
             example: example
                 .unwrap_or_else(|| service_dir.join("examples/mainnet/synthetic-replay.json")),
             service_dir,
@@ -131,6 +141,8 @@ impl Config {
             reason,
             #[cfg(test)]
             worker_script: None,
+            #[cfg(test)]
+            worker_path: None,
         }
     }
 }

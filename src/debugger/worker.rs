@@ -128,22 +128,32 @@ pub(super) struct Worker {
 
 impl Worker {
     pub fn spawn(config: &Config, provider_env: Option<&str>) -> Result<Arc<Self>, GatewayError> {
-        // Resolve relative overrides before changing the child's working directory,
-        // but keep the venv's interpreter symlink: Python finds pyvenv.cfg beside it.
-        let python = std::path::absolute(&config.python).map_err(|_| GatewayError::unavailable())?;
-        if !python.is_file() {
-            return Err(GatewayError::unavailable());
-        }
-        let mut command = Command::new(python);
-        command.arg("-I").arg("-u");
-        #[cfg(test)]
-        if let Some(script) = &config.worker_script {
-            command.arg(script);
+        // Both backends use the same bounded JSONL transport and process containment.
+        // Native is an explicit selection; never silently fall back to Python.
+        let mut command = if let Some(path) = &config.native_worker {
+            let native = std::path::absolute(path).map_err(|_| GatewayError::worker("Invalid native debugger payload path."))?;
+            if !native.is_file() {
+                return Err(GatewayError::worker("The bundled native debugger worker is unavailable; build or install the native payload."));
+            }
+            Command::new(native)
         } else {
+            // Keep the venv's interpreter symlink: Python finds pyvenv.cfg beside it.
+            let python = std::path::absolute(&config.python).map_err(|_| GatewayError::unavailable())?;
+            if !python.is_file() {
+                return Err(GatewayError::unavailable());
+            }
+            let mut command = Command::new(python);
+            command.arg("-I").arg("-u");
+            #[cfg(test)]
+            if let Some(script) = &config.worker_script {
+                command.arg(script);
+            } else {
+                command.arg("-m").arg("chasm_debugger.web_service");
+            }
+            #[cfg(not(test))]
             command.arg("-m").arg("chasm_debugger.web_service");
-        }
-        #[cfg(not(test))]
-        command.arg("-m").arg("chasm_debugger.web_service");
+            command
+        };
         // Never import Python modules from an uploaded resource or analyzed project.
         command
             .current_dir(&config.service_dir)
@@ -171,6 +181,10 @@ impl Worker {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
+        }
+        #[cfg(test)]
+        if let Some(path) = &config.worker_path {
+            command.env("PATH", path);
         }
         // Only the selected server-configured provider alias gets a credential.
         let mut secrets = Vec::new();
@@ -200,7 +214,13 @@ impl Worker {
         // piped stdio is unaffected, so the JSONL driver still works the same.
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        let mut child = command.spawn().map_err(|_| GatewayError::unavailable())?;
+        let mut child = command.spawn().map_err(|_| {
+            if config.native_worker.is_some() {
+                GatewayError::worker("Could not start the bundled native debugger worker.")
+            } else {
+                GatewayError::unavailable()
+            }
+        })?;
         #[cfg(windows)]
         let job = match WindowsJob::attach(&child) {
             Ok(job) => job,

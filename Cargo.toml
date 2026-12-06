@@ -7,6 +7,16 @@ edition = "2021"
 name = "chasm"
 path = "src/main.rs"
 
+# A separate executable for local validation, so tests do not overwrite the desktop
+# binary currently installed or running on the developer's machine.
+[[bin]]
+name = "chasm-desktop-stage"
+path = "src/main.rs"
+required-features = ["staging"]
+
+[features]
+staging = []
+
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }

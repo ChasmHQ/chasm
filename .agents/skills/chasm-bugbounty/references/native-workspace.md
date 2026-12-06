@@ -1,12 +1,12 @@
 # Native workspace reference
 
-Source baseline: native `UI` commit `505553b` (2026-11-22). Use the running `app.catalog`, `/api/v1/schema` and MCP `tools/list` for discovery. The November 13 schema snapshot, where installed, predates these features.
+Source baseline: native Chasm workspace with the Rust debugger integration; the bundled debugger's source revision is recorded in `native-debugger/SOURCE.md`. A checkout or binary may differ, so use the running `app.catalog`, `/api/v1/schema` and MCP `tools/list` for discovery. The November 13 schema snapshot, where installed, predates these features.
 
 ## Identify the app and engine
 
 In PowerShell, `(Get-Command chasm -CommandType Application).Source` gives the executable on PATH. Compare its SHA-256 with the build under test; `chasm --help` confirms the CLI, not a particular revision. If PATH points at `target\release`, `cargo build` without `--release` will not update it. The debug-only `--control-token-file` belongs to the disposable live-test harness, not release pairing.
 
-The native transaction debugger traces calls and mined transactions on the workspace node and saves traces under `.chasm/traces/`. The lighter Contracts response trace is not the opcode debugger. The offline REVM engine under `debugger/` in the same repo is still a separate local process for captures and trusted Foundry tests. No adjacent checkout is required. A saved trace is not an offline capture (`.chasm/captures/`); a test without a replay baseline has no replay capture to export.
+The native transaction debugger traces calls and mined transactions on the workspace node and saves traces under `.chasm/traces/`. The lighter Contracts response trace is not the opcode debugger. The offline/Foundry debugger defaults to a separate Rust worker built from `native-debugger/`; `debugger/` retains the fixtures and optional Python legacy worker. `chasm cli` uses the same native debugger source but does not attach to the GUI's live session. No adjacent checkout is required. A saved trace is not an offline capture (`.chasm/captures/`); a test without a replay baseline has no replay capture to export. Recorded-trace backward navigation does not mean REVM executed backwards, and synthetic replay passing is not historical-chain proof.
 
 ## Read-only triage
 

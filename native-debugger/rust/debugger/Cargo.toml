@@ -1,0 +1,42 @@
+[package]
+name = "chasm-revm-debugger"
+description = "Native session, commands and terminal frontend for the chasm debugger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "chasm_debugger"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chasm-native"
+path = "src/bin/chasm-native.rs"
+
+[[bin]]
+name = "chasm-native-worker"
+path = "src/bin/chasm-native-worker.rs"
+
+[[bin]]
+name = "chasm-native-mcp"
+path = "src/bin/chasm-native-mcp.rs"
+
+[dependencies]
+chasm-revm-core.workspace = true
+crossterm = "0.29.0"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+hmac = "0.12"
+k256 = { version = "0.13", features = ["ecdsa"] }
+num-bigint = "0.4"
+ratatui = "0.30.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+revm.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+flate2 = "1"
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_System_Com"] }

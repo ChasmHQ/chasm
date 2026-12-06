@@ -22,8 +22,10 @@ done
 [[ $prefix == /* ]] || die '--prefix must be an absolute path.'
 bin=${prefix%/}/bin/chasm
 worker=${prefix%/}/share/chasm/debugger
+native_worker=${prefix%/}/share/chasm/native-debugger
 $worker_only || printf 'Binary: %s\n' "$bin"
 printf 'Managed worker: %s\n' "$worker"
+printf 'Managed native debugger: %s\n' "$native_worker"
 $dry_run && exit 0
 
 if [[ -e $worker || -L $worker ]]; then
@@ -37,6 +39,16 @@ if [[ -e $worker || -L $worker ]]; then
     fi
 else
     printf 'No worker installed at this prefix.\n'
+fi
+if [[ -e $native_worker || -L $native_worker ]]; then
+    marker=$native_worker/.chasm-installed
+    if [[ ! -L $native_worker && -d $native_worker && ! -L $marker && -f $marker && $(<"$marker") == chasm-native-debugger-v1 ]]; then
+        rm -rf "$native_worker"
+        printf 'Removed the native debugger.\n'
+    else
+        printf 'Left unrecognized directory or link untouched: %s\n' "$native_worker" >&2
+        if $worker_only; then exit 1; fi
+    fi
 fi
 if ! $worker_only; then
     [[ -f $bin && ! -L $bin ]] || die "No regular Chasm binary at $bin. For a checkout install, pass its --prefix."

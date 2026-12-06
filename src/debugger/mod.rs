@@ -211,6 +211,9 @@ impl Manager {
             self.probe_timed_out.store(timed_out, std::sync::atomic::Ordering::SeqCst);
         }
         match self.availability() {
+            Some(reason) if self.config.native_worker.is_some() => Err(GatewayError::new(
+                StatusCode::SERVICE_UNAVAILABLE, "unavailable", &reason,
+            )),
             Some(_) => Err(GatewayError::unavailable()),
             None => Ok(()),
         }
@@ -567,6 +570,7 @@ async fn capabilities(
     }
     Json(
         json!({"available":manager.availability().is_none(), "protocol":PROTOCOL, "providers":providers,
+        "backend":if manager.config.native_worker.is_some() { "native" } else { "python" },
         "modes":["offline","replay","fork","foundry"], "reason":manager.availability(), "csrfToken":csrf, "examples":examples}),
     )
 }

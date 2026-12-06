@@ -32,6 +32,14 @@ A screenshot is refused while the AI access panel, a pairing token or an approva
 
 A native callback acknowledgement (`effect: "native"`) means the callback ran, not that its work succeeded. Read the matching view or notice for the outcome. Send and Simulate instead return a job reference when they start; follow that job rather than waiting for a global busy flag.
 
+The offline/Foundry GUI debugger defaults to the bundled Rust worker; the Python worker
+is a legacy option selected explicitly at desktop startup. The terminal `chasm cli` uses
+the same native debugger source but opens a separate session: it does not attach to the
+GUI session or inherit its breakpoints/state. The recorded node trace is a separate,
+read-only mode; reverse navigation does not mean the REVM worker ran backwards. Check
+`debugger.state`, mode, capabilities and session identity before interpreting a result.
+The CLI is not an AI-control or approval-bypass interface.
+
 ### Local testing
 
 Debug builds accept `--control-token-file <path>`: Chasm enables access at startup, pairs one Full client and writes the endpoint and token (one per line) to that file, then deletes it on exit. Release builds do not have the flag.

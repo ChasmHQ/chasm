@@ -19,11 +19,19 @@ and the file watcher were removed. The only HTTP servers are:
 Prerequisites: Rust, Foundry (`anvil`, `cast`, `forge`) in PATH, and Git (to install Solidity libraries).
 
 ```bash
-cargo build              # debug build
+# Build the native debugger payload for the same profile as the desktop.
+(cd native-debugger && cargo build -p chasm-revm-debugger --bins --locked)
+cargo build              # debug desktop build
 cargo run -- ./contracts # open a workspace folder
 cargo test               # Rust test suite; does not run the Python live desktop flows
-cargo build --release    # target/release/chasm.exe; PATH points here on the dev machine
+cargo build --release    # build the desktop release; build the payload with --release too
 ```
+
+`chasm` opens the GUI; `chasm cli ...` launches the bundled Rust terminal debugger before
+Windows detaches the GUI console. The debugger worker defaults to Rust. The old Python
+worker is selected only by `--debugger-legacy-python` or `--debugger-python PATH`; a
+missing native payload is an error, not an implicit Python fallback. A `.py` driver still
+needs Python. Tests/fixtures that use Python do not make it a native-runtime dependency.
 
 **Memory:**
 - The generated Slint code for `ui-slint/main.slint` is one very large module.
@@ -37,8 +45,8 @@ A running `chasm.exe` locks `target/debug/chasm.exe`; close it before building.
 
 ```
 src/
-  main.rs            CLI (path, --debugger-python, --debugger-example,
-                     --control-token-file in debug builds)
+  main.rs            GUI launcher and `cli` routing; debugger backend selection
+  native_payload.rs  trusted paths for the bundled native CLI and worker
   anvil.rs           Anvil process: local or fork, contained in a Windows job
   compiler.rs        foundry-compilers wrapper; storage layout; locked solc
   config.rs          .chasm/chasm.toml: remappings, [compiler], [network]
@@ -46,10 +54,17 @@ src/
   desktop/           the application (state, services, native views)
 ui-slint/            Slint UI, one file per area (main, contract, trace, …)
 contracts/           sample workspace (Bank.sol)
-debugger/            offline engine: REVM Cargo workspace (rust/), Python worker (src/), fixtures and tests
+native-debugger/     Rust debugger workspace, native CLI/worker, separate Cargo lockfile
+debugger/            legacy Python worker and REVM bridge, offline fixtures and tests
 ```
 
-For offline-engine development, run `uv sync --project debugger --locked` from the repository root before running the gateway tests. Keep the JSONL protocol, process isolation and offline fixtures working when moving individual worker features to Rust. The desktop and REVM still have separate Cargo lockfiles.
+The desktop and native debugger have separate Cargo lockfiles. The native worker and
+terminal debugger use the same `native-debugger/` source, but GUI and CLI sessions are
+independent. Recorded node traces remain read-only and retain their own reverse-navigation
+semantics; they are not evidence that REVM can execute backwards. Keep the JSONL
+protocol, process isolation, existing fixtures and explicit legacy Python path working.
+The Python environment (`uv sync --project debugger --locked`) is needed only for legacy
+worker/oracle tests, not to run the native worker.
 
 ### `src/desktop`, by area
 

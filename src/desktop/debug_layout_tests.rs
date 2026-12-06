@@ -12,6 +12,32 @@ fn debugger_panes_keep_session_and_fields_at_minimum_and_normal_viewports() {
     .unwrap();
     let ui = MainWindow::new().unwrap();
     ui.show().unwrap();
+    // The worker debugger uses the same stepping keys as the terminal TUI. Capture
+    // these callbacks before wiring the real controller; no session or node is needed.
+    let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let captured = actions.clone();
+    ui.global::<DebugLogic>().on_navigate(move |action| captured.borrow_mut().push(action.to_string()));
+    let captured = actions.clone();
+    ui.global::<DebugLogic>().on_breakpoint_here(move || captured.borrow_mut().push("breakpoint".into()));
+    ui.global::<AppData>().set_activity(4);
+    ui.global::<AppData>().set_debugger_mode(1);
+    ui.global::<DebugData>().set_can_command(true);
+    ui.global::<DebugData>().set_source_available(true);
+    ui.global::<DebugData>().set_breakpoint_here("Fixture.sol:2".into());
+    // Give the workspace scope focus, as in an open workspace.
+    ui.invoke_focus_workspace_shortcuts();
+    for key in [slint::platform::Key::F5, slint::platform::Key::F6, slint::platform::Key::F7,
+        slint::platform::Key::F8, slint::platform::Key::F9, slint::platform::Key::F10] {
+        ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
+        ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: key.into() });
+    }
+    assert_eq!(*actions.borrow(), ["continue", "finish", "step_line", "next_line", "breakpoint", "step_opcode"]);
+    // In recorded-trace mode, these events must not be routed to the live worker.
+    actions.borrow_mut().clear();
+    ui.global::<AppData>().set_debugger_mode(0);
+    ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: slint::platform::Key::F7.into() });
+    ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: slint::platform::Key::F7.into() });
+    assert!(actions.borrow().is_empty());
     let root = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

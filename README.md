@@ -118,8 +118,9 @@ Uninstall with `uninstall.sh` / `uninstall.ps1` from the same location.
 ### Build from source
 
 ```bash
-git clone -b UI https://github.com/ChasmHQ/chasm
+git clone -b native-ui https://github.com/ChasmHQ/chasm
 cd chasm
+(cd native-debugger && cargo build --release -p chasm-revm-debugger --bins --locked)
 cargo build --release -j 6
 ./target/release/chasm ./contracts
 ```
@@ -133,7 +134,41 @@ Verify in PowerShell before opening a project:
 chasm --help                                        # Chasm desktop workbench for Solidity contracts
 ```
 
-The desktop and the [offline engine](debugger/) live in this checkout. Native transaction tracing does not need Python. For **Captures and Foundry tests**, install [uv](https://docs.astral.sh/uv/) and run `uv sync --project debugger --locked` from the repository root. This builds the REVM extension and creates `debugger/.venv`; start Chasm as usual, with no second checkout or service to launch. The worker still runs in a separate local process.
+The desktop and the native debugger live in this checkout. Native transaction tracing,
+**Captures and Foundry tests**, and `chasm cli` use Rust without a Python runtime. Build
+the `native-debugger/` workspace before starting the desktop. The debugger runs in a
+separate local process through the same gateway/session controller; if the native payload
+is missing or fails, Chasm reports the error and does not silently switch to Python.
+
+The old Python worker remains an explicit compatibility option: `--debugger-python PATH`
+selects a particular interpreter; `--debugger-legacy-python` selects
+`CHASM_DEBUGGER_PYTHON` or the worker directory's `.venv`. It is not required for native
+sessions. The original Python frontend remains available for regression comparison.
+
+For terminal debugging, the same native backend is available through `chasm cli`:
+
+```text
+chasm cli run --no-install --no-cache tests/Token.t.sol
+chasm cli run --console --no-install --no-cache tests/Token.t.sol
+```
+
+The first opens the coloured fullscreen TUI; `--console` is line-oriented. Options go
+before the test file. `cli` is reserved for this launcher; to open a workspace literally
+named `cli` in the GUI, pass `./cli` (or its absolute path). Build `chasm-native` and
+`chasm-native-worker` in the matching `native-debugger/target/<profile>/` directory
+before using the checkout launcher. For example, to build only the native payload offline:
+
+```text
+cd native-debugger
+cargo build -p chasm-revm-debugger --bins --offline
+cd ..
+```
+
+For local validation without replacing a running desktop executable, the opt-in
+`chasm-desktop-stage` target uses the same entrypoint (`--features staging --bin
+chasm-desktop-stage`). The GUI and CLI open independent sessions; the recorded node-trace
+viewer remains read-only and supports backward navigation. Python `.py` drivers still
+require an interpreter.
 
 To install the checkout build outside the repository, build `target/release/chasm` (or `chasm.exe`) first, then run **one** of these from the checkout root:
 
@@ -142,7 +177,20 @@ To install the checkout build outside the repository, build `target/release/chas
 | Windows (PowerShell) | `.\install.ps1 -WithDebugger` | `.\install.ps1 -NativeOnly` |
 | Linux / macOS | `bash install.sh --with-debugger` | `bash install.sh --native-only` |
 
-Full installation builds a locked REVM wheel and installs it with the examples and a private Python environment, so the installed app does not need the checkout at runtime. It requires uv, Rust 1.91+ and a native build toolchain. Windows installs under `%LOCALAPPDATA%\Chasm` (`-NoPath` leaves PATH unchanged); Unix defaults to `~/.local` and accepts `--prefix /absolute/path`. Use `-DryRun` or `--dry-run` to preview. The no-argument download scripts above still fetch the older published release.
+`-WithDebugger` / `--with-debugger` copies the locally built Rust debugger and the
+offline fixtures; it does not require Python or uv. Build the `native-debugger` workspace
+in release mode as well as the desktop first. `-NativeOnly -WithNativeDebugger` /
+`--native-only --with-native-debugger` remains an equivalent explicit native choice;
+`-NativeOnly` / `--native-only` without it installs only the desktop.
+
+To install the optional Python compatibility worker too, add
+`-WithLegacyPythonDebugger` / `--with-legacy-python-debugger` to `-WithDebugger` /
+`--with-debugger`; this legacy option needs uv, Python 3.12 and a native build toolchain,
+and may download its dependencies. Existing payload directories are not replaced.
+Windows installs under `%LOCALAPPDATA%\Chasm` (`-NoPath` leaves PATH unchanged); Unix
+defaults to `~/.local` and accepts `--prefix /absolute/path`. Use `-DryRun` or
+`--dry-run` to preview. The no-argument download scripts still fetch the older published
+release. Development builds need no installation or PATH modification.
 
 There is no Node.js step: the UI is compiled from `ui-slint/`. A debug build
 of the large generated UI needs several GB of memory; see

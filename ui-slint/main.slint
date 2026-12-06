@@ -903,6 +903,9 @@ export component MainWindow inherits Window {
     changed width => { PanelLogic.viewport-changed(); }
     init => { Palette.color-scheme = ColorScheme.dark; }
 
+    // Allow the shell and its tests to give keyboard shortcuts a known focus target.
+    public function focus-workspace-shortcuts() { app-scope.focus(); }
+
     app-scope := FocusScope {
         visible: !root.panel-host;
         enabled: !root.panel-host && !PanelData.blocked && AppData.workspace-ready && !AutomationData.visible && AutomationData.approval-id == "";
@@ -966,15 +969,15 @@ export component MainWindow inherits Window {
                 if event.text == "\\" { Logic.toggle-sidebar(); return accept; }
                 if event.text == "/" || event.text == "?" { Logic.toggle-menu(5); return accept; }
             }
-            // Debugger keys follow the usual IDE layout. They only act while a
-            // paused session accepts commands, so they never type into fields.
-            if AppData.activity == 4 && DebugData.can-command && !event.modifiers.control && !event.modifiers.alt {
+            // The offline debugger uses the same stepping keys as the terminal TUI.
+            // They only act while a paused session accepts commands.
+            if AppData.activity == 4 && AppData.debugger-mode == 1 && DebugData.can-command && !event.modifiers.control && !event.modifiers.alt {
                 if event.text == Key.F5 && !event.modifiers.shift { DebugLogic.navigate("continue"); return accept; }
-                if event.text == Key.F11 && event.modifiers.shift { DebugLogic.navigate("finish"); return accept; }
-                if event.text == Key.F11 && DebugData.source-available { DebugLogic.navigate("step_line"); return accept; }
-                if event.text == Key.F10 && DebugData.source-available { DebugLogic.navigate("next_line"); return accept; }
-                if event.text == Key.F7 { DebugLogic.navigate("step_opcode"); return accept; }
-                if event.text == Key.F9 && DebugData.breakpoint-here != "" { DebugLogic.breakpoint-here(); return accept; }
+                if event.text == Key.F6 && !event.modifiers.shift { DebugLogic.navigate("finish"); return accept; }
+                if event.text == Key.F7 && !event.modifiers.shift && DebugData.source-available { DebugLogic.navigate("step_line"); return accept; }
+                if event.text == Key.F8 && !event.modifiers.shift && DebugData.source-available { DebugLogic.navigate("next_line"); return accept; }
+                if event.text == Key.F10 && !event.modifiers.shift { DebugLogic.navigate("step_opcode"); return accept; }
+                if event.text == Key.F9 && !event.modifiers.shift && DebugData.breakpoint-here != "" { DebugLogic.breakpoint-here(); return accept; }
             }
             return reject;
         }

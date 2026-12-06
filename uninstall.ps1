@@ -5,8 +5,10 @@ $ErrorActionPreference = 'Stop'
 $installDir = Join-Path $env:LOCALAPPDATA 'Chasm'
 $binary = Join-Path $installDir 'chasm.exe'
 $worker = Join-Path $installDir 'debugger'
+$nativeWorker = Join-Path $installDir 'native-debugger'
 if (-not $WorkerOnly) { Write-Host "Binary: $binary" }
 Write-Host "Managed worker: $worker"
+Write-Host "Managed native debugger: $nativeWorker"
 if ($DryRun) { return }
 
 # Windows PowerShell 5.1 can follow nested junctions during recursive removal.
@@ -37,6 +39,21 @@ if ($workerItem) {
         Write-Host 'Removed the worker.'
     } elseif ($WorkerOnly) { throw "Not an installer-managed worker: $worker" }
     else { Write-Warning "Left unrecognized directory or link untouched: $worker" }
+}
+$nativeItem = Get-Item -LiteralPath $nativeWorker -Force -ErrorAction SilentlyContinue
+if ($nativeItem) {
+    $markerPath = Join-Path $nativeWorker '.chasm-installed'
+    $managed = $nativeItem.PSIsContainer -and -not ($nativeItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    if ($managed) {
+        $marker = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        $managed = $marker -and -not $marker.PSIsContainer -and -not ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $marker.Length -gt 0 -and $marker.Length -lt 64 -and (Get-Content -LiteralPath $markerPath -Raw).Trim() -ceq 'chasm-native-debugger-v1'
+    }
+    if ($managed) {
+        Remove-WorkerTree $nativeWorker
+        Write-Host 'Removed the native debugger.'
+    } elseif ($WorkerOnly) { throw "Not an installer-managed native debugger: $nativeWorker" }
+    else { Write-Warning "Left unrecognized directory or link untouched: $nativeWorker" }
 }
 if ($WorkerOnly) { return }
 

@@ -547,7 +547,7 @@ async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
         anchor_hash,
         execution_chain_id,
     };
-    let mut debugger_config = debugger::Config::new(root.clone(), cli.debugger_python, None, cli.debugger_example);
+    let mut debugger_config = cli.debugger_config(root.clone())?;
     let build_root = root.clone();
     let build_remappings = remappings.clone();
     debugger_config.build_info = Some(Arc::new(move || {

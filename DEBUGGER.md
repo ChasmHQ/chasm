@@ -210,7 +210,37 @@ AI clients with the `debug` scope use the same commands:
 ## Offline engine
 
 *Captures and Foundry tests* in the Debugger sidebar opens the separate sevm
-engine. It replays capture files and runs trusted Foundry tests. A binary in its Cargo build profile looks for the worker in the build checkout's `debugger/`. An installed binary looks in `debugger/` beside the executable on Windows or `<prefix>/share/chasm/debugger/` on Unix. It does not search the open Solidity project or a neighboring checkout. Interpreter precedence is `--debugger-python`, then `CHASM_DEBUGGER_PYTHON`, then the worker directory's `.venv` interpreter. If only the worker is missing, use native tracing or install the worker as described in [the README](README.md#build-from-source).
+engine. It replays capture files and runs trusted Foundry tests. By default the gateway
+uses the bundled Rust worker through `chasm-web-debugger/1`; if it is missing or fails,
+Chasm reports that error and does not silently switch back to Python. `--debugger-native`
+remains an explicit spelling of the default. The capabilities
+response includes `backend: native` or `backend: python`. Both use the same GUI session
+controller and supported start, step, next, continue, breakpoint and inspect actions.
+
+A Cargo build looks for native executables under `native-debugger/target/<profile>/`;
+an installed build uses `native-debugger/` beside the executable on Windows or
+`<prefix>/share/chasm/native-debugger/bin/` on Unix. Neither path comes from the open
+workspace or a sibling checkout. The Python worker and built-in capture assets remain in
+`debugger/` beside the executable on Windows or `<prefix>/share/chasm/debugger/` on Unix.
+The Python worker is only used when explicitly requested: `--debugger-python PATH`
+selects an interpreter directly, while `--debugger-legacy-python` selects
+`CHASM_DEBUGGER_PYTHON` or that worker directory's `.venv` interpreter.
+
+The node's recorded-trace debugger remains separate and read-only: its backward navigation
+is not presented as REVM reverse execution. GUI and terminal debugger sessions are also
+separate sessions, even when both use the same native backend. Python `.py` drivers still
+need an interpreter and are not supported as native MCP targets. The native debugger is
+not yet proven 1:1 in every edge case: in particular, reset without a re-runnable script
+does not promise a fresh chain, transaction failure details can differ, terminal detach
+may wait for a running command, and SVG exports are semantically rather than byte-for-byte
+compared. Offline/fork/replay capability depends on the supported network, hardfork and
+available state/witness; a synthetic replay is not evidence of historical-chain fidelity.
+
+In the offline/Foundry view the stepping keys match the terminal TUI: `F5` continue,
+`F6` finish, `F7` step line, `F8` next line, `F9` breakpoint here and `F10` step
+opcode. These differ from the recorded-trace shortcuts described above; the active view
+receives its own shortcuts. The terminal TUI also has `F11` next opcode, which the GUI
+worker protocol does not currently expose.
 
 ### Foundry tests
 

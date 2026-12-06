@@ -39,7 +39,10 @@ the `ui/` folder and the npm build are gone.
 - Notices offer the next step, and empty views say what to do.
 
 ### Debugger
-- The desktop and offline engine now share this repository. The gateway loads the worker from `debugger/` in development or the installed payload; it no longer needs an adjacent checkout. Native transaction tracing still works without Python.
+- The desktop defaults to the bundled Rust worker for Foundry, offline capture, replay and fork modes, and `chasm cli ...` opens the native terminal debugger. Both use the source snapshot in `native-debugger/`; their live sessions remain separate. The legacy Python worker and `.py` drivers still require Python when explicitly used; a missing native worker does not silently fall back.
+- The offline/Foundry GUI uses the terminal debugger's stepping keys (`F5` continue, `F6` finish, `F7` step line, `F8` next line, `F9` breakpoint, `F10` step opcode). Tab completes debugger commands and `info` topics in the terminal TUI, not the line-oriented console.
+- Recorded node tracing remains a separate read-only path, including backward navigation. It is not REVM reverse execution; replay fidelity depends on the network, hardfork, state and witness. Native integration has synthetic gateway and terminal gates, but it is not a claim of complete 1:1 parity, historical-mainnet validation or tested installation on every platform.
+- The desktop and offline engine share this repository; neither needs an adjacent checkout. The native executables come from `native-debugger/` in development or the installed payload, while `debugger/` retains offline fixtures and the optional legacy worker.
 - Step debugger for any transaction or call on the project node, mapped to source through solc source maps.
 - Step into, over and out, and single instructions, each with a reverse step; internal function calls nest correctly.
 - Breakpoints, opcode search, and a Variables tab with decoded arguments and named storage writes.

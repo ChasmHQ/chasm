@@ -20,6 +20,8 @@ impl Harness {
         let script = dir.path().join("mock_worker.py");
         std::fs::write(&script, include_str!("mock_worker.py")).unwrap();
         let mut config = Config::new(dir.path().to_path_buf(), None, None, None);
+        config.native_worker = None; // This fixture exercises the explicitly selected legacy worker.
+        config.providers.clear(); // Never read provider credentials from the user's environment.
         config.timeout = timeout;
         config.worker_script = Some(script.clone());
         config.service_dir = dir.path().to_path_buf();
@@ -554,13 +556,46 @@ async fn timeout_unknown_worker_error_and_bounded_stdout() {
 }
 
 #[tokio::test]
-async fn real_native_offline_gateway_roundtrip() {
+async fn missing_native_worker_does_not_fall_back_to_python() {
     let workspace = tempfile::tempdir().unwrap();
-    let config = Config::new(workspace.path().to_path_buf(), None, None, None);
+    let mut config = Config::new(workspace.path().to_path_buf(), None, None, None);
+    config.native_worker = Some(workspace.path().join("missing-native-worker"));
+    let manager = Manager::new(config).await;
+    let reason = manager.availability().expect("native worker should be unavailable");
+    assert!(reason.contains("native debugger worker"), "{reason}");
+    let error = manager.ensure_available().await.unwrap_err();
+    assert!(error.message.contains("native debugger worker"), "{}", error.message);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn real_python_offline_gateway_roundtrip() {
+    real_offline_gateway_roundtrip(false).await;
+}
+
+/// Build `native-debugger` before running this explicit integration gate.
+#[tokio::test]
+#[ignore = "requires the locally built native debugger worker"]
+async fn real_rust_offline_gateway_roundtrip() {
+    real_offline_gateway_roundtrip(true).await;
+}
+
+async fn real_offline_gateway_roundtrip(use_native: bool) {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::new(workspace.path().to_path_buf(), None, None, None);
+    config.providers.clear();
+    if use_native {
+        // This path deliberately does not exist: native launch must never consult it.
+        config.python = workspace.path().join("missing-python");
+        config.worker_path = Some(workspace.path().to_path_buf());
+        assert_eq!(config.native_worker.as_ref(), Some(&crate::native_payload::worker().unwrap()));
+    } else {
+        config.native_worker = None; // The legacy worker is an explicit comparison.
+    }
     let manager = Manager::new(config).await;
     assert!(
         manager.availability().is_none(),
-        "Local native debugger unavailable: {:?}",
+        "Local debugger unavailable: {:?}",
         manager.availability()
     );
     let app = Router::new().nest("/api/debugger", router(manager.clone()));
@@ -582,7 +617,9 @@ async fn real_native_offline_gateway_roundtrip() {
         .next()
         .unwrap()
         .to_string();
-    let csrf = decode(response).await["csrfToken"]
+    let capabilities = decode(response).await;
+    assert_eq!(capabilities["backend"], if use_native { "native" } else { "python" });
+    let csrf = capabilities["csrfToken"]
         .as_str()
         .unwrap()
         .to_string();
@@ -655,6 +692,186 @@ async fn real_native_offline_gateway_roundtrip() {
     let (_, cancelled) = h
         .call("DELETE", &format!("/sessions/{id}"), json!({}))
         .await;
+    assert_eq!(cancelled["state"], "cancelled");
+    h.manager.shutdown().await;
+}
+
+/// Exercises the actual native worker and trusted, read-only Foundry launch through the
+/// same gateway and desktop session envelope as the GUI. No fixed port or network is used.
+#[tokio::test]
+#[ignore = "requires the locally built native debugger worker and pinned solc"]
+async fn real_rust_foundry_gateway_roundtrip() {
+    let workspace = tempfile::tempdir().unwrap();
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("debugger/tests/foundry_project");
+    let mut config = Config::new(project, None, None, None);
+    config.providers.clear();
+    config.python = workspace.path().join("missing-python");
+    config.worker_path = Some(workspace.path().to_path_buf());
+    assert_eq!(config.native_worker.as_ref(), Some(&crate::native_payload::worker().unwrap()));
+    let manager = Manager::new(config).await;
+    assert!(manager.availability().is_none(), "native worker unavailable: {:?}", manager.availability());
+    let app = Router::new().nest("/api/debugger", router(manager.clone()));
+    let response = app.clone().oneshot(
+        Request::builder().uri("/api/debugger/capabilities").header(header::HOST, "localhost:3000")
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let capabilities = decode(response).await;
+    assert_eq!(capabilities["backend"], "native");
+    let csrf = capabilities["csrfToken"].as_str().unwrap().to_string();
+    let h = Harness { manager, app, cookie, csrf, _dir: workspace, script: PathBuf::new() };
+    let (status, accepted) = h.call("POST", "/sessions", json!({
+        "requestId":"native-foundry-start", "mode":"foundry", "target":"test/Token.t.sol", "match":"testMintAsOwner"
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id = accepted["id"].as_str().unwrap();
+    let mut current = h.idle(id).await;
+    assert_eq!(current["state"], "paused", "{current}");
+    assert!(current["error"].is_null(), "{current}");
+    let mut desktop = crate::desktop::debug_session::DebugSession::default();
+    let launch = desktop.begin_start().unwrap();
+    desktop.accept(&launch, &accepted).unwrap();
+    desktop.accept(&launch, &current).unwrap();
+    for (request, method, params) in [
+        ("foundry-snapshot", "snapshot", json!({})),
+        ("foundry-step", "navigate", json!({"action":"step_line"})),
+        ("foundry-next", "navigate", json!({"action":"next_line"})),
+    ] {
+        let ticket = desktop.begin_command(method, params.get("action").and_then(Value::as_str)).unwrap();
+        let (status, pending) = h.cmd(&current, request, method, params).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{request}: {pending}");
+        desktop.accept(&ticket, &pending).unwrap();
+        current = h.idle(id).await;
+        assert!(current["error"].is_null(), "{request}: {current}");
+        desktop.accept(&ticket, &current).unwrap();
+    }
+    let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
+    assert_eq!(cancelled["state"], "cancelled");
+    h.manager.shutdown().await;
+}
+
+/// The Python fixture is only a synthetic loopback RPC server. The native worker gets
+/// an empty PATH and a nonexistent Python executable, so it cannot use the legacy worker.
+#[tokio::test]
+#[ignore = "requires the native worker and the local synthetic RPC fixture"]
+async fn real_rust_fork_and_replay_gateway_roundtrip() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    struct Fixture(std::process::Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Only terminate the fixture process created by this test, never by name.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct TestEnv(String);
+    impl Drop for TestEnv {
+        fn drop(&mut self) { std::env::remove_var(&self.0); }
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let python = root.join("debugger").join(config::WORKER_PYTHON);
+    let mut child = Fixture(Command::new(python)
+        .args(["-I", "-u"]).arg(root.join("tests/synthetic_fork_rpc.py"))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().expect("start the local synthetic RPC fixture"));
+    let stdout = child.0.stdout.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut address = String::new();
+        let result = reader.read_line(&mut address);
+        let _ = send.send(result.map(|_| (address, reader)));
+    });
+    let (endpoint, mut fixture_output) = receive.recv_timeout(Duration::from_secs(20)).expect("synthetic RPC fixture did not start").unwrap();
+    let endpoint = endpoint.trim().to_string();
+    assert!(endpoint.starts_with("http://127.0.0.1:"), "fixture must be loopback");
+    let port: u16 = endpoint["http://127.0.0.1:".len()..].parse().unwrap();
+    assert_ne!(port, 0);
+    let variable = format!("CHASM_TEST_GATEWAY_RPC_{}", std::process::id());
+    assert!(std::env::var_os(&variable).is_none(), "test environment name already exists");
+    std::env::set_var(&variable, &endpoint);
+    let _env = TestEnv(variable.clone());
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::new(workspace.path().to_path_buf(), None, None, None);
+    config.python = workspace.path().join("missing-python");
+    config.worker_path = Some(workspace.path().to_path_buf());
+    assert_eq!(config.native_worker.as_ref(), Some(&crate::native_payload::worker().unwrap()));
+    config.providers.clear();
+    config.providers.insert("synthetic".to_string(), variable.clone());
+    let manager = Manager::new(config).await;
+    assert!(manager.availability().is_none(), "native worker unavailable: {:?}", manager.availability());
+    let app = Router::new().nest("/api/debugger", router(manager.clone()));
+    let response = app.clone().oneshot(
+        Request::builder().uri("/api/debugger/capabilities").header(header::HOST, "localhost:3000")
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let capabilities = decode(response).await;
+    assert_eq!(capabilities["backend"], "native");
+    let csrf = capabilities["csrfToken"].as_str().unwrap().to_string();
+    let h = Harness { manager, app, cookie, csrf, _dir: workspace, script: PathBuf::new() };
+    for (request_id, body) in [
+        ("replay", json!({"mode":"replay", "txHash": format!("0x{}", "02".repeat(32)), "providerId":"synthetic"})),
+        ("fork", json!({"mode":"fork", "blockNumber":199, "providerId":"synthetic",
+            "to":format!("0x{}", "23".repeat(20)), "caller":format!("0x{}", "11".repeat(20)),
+            "nonce":0, "gasPrice":"2", "gas":50000})),
+    ] {
+        let mut body = body;
+        body["requestId"] = json!(request_id);
+        let (status, accepted) = h.call("POST", "/sessions", body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{request_id}: {accepted}");
+        let id = accepted["id"].as_str().unwrap();
+        let initial = h.idle(id).await;
+        assert_eq!(initial["state"], "paused", "{request_id}: {initial}");
+        assert!(initial["error"].is_null(), "{request_id}: {initial}");
+        let (status, pending) = h.cmd(&initial, &format!("{request_id}-step"), "navigate", json!({"action":"step_opcode"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{request_id}: {pending}");
+        let stepped = h.idle(id).await;
+        assert!(stepped["error"].is_null(), "{request_id}: {stepped}");
+        let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
+        assert_eq!(cancelled["state"], "cancelled", "{request_id}: {cancelled}");
+    }
+
+    // Start another replay whose synthetic RPC deliberately stops responding. Once the
+    // fixture confirms the request arrived, cancellation must not wait for the worker's
+    // blocked JSONL response or the fixture's timeout.
+    std::env::set_var(&variable, format!("{endpoint}/stall"));
+    let (status, accepted) = h.call("POST", "/sessions", json!({
+        "requestId":"stalled-replay", "mode":"replay", "txHash":format!("0x{}", "02".repeat(32)), "providerId":"synthetic"
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id = accepted["id"].as_str().unwrap();
+    let marker = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        fixture_output.read_line(&mut line).unwrap();
+        line
+    });
+    let marker = tokio::time::timeout(Duration::from_secs(20), marker).await.expect("native worker never reached the fixture").unwrap();
+    assert_eq!(marker.trim(), "RPC_STALLED");
+    let (status, cancelled) = tokio::time::timeout(
+        Duration::from_secs(3), h.call("DELETE", &format!("/sessions/{id}"), json!({})),
+    ).await.expect("cancellation waited for the stalled native worker");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["busy"], false);
+
+    // Failures are also delivered through the gateway without leaking the configured
+    // provider endpoint. The server still handles only the synthetic chain.
+    std::env::set_var(&variable, &endpoint);
+    let (status, accepted) = h.call("POST", "/sessions", json!({
+        "requestId":"unknown-replay", "mode":"replay", "txHash":format!("0x{}", "09".repeat(32)), "providerId":"synthetic"
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id = accepted["id"].as_str().unwrap();
+    let failed = h.idle(id).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(!failed["error"].is_null(), "{failed}");
+    assert!(!failed.to_string().contains(&endpoint), "provider endpoint leaked in error");
+    let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
     assert_eq!(cancelled["state"], "cancelled");
     h.manager.shutdown().await;
 }
