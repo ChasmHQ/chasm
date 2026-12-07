@@ -21,10 +21,18 @@ function Remove-WorkerTree([string]$Path) {
     }
     [IO.Directory]::Delete($Path)
 }
-$parentItem = Get-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
-if ($parentItem -and ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw "Refusing to uninstall through a linked installation directory: $installDir"
+# A plain leaf below a junction can still point outside the intended installation.
+# Reject linked ancestors before touching either worker or the desktop binary.
+$current = [IO.Path]::GetFullPath($installDir)
+while ($current) {
+    $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to uninstall through a linked path: $current"
+    }
+    $parent = [IO.Directory]::GetParent($current)
+    $current = if ($parent) { $parent.FullName } else { $null }
 }
+$parentItem = Get-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
 $workerItem = Get-Item -LiteralPath $worker -Force -ErrorAction SilentlyContinue
 if ($workerItem) {
     $markerPath = Join-Path $worker '.chasm-installed'

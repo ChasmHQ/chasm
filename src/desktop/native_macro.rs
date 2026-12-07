@@ -1467,6 +1467,12 @@ fn start_run(controller: &Arc<Controller>, dry_run: bool) {
             refresh_all(controller);
             return;
         };
+        if let Some(message) = runtime_plan_warning(&definition) {
+            library.set_error(message);
+            drop(library);
+            refresh_all(controller);
+            return;
+        }
         if !definition.steps.iter().any(|step| step.enabled) {
             library.set_error("Add at least one enabled step before running.");
             drop(library);
@@ -1798,6 +1804,20 @@ fn runner_step_evidence(evidence: &serde_json::Value, index: usize) -> String {
         .unwrap_or_else(|| "Public step summary unavailable.".into())
 }
 
+fn automatic_control_warning(definition: &MacroDefinition) -> Option<&'static str> {
+    super::macro_adapter::automatic_control_error(definition).map(|_| {
+        "Automatic snapshot before run and automatic rollback on failure are unsupported. Disable those options before running; explicit snapshot steps and bundle mode are separate."
+    })
+}
+
+fn runtime_plan_warning(definition: &MacroDefinition) -> Option<&'static str> {
+    automatic_control_warning(definition).or_else(|| {
+        super::macro_adapter::bundle_requires_send(definition).then_some(
+            "Bundle requires at least one enabled transaction send. Turn off Bundle to run read-only steps normally."
+        )
+    })
+}
+
 fn project(
     ui: &MainWindow,
     library: &Library,
@@ -1819,7 +1839,10 @@ fn project(
         && backend
         && !busy
         && validated.is_some()
-        && definition.is_some_and(|definition| definition.steps.iter().any(|step| step.enabled));
+        && definition.is_some_and(|definition| {
+            runtime_plan_warning(definition).is_none()
+                && definition.steps.iter().any(|step| step.enabled)
+        });
 
     data.set_macros(super::model(
         library
@@ -1891,13 +1914,17 @@ fn project(
             .unwrap_or_default()
             .into(),
     );
-    data.set_preflight_status(validated.map(|summary| {
-        if backend {
-            format!("Validated for local-only execution. Review {} step(s); the adapter must authorize the current owned node.", summary.enabled_steps)
-        } else {
-            "Validated locally. Execution adapter unavailable; no run can start.".into()
-        }
-    }).unwrap_or_default().into());
+    data.set_preflight_status(if let Some(warning) = definition.and_then(runtime_plan_warning) {
+        warning.to_string()
+    } else {
+        validated.map(|summary| {
+            if backend {
+                format!("Validated for local-only execution. Review {} step(s); the adapter must authorize the current owned node.", summary.enabled_steps)
+            } else {
+                "Validated locally. Execution adapter unavailable; no run can start.".into()
+            }
+        }).unwrap_or_default()
+    }.into());
     data.set_preflight_broadcast(
         validated
             .map(|summary| format!("{} broadcast step(s)", summary.broadcast_count))
@@ -1956,7 +1983,11 @@ fn project(
                     summary.snapshot_count,
                     summary.revert_count,
                     summary.rollback_probe_count,
-                    summary.revert_policy
+                    if definition.and_then(automatic_control_warning).is_some() {
+                        "Automatic snapshot and rollback options are unsupported."
+                    } else {
+                        &summary.revert_policy
+                    }
                 )
             })
             .unwrap_or_default()

@@ -292,16 +292,24 @@ impl DebugSession {
         } else if ticket.id.is_some() {
             return Ok(Acceptance::Ignored);
         }
-        if let Some(snapshot) = &incoming.snapshot {
-            self.snapshot = Some(snapshot.clone());
-        }
-        if let Some(result) = &incoming.result {
-            self.result = Some(result.clone());
+        let invalid = incoming.state == Phase::Failed
+            || incoming.error.as_ref().is_some_and(|error| error.code == "session_invalid")
+            || (incoming.state == Phase::Cancelled && incoming.snapshot.is_none());
+        if invalid {
+            self.snapshot = None;
+            self.result = None;
+        } else {
+            if let Some(snapshot) = &incoming.snapshot {
+                self.snapshot = Some(snapshot.clone());
+            }
+            if let Some(result) = &incoming.result {
+                self.result = Some(result.clone());
+            }
         }
         if let Some(error) = &incoming.error {
             self.notice = format!("{}: {}", error.code, error.message);
         }
-        self.current_snapshot = incoming.snapshot.as_ref().is_some_and(|snapshot| {
+        self.current_snapshot = !invalid && incoming.snapshot.as_ref().is_some_and(|snapshot| {
             incoming.state != Phase::Paused
                 || snapshot.status.get("stopped") == Some(&Value::Bool(true))
         }) && !incoming.busy;
@@ -346,11 +354,28 @@ impl DebugSession {
         }
     }
     pub fn cancel(&mut self) -> (Option<String>, u64) {
+        let operation_in_flight = self.pending
+            || self.phase == Phase::Running
+            || (matches!(self.phase, Phase::Paused | Phase::Finished) && !self.current_snapshot)
+            || self.envelope.as_ref().is_some_and(|value| value.busy);
         self.epoch = self.epoch.wrapping_add(1);
+        self.current_snapshot = false;
+        if operation_in_flight {
+            self.snapshot = None;
+            self.result = None;
+            if let Some(envelope) = &mut self.envelope {
+                envelope.snapshot = None;
+                envelope.result = None;
+            }
+        }
         self.pending = true;
         self.disposed = true;
         self.phase = Phase::Cancelling;
-        self.notice = "Cancelling the isolated worker; this is not pause.".into();
+        self.notice = if operation_in_flight {
+            "Cancelling the isolated worker; the previous snapshot was cleared because an operation was in flight."
+        } else {
+            "Cancelling the isolated worker; this is not pause."
+        }.into();
         (
             self.envelope
                 .as_ref()
@@ -363,12 +388,14 @@ impl DebugSession {
         if self.phase != Phase::Cancelling || self.envelope.is_some() {
             return false;
         }
-        let Ok(envelope) = serde_json::from_value::<Envelope>(value.clone()) else {
+        let Ok(mut envelope) = serde_json::from_value::<Envelope>(value.clone()) else {
             return false;
         };
         if envelope.id.is_empty() {
             return false;
         }
+        envelope.snapshot = None;
+        envelope.result = None;
         self.envelope = Some(envelope);
         true
     }
@@ -381,7 +408,11 @@ impl DebugSession {
             Ok(()) => {
                 self.recovery_request = None;
                 self.phase = Phase::Cancelled;
-                self.notice = "Worker cancelled. Last snapshot retained for inspection.".into();
+                self.notice = if self.snapshot.is_some() {
+                    "Worker cancelled. Last snapshot retained for inspection."
+                } else {
+                    "Worker cancelled. No snapshot is available."
+                }.into();
             }
             Err(error) => {
                 self.phase = Phase::Cancelling;
@@ -487,12 +518,15 @@ mod tests {
         let start = session.begin_start().unwrap();
         let (_, cancel) = session.cancel();
         assert!(!session.can_start());
-        let late = envelope("old", 1, "preparing");
+        let mut late = envelope("old", 1, "preparing");
+        late["result"] = json!({"old": true});
         assert_eq!(
             session.accept(&start, &late).unwrap(),
             Acceptance::Cancel("old".into())
         );
         assert!(session.track_cancelled_launch(&late));
+        assert!(session.envelope.as_ref().unwrap().snapshot.is_none());
+        assert!(session.envelope.as_ref().unwrap().result.is_none());
         session.cancelled(cancel, Ok(()));
         assert_eq!(session.phase, Phase::Cancelled);
         assert!(session.snapshot.is_none());
@@ -505,10 +539,9 @@ mod tests {
         session.accept(&start, &envelope("a", 1, "paused")).unwrap();
         session.select_inspection(3);
         session.select_inspector(2);
-        let command = session
-            .begin_command("navigate", Some("step_opcode"))
-            .unwrap();
+        let command = session.ticket();
         let (_, cancel) = session.cancel();
+        assert!(!session.current_snapshot);
         session.cancelled(cancel, Ok(()));
         assert_eq!(
             session
@@ -529,6 +562,62 @@ mod tests {
         );
         assert_eq!(session.envelope.as_ref().unwrap().id, "b");
     }
+    #[test]
+    fn cancel_during_command_clears_state_and_ignores_late_events() {
+        for acknowledged in [false, true] {
+            let mut session = DebugSession::default();
+            let start = session.begin_start().unwrap();
+            let mut paused = envelope("a", 1, "paused");
+            paused["result"] = json!({"old": true});
+            session.accept(&start, &paused).unwrap();
+            let command = session.begin_command("navigate", Some("continue")).unwrap();
+            if acknowledged {
+                session.accept(&command, &envelope("a", 2, "running")).unwrap();
+            }
+            let (_, first_cancel) = session.cancel();
+            assert!(session.snapshot.is_none());
+            assert!(session.result.is_none());
+            assert!(!session.current_snapshot);
+            assert!(session.envelope.as_ref().unwrap().snapshot.is_none());
+            assert!(session.envelope.as_ref().unwrap().result.is_none());
+            assert!(!session.can_command());
+            assert!(session.notice.contains("cleared"));
+
+            let mut invalid = envelope("a", 3, "failed");
+            invalid["snapshot"] = Value::Null;
+            invalid["error"] = json!({"code":"session_invalid", "message":"restart required"});
+            assert_eq!(session.accept(&command, &invalid).unwrap(), Acceptance::Ignored);
+            session.cancelled(first_cancel, Err("cleanup unconfirmed".into()));
+            assert!(session.can_cancel());
+            assert!(!session.can_command());
+            let (_, retry) = session.cancel();
+            session.cancelled(first_cancel, Ok(()));
+            assert_eq!(session.phase, Phase::Cancelling);
+            session.cancelled(retry, Ok(()));
+            assert_eq!(session.phase, Phase::Cancelled);
+            assert!(session.snapshot.is_none());
+            assert!(!session.current_snapshot);
+            assert!(session.notice.contains("No snapshot"));
+            assert_eq!(session.accept(&command, &envelope("a", 4, "paused")).unwrap(), Acceptance::Ignored);
+            assert!(session.snapshot.is_none());
+            assert!(session.can_start());
+        }
+    }
+
+    #[test]
+    fn cancel_after_ambiguous_command_failure_discards_uncertain_snapshot() {
+        let mut session = DebugSession::default();
+        let start = session.begin_start().unwrap();
+        session.accept(&start, &envelope("a", 1, "paused")).unwrap();
+        let command = session.begin_command("navigate", Some("continue")).unwrap();
+        session.failure(&command, "response lost".into());
+        assert!(session.snapshot.is_some());
+        assert!(!session.current_snapshot);
+        session.cancel();
+        assert!(session.snapshot.is_none());
+        assert!(!session.can_command());
+    }
+
     #[test]
     fn rejected_and_uncertain_launches_have_distinct_recovery_paths() {
         let mut session = DebugSession::default();
@@ -575,6 +664,56 @@ mod tests {
         bad["snapshot"]["panes"]["memory"] = Value::String("oops".into());
         assert!(session.accept(&session.ticket(), &bad).is_err());
     }
+    #[test]
+    fn invalid_session_removes_cached_snapshot_and_result() {
+        let mut session = DebugSession::default();
+        let start = session.begin_start().unwrap();
+        let mut first = envelope("a", 1, "paused");
+        first["result"] = json!({"old": true});
+        session.accept(&start, &first).unwrap();
+        let ticket = session.begin_command("navigate", Some("continue")).unwrap();
+        let mut invalid = envelope("a", 2, "running");
+        invalid["snapshot"] = Value::Null;
+        invalid["error"] = json!({"code":"session_invalid", "message":"restart required"});
+        session.accept(&ticket, &invalid).unwrap();
+        assert!(session.snapshot.is_none());
+        assert!(session.result.is_none());
+        assert!(!session.current_snapshot);
+        assert!(!session.can_command());
+        let mut failed = envelope("a", 3, "failed");
+        failed["error"] = invalid["error"].clone();
+        session.accept(&ticket, &failed).unwrap();
+        assert!(session.snapshot.is_none());
+        assert!(!session.current_snapshot);
+        assert!(session.can_cancel());
+    }
+
+    #[test]
+    fn ordinary_operation_error_keeps_the_current_snapshot() {
+        let mut session = DebugSession::default();
+        let start = session.begin_start().unwrap();
+        session.accept(&start, &envelope("a", 1, "paused")).unwrap();
+        let ticket = session.begin_command("navigate", Some("continue")).unwrap();
+        let mut rejected = envelope("a", 2, "paused");
+        rejected["error"] = json!({"code":"operation_failed", "message":"rejected"});
+        session.accept(&ticket, &rejected).unwrap();
+        assert_eq!(session.snapshot.as_ref().unwrap().status["pc"], 42);
+        assert!(session.current_snapshot);
+        assert!(session.can_command());
+    }
+
+    #[test]
+    fn snapshotless_cancelled_envelope_clears_cached_snapshot() {
+        let mut session = DebugSession::default();
+        let start = session.begin_start().unwrap();
+        session.accept(&start, &envelope("a", 1, "paused")).unwrap();
+        let mut cancelled = envelope("a", 2, "cancelled");
+        cancelled["snapshot"] = Value::Null;
+        session.accept(&session.ticket(), &cancelled).unwrap();
+        assert!(session.snapshot.is_none());
+        assert!(!session.current_snapshot);
+    }
+
     #[test]
     fn out_of_order_unknown_phase_and_bad_capabilities_fail_closed() {
         let mut session = DebugSession::default();

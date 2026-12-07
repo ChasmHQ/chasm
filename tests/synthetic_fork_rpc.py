@@ -18,6 +18,7 @@ from test_fork_native import STOP_ADDRESS, synthetic_reference  # noqa: E402
 STATE_METHODS = {"eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt"}
 CALLER_CONTRACT = "0x" + "45" * 20
 CALLER_CODE = "0x5f5f5f5f5f73" + STOP_ADDRESS[2:] + "5af100"
+FAILING_STORAGE_CONTRACT = "0x" + "46" * 20
 
 
 def serve():
@@ -33,6 +34,7 @@ def serve():
                             "timestamp": hex(int(parent["timestamp"], 16) - 12)}
     _, witness = synthetic_reference()
     witness["accounts"][CALLER_CONTRACT] = {"balance": "0x0", "nonce": 1, "code": CALLER_CODE}
+    witness["accounts"][FAILING_STORAGE_CONTRACT] = {"balance": "0x0", "nonce": 1, "code": "0x60015400"}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -51,6 +53,10 @@ def serve():
                 if method in STATE_METHODS:
                     if params[-1] != {"blockHash": PARENT_HASH, "requireCanonical": True}:
                         raise ValueError("state read not pinned to the parent block")
+                    if (self.path == "/fail-slot" and method == "eth_getStorageAt"
+                            and params[0].lower() == FAILING_STORAGE_CONTRACT and int(params[1], 16) == 1):
+                        print("RPC_STORAGE_FAILED", flush=True)
+                        raise ValueError("synthetic storage failure")
                     account = witness["accounts"].get(params[0], {"balance": "0x0", "nonce": 0, "code": "0x"})
                     result = {"eth_getBalance": account["balance"], "eth_getTransactionCount": hex(account["nonce"]),
                               "eth_getCode": account["code"], "eth_getStorageAt": "0x" + "00" * 32}[method]

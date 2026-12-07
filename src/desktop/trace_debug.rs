@@ -143,6 +143,9 @@ pub struct Session {
     /// checks that need to compare the code a frame ran.
     pub code: HashMap<String, Vec<u8>>,
     pub programs: Vec<Program>,
+    /// Workspace artifact identities captured when the mappings were built.
+    pub(crate) workspace_artifacts: Option<Vec<(String, Option<super::contract_state::ArtifactId>)>>,
+    pub(crate) program_snapshot_verified: bool,
     /// Per program: pc -> instruction index, and instruction index -> source range.
     pc_index: Vec<HashMap<u64, usize>>,
     ranges: Vec<Vec<Option<(usize, usize)>>>,

@@ -186,9 +186,9 @@ export component PanelHeader inherits Rectangle {
     HorizontalLayout {
         spacing: 0.25rem;
         PanelDragHandle { label: root.title; pane-id: root.pane-id; draggable: !root.floating; horizontal-stretch: 1; }
-        if !root.compact: IconButton { icon: @image-url("icons/workspace.svg"); icon-only: true; label: root.floating ? "Dock panel" : "Undock panel"; clicked => { if root.floating { PanelLogic.dock(root.pane-id, -1); } else { PanelLogic.float(root.pane-id); } } }
-        position-button := IconButton { icon: @image-url("icons/chevron-right.svg"); icon-only: true; label: "Panel position"; clicked => { positions.show(); } }
-        if !root.compact: IconButton { icon: @image-url("icons/stop.svg"); icon-only: true; label: "Hide panel"; clicked => { PanelLogic.hide(root.pane-id); } }
+        if !root.compact: IconButton { icon: root.floating ? @image-url("icons/panel-dock.svg") : @image-url("icons/panel-float.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked; label: root.floating ? "Dock panel" : "Undock panel"; clicked => { if root.floating { PanelLogic.dock(root.pane-id, -1); } else { PanelLogic.float(root.pane-id); } } }
+        position-button := IconButton { icon: @image-url("icons/panel-position.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked; label: "Panel position"; clicked => { positions.show(); } }
+        if !root.compact: IconButton { icon: @image-url("icons/panel-hide.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked; label: "Hide panel"; clicked => { PanelLogic.hide(root.pane-id); } }
     }
     positions := PopupWindow {
         x: max(0px, position-button.x + position-button.width - self.width);
@@ -197,15 +197,15 @@ export component PanelHeader inherits Rectangle {
         VerticalLayout {
             padding: 0.25rem;
             Rectangle { background: Theme.panel; VerticalLayout {
-                if root.compact: DockTab { label: root.floating ? "Dock panel" : "Undock panel"; clicked => { if root.floating { PanelLogic.dock(root.pane-id, -1); } else { PanelLogic.float(root.pane-id); } positions.close(); } }
-                if root.compact: DockTab { label: "Hide panel"; clicked => { PanelLogic.hide(root.pane-id); positions.close(); } }
-                DockTab { label: "Dock left"; clicked => { PanelLogic.dock(root.pane-id, 0); positions.close(); } }
-                DockTab { label: "Dock center"; clicked => { PanelLogic.dock(root.pane-id, 1); positions.close(); } }
-                DockTab { label: "Dock right"; clicked => { PanelLogic.dock(root.pane-id, 2); positions.close(); } }
-                DockTab { label: "Dock bottom"; clicked => { PanelLogic.dock(root.pane-id, 3); positions.close(); } }
-                if !root.floating: DockTab { label: "Move tab earlier"; enabled: root.tab-index > 0; clicked => { PanelLogic.move(root.pane-id, root.zone, root.tab-index - 1); positions.close(); } }
-                if !root.floating: DockTab { label: "Move tab later"; enabled: root.tab-index + 1 < root.tab-count; clicked => { PanelLogic.move(root.pane-id, root.zone, root.tab-index + 1); positions.close(); } }
-                if !root.floating: DockTab { label: "Maximize / restore panel"; clicked => { PanelLogic.maximize(root.pane-id); positions.close(); } }
+                if root.compact: DockTab { label: root.floating ? "Dock panel" : "Undock panel"; enabled: !PanelData.blocked; clicked => { if root.floating { PanelLogic.dock(root.pane-id, -1); } else { PanelLogic.float(root.pane-id); } positions.close(); } }
+                if root.compact: DockTab { label: "Hide panel"; enabled: !PanelData.blocked; clicked => { PanelLogic.hide(root.pane-id); positions.close(); } }
+                DockTab { label: "Dock left"; enabled: !PanelData.blocked; clicked => { PanelLogic.dock(root.pane-id, 0); positions.close(); } }
+                DockTab { label: "Dock center"; enabled: !PanelData.blocked; clicked => { PanelLogic.dock(root.pane-id, 1); positions.close(); } }
+                DockTab { label: "Dock right"; enabled: !PanelData.blocked; clicked => { PanelLogic.dock(root.pane-id, 2); positions.close(); } }
+                DockTab { label: "Dock bottom"; enabled: !PanelData.blocked; clicked => { PanelLogic.dock(root.pane-id, 3); positions.close(); } }
+                if !root.floating: DockTab { label: "Move tab earlier"; enabled: !PanelData.blocked && root.tab-index > 0; clicked => { PanelLogic.move(root.pane-id, root.zone, root.tab-index - 1); positions.close(); } }
+                if !root.floating: DockTab { label: "Move tab later"; enabled: !PanelData.blocked && root.tab-index + 1 < root.tab-count; clicked => { PanelLogic.move(root.pane-id, root.zone, root.tab-index + 1); positions.close(); } }
+                if !root.floating: DockTab { label: "Maximize / restore panel"; enabled: !PanelData.blocked; clicked => { PanelLogic.maximize(root.pane-id); positions.close(); } }
             } }
         }
     }

@@ -519,21 +519,34 @@ pub struct RunReport {
     pub status: RunStatus,
     pub failure: Option<FailureCode>,
     pub steps: Vec<StepReport>,
-    /// Bundle runs: the block every transaction landed in, and whether a
-    /// failure rolled the chain back to where the run started (verified).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Bundle runs record the mined block or the result of the revert and head check.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_bundle")]
     pub bundle: Option<BundleOutcome>,
+}
+
+fn serialize_bundle<S: serde::Serializer>(bundle: &Option<BundleOutcome>, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct VersionedBundle<'a> {
+        schema: &'static str,
+        outcome: &'a BundleOutcome,
+    }
+    match bundle {
+        Some(outcome) => VersionedBundle { schema: "chasm.macro-bundle.v2", outcome }.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BundleOutcome {
-    /// Every transaction was mined in this block and the run succeeded.
+    /// The last bundle mining group reported this block.
     Mined { block: u64 },
-    /// A step failed; the chain was reverted to the start and the head checked.
-    RolledBack { block: u64 },
-    /// The revert was refused or the head did not match: state is unknown.
-    RollbackFailed,
+    /// No bundle block was established despite submitted operations.
+    MiningUnconfirmed,
+    /// Revert was acknowledged and the head matched; other state was not checked.
+    RevertAcknowledgedHeadMatched { block: u64 },
+    /// The revert or the head check could not establish the starting head.
+    RevertUnconfirmed,
 }
 
 /// Progress reported to the run observer; tests assert on every field.
@@ -563,6 +576,7 @@ struct Checkpoint {
     id: String,
     source: SourceIdentity,
     probes: Vec<(String, String, String)>,
+    order: usize,
 }
 
 #[derive(Clone)]
@@ -720,7 +734,9 @@ fn validate_probe(
 }
 
 fn validate_plan(plan: &ExecutionPlan) -> Result<(), FailureCode> {
-    if plan.steps.is_empty() || plan.steps.len() > MAX_STEPS {
+    if plan.steps.is_empty() || plan.steps.len() > MAX_STEPS
+        || (plan.bundle && !plan.steps.iter().any(|step| sends_transaction(&step.operation)))
+    {
         return Err(FailureCode::InvalidPlan);
     }
     let mut total = 0;
@@ -1561,12 +1577,14 @@ async fn execute_step<B: MacroBackend + ?Sized>(
                     json!({"probe_count": captured.len()}),
                     &mut report.output,
                 )?;
+                let order = state.snapshots.values().map(|checkpoint| checkpoint.order).max().map_or(0, |order| order + 1);
                 state.snapshots.insert(
                     step.id,
                     Checkpoint {
                         id: snapshot,
                         source: pinned,
                         probes: captured,
+                        order,
                     },
                 );
             }
@@ -1598,14 +1616,17 @@ async fn execute_step<B: MacroBackend + ?Sized>(
                         false
                     }
                     ControlOutcome::Unknown(reason) => {
+                        state.snapshots.clear();
+                        report.status = StepStatus::Unknown;
                         report.unknown = Some(reason);
-                        false
+                        return Ok(());
                     }
                 };
                 if !accepted {
                     report.status = StepStatus::RollbackFailed;
                     return Ok(());
                 }
+                state.snapshots.retain(|_, saved| saved.order < checkpoint.order);
                 // Once revert was accepted, finish read-back even if cancellation was requested.
                 let verification: Result<(), Stop> = async {
                     if source(backend, token, None, None).await? != checkpoint.source {
@@ -1629,7 +1650,6 @@ async fn execute_step<B: MacroBackend + ?Sized>(
                     report.failure = Some(FailureCode::VerificationFailed);
                     return Ok(());
                 }
-                state.snapshots.remove(snapshot);
                 report.output.source = Some(checkpoint.source);
                 report.output.verified_probes = Some(checkpoint.probes.len());
                 if checkpoint.probes.is_empty() {
@@ -1865,7 +1885,8 @@ where
         });
         return Ok(report);
     }
-    let needs_lease = !plan.dry_run && plan.steps.iter().any(|step| mutates(&step.operation));
+    let needs_lease = !plan.dry_run
+        && (plan.bundle || plan.steps.iter().any(|step| mutates(&step.operation)));
     let _lease = if needs_lease {
         match read_future(
             backend.acquire_mutation_lease(&plan.token, cancel),
@@ -1905,9 +1926,9 @@ where
     let bundle_start = if plan.bundle && !plan.dry_run {
         match bundle_begin(backend, &plan.token, cancel).await {
             Ok(start) => Some(start),
-            Err(error) => {
-                report.status = RunStatus::Failed;
-                report.failure = Some(error);
+            Err((status, failure)) => {
+                report.status = status;
+                report.failure = failure;
                 for step in &mut report.steps {
                     step.status = StepStatus::Skipped;
                     step.skipped = Some(SkipReason::Stopped);
@@ -1928,9 +1949,9 @@ where
         if bundle_start.is_some() && !stopped && !state.pending.is_empty() && !sends_transaction(&step.operation) {
             match bundle_mine(backend, &plan.token, &mut state, &mut report.steps, &mut observer, id).await {
                 Ok(block) => mined_block = Some(block),
-                Err(()) => {
+                Err(status) => {
                     stopped = true;
-                    report.status = RunStatus::Failed;
+                    report.status = status;
                 }
             }
         }
@@ -1990,9 +2011,9 @@ where
         if !stopped && !state.pending.is_empty() {
             match bundle_mine(backend, &plan.token, &mut state, &mut report.steps, &mut observer, id).await {
                 Ok(block) => mined_block = Some(block),
-                Err(()) => {
+                Err(status) => {
                     stopped = true;
-                    report.status = RunStatus::Failed;
+                    report.status = status;
                 }
             }
         }
@@ -2019,30 +2040,39 @@ fn sends_transaction(operation: &Operation) -> bool {
     matches!(operation, Operation::Deploy { .. } | Operation::RawSend { .. }) || matches!(operation, Operation::AbiCall(input) if input.signer.is_some())
 }
 
-/// Snapshot the chain and switch automine off. On any error nothing is left
-/// changed: automine is switched back on.
-async fn bundle_begin<B: MacroBackend + ?Sized>(backend: &B, token: &ExecutionToken, cancel: &CancellationToken) -> Result<BundleStart, FailureCode> {
-    let head = source(backend, token, None, Some(cancel)).await.map_err(|_| FailureCode::Unavailable)?;
+/// Snapshot the chain and switch automine off before submitting the bundle.
+async fn bundle_begin<B: MacroBackend + ?Sized>(backend: &B, token: &ExecutionToken, cancel: &CancellationToken) -> Result<BundleStart, (RunStatus, Option<FailureCode>)> {
+    let head = source(backend, token, None, Some(cancel)).await.map_err(|stop| match stop {
+        Stop::Cancelled => (RunStatus::Cancelled, None),
+        Stop::Failed(error) => (RunStatus::Failed, Some(error)),
+        Stop::DependencySkipped => (RunStatus::Failed, Some(FailureCode::InvalidReference)),
+    })?;
     let snapshot = match backend.snapshot(token, cancel).await {
         ControlOutcome::Confirmed(id) => id,
-        ControlOutcome::Failed(error) => return Err(error),
-        _ => return Err(FailureCode::Unavailable),
+        ControlOutcome::Failed(error) => return Err((RunStatus::Failed, Some(error))),
+        ControlOutcome::Cancelled => return Err((RunStatus::Cancelled, None)),
+        ControlOutcome::Unknown(_) => return Err((RunStatus::Unknown, None)),
     };
     match backend.set_automine(token, false).await {
         ControlOutcome::Confirmed(true) => Ok(BundleStart { snapshot, head }),
         outcome => {
-            let _ = backend.set_automine(token, true).await;
-            Err(match outcome {
-                ControlOutcome::Failed(error) => error,
-                _ => FailureCode::Unavailable,
-            })
+            let restored = backend.set_automine(token, true).await;
+            if !matches!(restored, ControlOutcome::Confirmed(true)) || matches!(outcome, ControlOutcome::Unknown(_)) {
+                Err((RunStatus::Unknown, None))
+            } else {
+                Err(match outcome {
+                    ControlOutcome::Failed(error) => (RunStatus::Failed, Some(error)),
+                    ControlOutcome::Cancelled => (RunStatus::Cancelled, None),
+                    _ => (RunStatus::Failed, Some(FailureCode::Unavailable)),
+                })
+            }
         }
     }
 }
 
 /// Mines the pending sends into one block and records each receipt. Returns
 /// the block number, or Err when any send failed or its outcome is unknown.
-async fn bundle_mine<B, F>(backend: &B, token: &ExecutionToken, state: &mut State, steps: &mut [StepReport], observer: &mut F, id: RunId) -> Result<u64, ()>
+async fn bundle_mine<B, F>(backend: &B, token: &ExecutionToken, state: &mut State, steps: &mut [StepReport], observer: &mut F, id: RunId) -> Result<u64, RunStatus>
 where
     B: MacroBackend + ?Sized,
     F: FnMut(&RunEvent) + Send,
@@ -2053,28 +2083,47 @@ where
             if let Some(report) = steps.iter_mut().find(|report| report.id == *step_id) {
                 report.status = StepStatus::Unknown;
                 report.unknown = Some(UnknownReason::Control);
+                report.output.submission = Some(SubmissionState::Unknown);
                 report.output.transaction_hash = valid_hash(hash);
+                observer(&RunEvent::Step { id, step: report.clone() });
             }
         }
-        return Err(());
+        return Err(RunStatus::Unknown);
     }
     let mut failed = false;
+    let mut unknown = false;
     let mut block = None;
     for (step_id, hash, deployment) in pending {
-        let outcome = backend.confirm_pending(token, &hash).await;
+        let outcome = match backend.confirm_pending(token, &hash).await {
+            MutationOutcome::Pending { tx_hash } => MutationOutcome::Unknown {
+                tx_hash: Some(tx_hash),
+                reason: UnknownReason::Receipt,
+            },
+            outcome => outcome,
+        };
         if let MutationOutcome::Confirmed(confirmed) = &outcome {
             block = block.or_else(|| confirmed.block_number.as_deref().and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()));
         }
         let Some(report) = steps.iter_mut().find(|report| report.id == step_id) else { continue };
         report.status = StepStatus::Running;
         if mutation_result(outcome, step_id, state, report, deployment) {
-            failed = true;
+            if report.status == StepStatus::Unknown {
+                unknown = true;
+            } else {
+                failed = true;
+            }
         } else {
             report.status = StepStatus::Succeeded;
         }
         observer(&RunEvent::Step { id, step: report.clone() });
     }
-    if failed { Err(()) } else { block.ok_or(()) }
+    if unknown {
+        Err(RunStatus::Unknown)
+    } else if failed {
+        Err(RunStatus::Failed)
+    } else {
+        block.ok_or(RunStatus::Unknown)
+    }
 }
 
 /// Restores automine and, when the run failed, reverts to the snapshot and
@@ -2087,23 +2136,34 @@ async fn bundle_end<B: MacroBackend + ?Sized>(backend: &B, token: &ExecutionToke
         }
         return match mined {
             Some(block) => BundleOutcome::Mined { block },
-            None => BundleOutcome::Mined { block: start.head.block_number },
+            None => {
+                *status = RunStatus::Unknown;
+                BundleOutcome::MiningUnconfirmed
+            }
         };
     }
     let never = CancellationToken::new();
-    let reverted = matches!(backend.revert(token, &start.snapshot, &never).await, ControlOutcome::Confirmed(true));
+    let reverted = backend.revert(token, &start.snapshot, &never).await;
     let head = source(backend, token, None, None).await.ok();
-    if reverted && head.as_ref() == Some(&start.head) {
-        BundleOutcome::RolledBack { block: start.head.block_number }
+    let automine_confirmed = matches!(automine, ControlOutcome::Confirmed(true));
+    if matches!(reverted, ControlOutcome::Confirmed(true)) && head.as_ref() == Some(&start.head) {
+        if !automine_confirmed {
+            *status = RunStatus::Unknown;
+        }
+        BundleOutcome::RevertAcknowledgedHeadMatched { block: start.head.block_number }
     } else {
-        *status = RunStatus::RollbackFailed;
-        BundleOutcome::RollbackFailed
+        if *status == RunStatus::Unknown || !automine_confirmed || head.is_none()
+            || matches!(reverted, ControlOutcome::Unknown(_) | ControlOutcome::Cancelled)
+        {
+            *status = RunStatus::Unknown;
+        } else {
+            *status = RunStatus::RollbackFailed;
+        }
+        BundleOutcome::RevertUnconfirmed
     }
 }
 
-/// What a run left on the chain, in plain words: how many transactions were
-/// confirmed (each is its own transaction; a later failure does not undo
-/// them), whether any outcome is unknown, and whether a revert restored state.
+/// Summarize confirmed receipts and any uncertain chain effects without changing the report.
 pub fn chain_effect(report: &RunReport) -> String {
     use StepKind::*;
     let sends = |step: &&StepReport| matches!(step.kind, Deploy | AbiCall | RawSend | GasSweep | ProbeGasSweep);
@@ -2116,29 +2176,45 @@ pub fn chain_effect(report: &RunReport) -> String {
     }
     match &report.bundle {
         Some(BundleOutcome::Mined { block }) => {
-            return format!("Bundle: {confirmed} transaction(s) mined together in one block ({block}), then the reads and checks ran. They share block.number and block.timestamp; they are still separate transactions.");
+            let uncertainty = if report.status == RunStatus::Unknown {
+                " Automine restoration could not be confirmed; check the node before running again."
+            } else {
+                ""
+            };
+            return format!("Bundle: {confirmed} transaction receipt(s) confirmed. The last mining group reported block {block}; a shared block for all transactions was not verified. Transactions are separate.{uncertainty}");
         }
-        Some(BundleOutcome::RolledBack { block }) => {
-            return format!("Bundle failed, so the chain was rolled back to block {block}, where the run started (head checked). Nothing from this run stays applied.");
+        Some(BundleOutcome::MiningUnconfirmed) => {
+            return "No bundle block was confirmed. Check the chain and node before running again.".into();
         }
-        Some(BundleOutcome::RollbackFailed) => {
-            return "Bundle failed and the rollback could not be confirmed: the chain may still hold some of this run's transactions. Check Explorer > Timeline before running again.".into();
+        Some(BundleOutcome::RevertAcknowledgedHeadMatched { block }) => {
+            let uncertainty = if report.status == RunStatus::Unknown {
+                " A transaction or node-control outcome remains unknown."
+            } else {
+                ""
+            };
+            return format!("Bundle stopped. The node acknowledged the revert and the head matched the starting block ({block}); other state was not verified.{uncertainty} Check the chain before running again.");
+        }
+        Some(BundleOutcome::RevertUnconfirmed) => {
+            return "Bundle stopped and the revert or starting head could not be confirmed. The chain may still hold transactions from this run; check it before running again.".into();
         }
         None => {}
     }
     let mut lines = vec![match confirmed {
         0 => "No transaction was confirmed.".to_string(),
-        1 => "1 transaction was confirmed on the workspace chain.".to_string(),
-        n => format!("{n} transactions were confirmed on the workspace chain, each separately: the run is not atomic."),
+        1 => "1 transaction receipt was confirmed during the run.".to_string(),
+        n => format!("{n} transaction receipts were confirmed during the run, each separately: the run is not atomic."),
     }];
-    if matches!(report.status, RunStatus::Failed | RunStatus::Cancelled | RunStatus::Unknown) && confirmed > 0 && !reverted {
-        lines.push("The run stopped early; confirmed transactions stay applied. Revert to a snapshot (a Revert step or Explorer > Timeline) to undo them.".into());
+    if matches!(report.status, RunStatus::Failed | RunStatus::Cancelled | RunStatus::Unknown | RunStatus::RollbackFailed) && confirmed > 0 {
+        lines.push("The run stopped early; check the current chain state before running again.".into());
     }
     if unknown > 0 {
         lines.push(format!("{unknown} submission(s) have an unknown outcome; check the chain before running again."));
     }
+    if report.steps.iter().any(|step| step.kind == Revert && matches!(step.status, StepStatus::Unknown | StepStatus::RollbackFailed)) {
+        lines.push("A revert could not be confirmed; check the current chain state before relying on it.".into());
+    }
     if reverted {
-        lines.push("A Revert step restored an earlier snapshot, verified by its probes.".into());
+        lines.push("A Revert step was acknowledged; its recorded probes matched afterward. Later steps may have changed state.".into());
     } else if unverified {
         lines.push("A revert was acknowledged by the node but not verified by probes; check state before relying on it.".into());
     }

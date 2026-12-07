@@ -31,8 +31,25 @@ fn list_path(workspace: &Path) -> PathBuf {
     workspace.join(".chasm").join("imports.json")
 }
 
-pub fn saved(workspace: &Path) -> Vec<Import> {
-    std::fs::read(list_path(workspace)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+fn normalized_address(address: &str) -> Result<String, String> {
+    let address = address.parse::<ethers::types::Address>().map_err(|_| "Invalid address in the import list.".to_string())?;
+    Ok(format!("{address:#x}"))
+}
+
+fn normalize_import(mut import: Import) -> Result<Import, String> {
+    import.address = normalized_address(&import.address)?;
+    import.source = normalized_address(&import.source)?;
+    Ok(import)
+}
+
+pub fn saved(workspace: &Path) -> Result<Vec<Import>, String> {
+    let bytes = match std::fs::read(list_path(workspace)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Could not read the import list: {error}")),
+    };
+    let imports: Vec<Import> = serde_json::from_slice(&bytes).map_err(|error| format!("Invalid import list: {error}"))?;
+    imports.into_iter().map(normalize_import).collect()
 }
 
 pub fn save(workspace: &Path, imports: &[Import]) -> Result<(), String> {
@@ -40,12 +57,18 @@ pub fn save(workspace: &Path, imports: &[Import]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
-    std::fs::write(&path, serde_json::to_vec_pretty(imports).unwrap_or_default()).map_err(|error| error.to_string())
+    let imports = imports.iter().cloned().map(normalize_import).collect::<Result<Vec<_>, _>>()?;
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("Invalid import list path.")?).map_err(|error| error.to_string())?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), &imports).map_err(|error| error.to_string())?;
+    temp.as_file().sync_all().map_err(|error| error.to_string())?;
+    temp.persist(&path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
-/// A Contracts entry from a cached Sourcify answer. The name carries the
-/// address so it never collides with a workspace contract of the same name.
+/// A Contracts entry from a cached Sourcify answer. The short address is a
+/// display label only; it is not unique and does not establish provenance.
 pub fn from_answer(import: &Import, answer: &Value) -> Result<Imported, String> {
+    let import = normalize_import(import.clone())?;
     if answer["verified"] != true {
         return Err(format!("{} is not verified on Sourcify for chain {}.", import.source, import.chain));
     }
@@ -80,6 +103,11 @@ pub fn from_answer(import: &Import, answer: &Value) -> Result<Imported, String> 
     Ok(Imported {
         import: import.clone(),
         contract: ContractItem {
+            artifact_id: Some(super::contract_state::ArtifactId::from_parts(&serde_json::json!({
+                "version": 1, "origin": "sourcify", "chain": import.chain,
+                "address": import.address, "source": import.source, "abi": abi_json,
+                "storage_layout": answer.get("storageLayout"),
+            }))),
             abi,
             name,
             kind: "src".into(),
@@ -109,7 +137,7 @@ fn type_label(param: &Value) -> String {
 /// chain must never be listed as callable here.
 pub fn reload(workspace: &Path, chain: Option<u64>) -> Vec<Imported> {
     let Some(chain) = chain else { return Vec::new() };
-    saved(workspace)
+    saved(workspace).unwrap_or_default()
         .into_iter()
         .filter(|import| import.chain == chain)
         .filter_map(|import| {
@@ -131,7 +159,7 @@ pub async fn missing_code(workspace: &Path, rpc: &str, chain: Option<u64>) -> Ve
         Err(_) => return Vec::new(),
     };
     let mut missing = Vec::new();
-    for import in saved(workspace).into_iter().filter(|import| import.chain == chain).take(32) {
+    for import in saved(workspace).unwrap_or_default().into_iter().filter(|import| import.chain == chain).take(32) {
         let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"eth_getCode","params":[import.address, "latest"]});
         let code = match super::retry::send(|| client.post(rpc).json(&body)).await {
             Ok(response) => match response.json::<Value>().await {
@@ -184,6 +212,11 @@ mod tests {
         let import = Import { chain: 1, address: "0x00000000000000000000000000000000000000aa".into(), source: "0x00000000000000000000000000000000000000bb".into(), note: "proxy".into() };
         let imported = from_answer(&import, &answer()).unwrap();
         assert_eq!(imported.contract.name, "Vault@00aa");
+        let other = Import { source: "0x00000000000000000000000000000000000000cc".into(), ..import.clone() };
+        assert_ne!(imported.contract.artifact_id, from_answer(&other, &answer()).unwrap().contract.artifact_id);
+        let mut changed = answer();
+        changed["abi"][0]["name"] = json!("other");
+        assert_ne!(imported.contract.artifact_id, from_answer(&import, &changed).unwrap().contract.artifact_id);
         assert_eq!(imported.contract.functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["deposit", "setRoute"]);
         assert_eq!(imported.contract.functions[1].params[0].1, "(address,uint24)[]");
         assert!(imported.layout.is_some());
@@ -212,6 +245,29 @@ mod tests {
         // The import records its chain, so names can carry it when two
         // chains' imports collide.
         assert!(reloaded[0].origin.contains("chain 1"));
+    }
+
+    #[test]
+    fn malformed_import_addresses_are_rejected_before_cache_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let import = Import { chain: 1, address: "x".into(), source: "../../outside".into(), note: String::new() };
+        assert!(from_answer(&import, &answer()).is_err());
+        assert!(save(dir.path(), &[import.clone()]).is_err());
+        std::fs::write(list_path(dir.path()), serde_json::to_vec(&vec![import]).unwrap()).unwrap();
+        assert!(saved(dir.path()).is_err());
+        assert!(reload(dir.path(), Some(1)).is_empty());
+    }
+
+    #[test]
+    fn corrupt_import_list_is_not_treated_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".chasm")).unwrap();
+        let path = list_path(dir.path());
+        let bytes = b"{broken";
+        std::fs::write(&path, bytes).unwrap();
+        assert!(saved(dir.path()).is_err());
+        assert!(reload(dir.path(), Some(1)).is_empty());
+        assert_eq!(std::fs::read(path).unwrap(), bytes.to_vec());
     }
 
     #[test]

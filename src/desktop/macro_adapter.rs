@@ -16,6 +16,7 @@ pub enum AdapterError {
     EmptyPlan,
     AutomaticSnapshotUnsupported,
     AutomaticRollbackUnsupported,
+    BundleRequiresSend,
     DynamicCompositeUnsupported,
     DynamicConstructorUnsupported,
     DynamicGasUnsupported,
@@ -566,6 +567,27 @@ pub fn needs_artifacts(definition: &model::MacroDefinition) -> bool {
     })
 }
 
+pub(crate) fn automatic_control_error(definition: &model::MacroDefinition) -> Option<AdapterError> {
+    if definition.revert_on_failure {
+        Some(AdapterError::AutomaticRollbackUnsupported)
+    } else if definition.snapshot_before_run {
+        Some(AdapterError::AutomaticSnapshotUnsupported)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn bundle_requires_send(definition: &model::MacroDefinition) -> bool {
+    definition.bundle && !definition.steps.iter().any(|step| {
+        step.enabled && matches!(
+            &step.kind,
+            model::StepKind::DeployArtifact { .. }
+                | model::StepKind::RawSend { .. }
+                | model::StepKind::AbiCall { mode: model::AbiCallMode::Send, .. }
+        )
+    })
+}
+
 fn adapt_checked(
     definition: &model::MacroDefinition,
     eligible: bool,
@@ -580,11 +602,11 @@ fn adapt_checked(
     if !eligible {
         return Err(AdapterError::IneligibleBuild);
     }
-    if definition.revert_on_failure {
-        return Err(AdapterError::AutomaticRollbackUnsupported);
+    if let Some(error) = automatic_control_error(definition) {
+        return Err(error);
     }
-    if definition.snapshot_before_run {
-        return Err(AdapterError::AutomaticSnapshotUnsupported);
+    if bundle_requires_send(definition) {
+        return Err(AdapterError::BundleRequiresSend);
     }
     let mut mapper = Mapper {
         definition,

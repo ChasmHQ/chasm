@@ -14,7 +14,7 @@
 
 use std::io::{BufRead, Write};
 
-use crate::commands::processor::CommandProcessor;
+use crate::commands::processor::{CommandEventRecord, CommandProcessor};
 use crate::commands::result::CommandResult;
 use crate::commands::values::{escape_markup, plain};
 use crate::session::evm::SessionEvent;
@@ -36,6 +36,13 @@ impl ConsoleFrontend {
     pub fn emit(&self, result: &CommandResult, out: &mut dyn Write) -> std::io::Result<()> {
         for line in &result.lines {
             writeln!(out, "{}", plain(line))?;
+        }
+        if result.event.as_ref().and_then(|event| event.downcast_ref::<CommandEventRecord>())
+            .is_some_and(|event| matches!(event, CommandEventRecord::Finished { .. }))
+        {
+            if let Some(detail) = self.commands.session.finished.as_ref().and_then(|finished| crate::driver::terminal_outcome_text(finished.outcome)) {
+                writeln!(out, "{detail}")?;
+            }
         }
         if let Some(notice) = &result.notice {
             writeln!(out, "{}", plain(&format!("[dim]{}[/dim]", escape_markup(notice))))?;
@@ -63,6 +70,9 @@ impl ConsoleFrontend {
                     // target, which the native session does not own; the EVM outcome is
                     // on the finished record instead.
                     writeln!(out, "{}", plain("[bold red]the program finished with a failed transaction[/bold red]"))?;
+                    if let Some(detail) = crate::driver::terminal_outcome_text(finished.outcome) {
+                        writeln!(out, "{detail}")?;
+                    }
                 }
             }
             None => {}

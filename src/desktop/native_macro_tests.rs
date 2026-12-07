@@ -38,6 +38,21 @@ fn snapshot(library: &mut Library) -> ValidationSnapshot {
 }
 
 #[test]
+fn preflight_discloses_unsupported_automatic_controls_without_blocking_bundle() {
+    let mut item = run_definition();
+    assert!(automatic_control_warning(&item).is_none());
+    item.bundle = true;
+    assert!(automatic_control_warning(&item).is_none());
+    item.snapshot_before_run = true;
+    let warning = automatic_control_warning(&item).unwrap();
+    assert!(warning.contains("unsupported"));
+    assert!(warning.contains("explicit snapshot steps and bundle mode are separate"));
+    item.snapshot_before_run = false;
+    item.revert_on_failure = true;
+    assert!(automatic_control_warning(&item).is_some());
+}
+
+#[test]
 fn validation_is_exact_and_stale_responses_do_not_reauthorize() {
     let first = record(definition("First"));
     let second = record(definition("Second"));
@@ -323,6 +338,48 @@ async fn failed_save_keeps_the_committed_library_in_memory() {
     let candidate = vec![record(definition("Replacement"))];
     assert!(!commit_records(&controller, &mut library, candidate));
     assert_eq!(library.records[0].definition, original.definition);
+}
+
+#[test]
+fn preflight_blocks_automatic_controls_before_either_run() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let mut item = run_definition();
+    item.snapshot_before_run = true;
+    let mut library = Library::default();
+    library.selected = Some(item.id.clone());
+    library.records.push(record(item));
+    let validation = snapshot(&mut library);
+    assert!(validation.result.is_ok());
+    assert!(library.install_validation(validation));
+    project(&ui, &library, true, true, true, false);
+    let data = ui.global::<MacroData>();
+    assert!(data.get_preflight_status().as_str().contains("unsupported"));
+    assert!(!data.get_can_run());
+    assert!(!data.get_can_dry_run());
+}
+
+#[test]
+fn preflight_blocks_read_only_bundle_but_allows_normal_run() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    for bundle in [false, true] {
+        let mut item = run_definition();
+        item.bundle = bundle;
+        let mut library = Library::default();
+        library.selected = Some(item.id.clone());
+        library.records.push(record(item));
+        let validation = snapshot(&mut library);
+        assert!(validation.result.is_ok());
+        assert!(library.install_validation(validation));
+        project(&ui, &library, true, true, true, false);
+        let data = ui.global::<MacroData>();
+        assert_eq!(data.get_can_run(), !bundle);
+        assert_eq!(data.get_can_dry_run(), !bundle);
+        if bundle {
+            assert!(data.get_preflight_status().as_str().contains("at least one enabled transaction send"));
+        }
+    }
 }
 
 #[test]

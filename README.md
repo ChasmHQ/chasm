@@ -26,8 +26,9 @@ Chasm is a desktop workbench for Solidity development. Compile a project, deploy
   - *Build source* in Compiler and libraries switches between Auto, Foundry and Chasm.
   - The two sources are never mixed.
   - Two copies of one library name both paths and the remapping that brought each.
-- **Zero-config compile.** Chasm finds the Solidity files in the folder and compiles them with `foundry-compilers`; no `foundry.toml` is needed.
-- **Deploy in place.** An undeployed tab shows its constructor form. Bind a deployment or attach an address before calling; entering an address alone does not bind the tab. Send and Simulate report why they cannot start, or start a job associated with that document so you can switch tabs.
+- **Zero-config compile.** Chasm finds the Solidity files in the folder and compiles them with `foundry-compilers`; no `foundry.toml` is needed. If the latest workspace compile fails or is in progress, prior artifacts are retained for inspection but artifact-dependent actions are blocked until a successful build.
+  - Verified imports are also temporarily blocked when the workspace build is not ready. The current name-based provenance guard can keep an import blocked after recompile when identity is ambiguous; saved imports and drafts are not deleted. Artifact identity is tracked for deployments created in the current session, but older checkpoints do not contain that identity. For a restored deployment without proven identity, select an artifact and attach the address again before artifact-dependent actions can proceed. Restored v2 checkpoints are updated in place; a checkpoint in the legacy v1 format, or one restored only partially, is held so its files keep their bytes. Closing or switching such a profile warns first and needs a second close to leave without saving. Closing, reopening and switching projects save the running network before the window quits; a failed save keeps the project open. Checkpoint writers take an OS file lock, so a second Chasm instance saving the same profile is refused. Leaving a held profile writes `state.candidate-*.json` beside the checkpoint and reports the path; that file is never loaded automatically.
+- **Deploy in place.** An undeployed tab shows its constructor form and an Attach shortcut. Bind a deployment or attach an address before calling; entering an address alone does not bind the tab or verify that its code matches the ABI. Send and Simulate report why they cannot start, or start a job associated with that document so you can switch tabs. A result shows its original contract, function, target and pinned block; Debug steps uses that result's document rather than another active tab.
 - **Request editor.**
   - One field per ABI parameter.
   - Values in wei, gwei or ether, with an *ether to wei* helper for amount fields.
@@ -52,8 +53,9 @@ Chasm is a desktop workbench for Solidity development. Compile a project, deploy
   - `b 28`, `p stack[0]`, `x 0x40`, `sload 0`, `find SSTORE`, `args`, `writes`, `locals`, `gas`;
   - `p balanceOf[0xf39F…]`, `p position.amount` at any step, and `diff` for the whole state change, without `cast index`;
   - `b op SSTORE if $1 > 100`, `watch balanceOf[0x…]`, several transactions in one session (`tx 2`), and `compare` against a saved trace.
-- **Panes float and dock** like any other pane; *Panels > Trace debugger layout (sevm)* lays them out like the sevm TUI.
-- **Offline engine captures** are saved in `.chasm/captures/` and replay without the network.
+- **Panes float and dock** like any other pane; *Panels > Trace debugger layout (sevm)* lays them out like the sevm TUI. Panel controls distinguish undock, return to dock, position and hide; closing a floating panel window returns that panel to its previous dock location.
+- **Offline engine captures** are saved in `.chasm/captures/` and replay without the network. The native debugger can report terminal revert and known halt/out-of-gas reasons; a caught internal revert is not a terminal failure.
+- **Foundry test isolation.** Built-in cheat state and the session environment overlay are recreated between tests. Reset of an active local/Foundry session is still refused when a fresh session cannot be reconstructed safely.
 - **Saved traces** in `.chasm/traces/`. They reopen without the node.
 - See [DEBUGGER.md](DEBUGGER.md).
 
@@ -72,8 +74,8 @@ Chasm is a desktop workbench for Solidity development. Compile a project, deploy
   - **Each network keeps its own state.** A switch or normal window close saves the node state, deployments, bound tabs and signer choice under `.chasm/networks/<id>/`. A forced exit does not save. On a fork with unknown identity, Chasm leaves the last checkpoint untouched; retry the chain lookup and reopen the project before resuming it. A confirmed *Clean fork* moves the old checkpoint aside rather than deleting it. Keystores must be unlocked again. A fork at the same block and execution chain ID restores its full checkpoint. When a `latest` fork advances, Resume verifies both fork anchors against the upstream and restores accounts only. This overlays saved balances, code, nonces and storage on the new fork; it does not merge newer upstream values or restore old blocks and receipts. Pin a block to reproduce the original chain state.
   - A profile can run with the **source chain id** instead of 31337, so `block.chainid` and EIP-712 domains behave as on the real chain. Personal keystores are then blocked: only Anvil dev keys and *Act as an address* may send, because a keystore signature would be valid on the real network. The same applies to a Local profile whose forked chain itself uses 31337, where the local id is no protection. A yellow banner says so in the status bar and Wallet.
   - **OP Stack mode is automatic** for Base, Optimism and their Sepolia networks. Set `optimism = false` in the profile to opt out, or `optimism = true` for another OP Stack chain. An optional `hardfork = "..."` pins an Anvil hardfork name for the selected mode. Both fields can be set in `.chasm/chasm.toml` or via `network.save`. OP Stack replays do not reproduce L1 data fees; Arbitrum forks do not emulate ArbOS or its L1 block numbering. Ethereum, Sepolia and historical Holesky profiles are recognized as Ethereum; generic EVM forks show compatibility warnings. The offline engine still supports Ethereum mainnet only.
-  - Paste a real transaction hash to replay and step through it. Verified contracts show their source, fetched from Sourcify.
-  - The workspace defaults to chain ID 31337. The debugger uses the source chain ID for unsigned replay on a separate node.
+  - Verified contracts can show source fetched from Sourcify. Replay of a pasted real-chain transaction is temporarily unavailable, as described below.
+  - The workspace defaults to chain ID 31337. The separate Anvil replay-node path for real-chain transactions is temporarily disabled until endpoint ownership can be guaranteed; offline capture replay remains separate.
   - In Explorer, **Open verified contract** imports an address from Sourcify on the source chain. If Chasm recognizes a proxy at the local head, it uses the implementation's ABI but calls the entered address. Source and layout depend on what Sourcify supplies. The import records ABI provenance, not proof that the ABI matched local bytecode at a particular block.
   - Test RPC, Sourcify lookup and replay block lookup retry HTTP 429/503 with bounded backoff. This does not cover every RPC read or retry a transaction submission.
   - **Test RPC** checks the URL first (chain, head, fork block, archive state) and shows only its host.
@@ -125,6 +127,39 @@ cargo build --release -j 6
 ./target/release/chasm ./contracts
 ```
 
+The example above uses Bash. In Windows PowerShell 5.1, run the following from the
+Chasm checkout instead. It builds the native debugger and a **staging** desktop binary
+without replacing an installed desktop. Dependencies must already be cached for offline
+builds. This example uses the local workspace's `../.review-scripts/cargo-limited.ps1`;
+that helper is not part of the Chasm checkout, so supply its path if it is elsewhere.
+
+```powershell
+$limiter = Join-Path (Split-Path -Parent (Get-Location).Path) '.review-scripts\cargo-limited.ps1'
+if (-not (Test-Path -LiteralPath $limiter -PathType Leaf)) { throw 'Cargo limiter not found; set $limiter to its path.' }
+$nativeManifest = Join-Path (Get-Location).Path 'native-debugger\Cargo.toml'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $limiter build --manifest-path $nativeManifest -p chasm-revm-debugger --bin chasm-native --bin chasm-native-worker --locked --offline -j 8
+if ($LASTEXITCODE -ne 0) { throw 'Native debugger build failed.' }
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $limiter build --features staging --bin chasm-desktop-stage --locked --offline -j 8
+if ($LASTEXITCODE -ne 0) { throw 'Desktop staging build failed.' }
+& .\target\debug\chasm-desktop-stage.exe --help
+if ($LASTEXITCODE -ne 0) { throw 'Desktop staging help failed.' }
+```
+
+The limiter should run in its own PowerShell process, as above: it attaches that process
+to a Windows Job Object. It defaults to a 24 GiB cap; `CHASM_CARGO_GB` can lower that
+limit but cannot exceed 24. It resolves the Cargo executable, not a PowerShell alias or
+function. The caller still supplies `--offline` and `-j`, and the limiter does not change
+Cargo's working directory. The integrated native debugger lives
+in `native-debugger/`; a neighboring standalone debugger checkout
+is a separate workspace. The displayed output paths assume Cargo's default target
+directories; if `CARGO_TARGET_DIR` or Cargo configuration overrides them, the development
+launcher does not automatically find a debugger built in a custom directory. Stage the
+native payload beside the executable using the installed layout instead. Windows
+PowerShell 5.1 can alter empty arguments or embedded quotes when starting another
+`powershell.exe`; the commands above use ordinary flags and paths, and the limiter can
+preserve only the arguments it actually receives. Neither the staging command nor this
+example installs an app or changes PATH.
+
 On Windows, add the **absolute path** of this checkout's `target\release` folder to PATH once, then open a new terminal. If it is already on PATH, leave PATH unchanged. To update that installation, close the running app and run `cargo build --release -j 6` in the checkout. A plain `cargo build` updates `target\debug`, not the executable on PATH.
 
 Verify in PowerShell before opening a project:
@@ -144,6 +179,9 @@ The old Python worker remains an explicit compatibility option: `--debugger-pyth
 selects a particular interpreter; `--debugger-legacy-python` selects
 `CHASM_DEBUGGER_PYTHON` or the worker directory's `.venv`. It is not required for native
 sessions. The original Python frontend remains available for regression comparison.
+The native CLI currently rejects local/Foundry reset when it cannot reconstruct a fresh
+chain; a failed fork execution invalidates that session instead of presenting an old
+snapshot as current. See [DEBUGGER.md](DEBUGGER.md) for cleanup and replay limitations.
 
 For terminal debugging, the same native backend is available through `chasm cli`:
 

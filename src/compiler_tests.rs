@@ -4,6 +4,60 @@ mod tests {
     use std::{path::PathBuf, process::Command};
 
     #[test]
+    fn workspace_snapshot_remains_the_compiler_input_after_edit() {
+        if !foundry_compilers::solc::Solc::installed_versions().iter().any(|version| version.to_string() == "0.8.26") {
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("Probe.sol");
+        let original = "pragma solidity =0.8.26; contract Probe { function f() public pure returns (uint) { return 1; } }";
+        std::fs::write(&path, original).unwrap();
+        let compiler = crate::compiler::Compiler::new_for_storage_layout_with_solc(project.path().to_path_buf(), vec![], "0.8.26").unwrap();
+        let compiled = compiler.compile_workspace().unwrap();
+        std::fs::write(&path, "pragma solidity =0.8.26; contract Probe {} ").unwrap();
+        let report: serde_json::Value = serde_json::from_str(compiled.json()).unwrap();
+        let (index, contract) = report["contracts"].as_array().unwrap().iter().enumerate().find(|(_, item)| item["name"] == "Probe").unwrap();
+        let (source, unit) = compiled.provenance(index).expect("compiler output must bind the source");
+        assert!(source == original);
+        assert!(unit.len() == 64);
+        assert!(contract.get("source_snapshot").is_none());
+        assert!(contract["artifact"]["id"].as_u64().is_some());
+    }
+
+    #[test]
+    fn artifact_provenance_requires_matching_unit_output() {
+        let artifact = serde_json::json!({"id":0, "abi":[], "bytecode":{"object":"0x01", "sourceMap":"1:1:0", "linkReferences":{}}, "deployedBytecode":{"object":"0x00", "sourceMap":"0:1:0", "linkReferences":{}}, "storageLayout":{"storage":[], "types":{}}, "ast":{"nodeType":"SourceUnit"}});
+        let info = serde_json::json!({"output":{"sources":{"A.sol":{"id":0, "ast":{"nodeType":"SourceUnit"}}}, "contracts":{"A.sol":{"A":{"abi":[], "evm":{"bytecode":{"object":"01", "sourceMap":"1:1:0", "linkReferences":{}}, "deployedBytecode":{"object":"00", "sourceMap":"0:1:0", "linkReferences":{}}}}}}}});
+        assert!(crate::compiler::artifact_matches_unit(&info, "A", 0, &artifact));
+        assert!(!crate::compiler::artifact_matches_unit(&info, "B", 0, &artifact));
+        assert!(!crate::compiler::artifact_matches_unit(&info, "A", 1, &artifact));
+        for (field, value) in [("object", serde_json::json!("02")), ("object", serde_json::json!("__$unlinked$__")), ("sourceMap", serde_json::json!("2:1:0")), ("linkReferences", serde_json::json!({"A.sol":{"L":[{"start":0,"length":20}]}})), ("linkReferences", serde_json::Value::Null)] {
+            let mut changed = info.clone();
+            changed["output"]["contracts"]["A.sol"]["A"]["evm"]["bytecode"][field] = value;
+            assert!(!crate::compiler::artifact_matches_unit(&changed, "A", 0, &artifact));
+        }
+        let mut changed = info.clone();
+        changed["output"]["contracts"]["A.sol"]["A"]["evm"]["deployedBytecode"]["sourceMap"] = serde_json::json!("1:1:0");
+        assert!(!crate::compiler::artifact_matches_unit(&changed, "A", 0, &artifact));
+        let mut nonempty = artifact.clone();
+        nonempty["storageLayout"]["storage"] = serde_json::json!([{}]);
+        assert!(!crate::compiler::artifact_matches_unit(&info, "A", 0, &nonempty));
+    }
+
+    #[test]
+    fn snapshot_rejects_ambiguous_ids_and_untrusted_paths() {
+        let root = std::path::Path::new("workspace");
+        let mut info = serde_json::json!({
+            "input": {"sources": {"A.sol": {"content": "snapshot"}}},
+            "output": {"sources": {"A.sol": {"id": 0}}}
+        });
+        assert!(crate::compiler::snapshot_for_artifact(&info, root, std::path::Path::new("A.sol"), 0).is_some());
+        assert!(crate::compiler::snapshot_for_artifact(&info, root, std::path::Path::new("../A.sol"), 0).is_none());
+        info["output"]["sources"]["B.sol"] = serde_json::json!({"id": 0});
+        assert!(crate::compiler::snapshot_for_artifact(&info, root, std::path::Path::new("A.sol"), 0).is_none());
+    }
+
+    #[test]
     fn debugger_build_info_imports_into_python_with_exact_runtime() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let python = root.join("debugger/.venv").join(if cfg!(windows) {

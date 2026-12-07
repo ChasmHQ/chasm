@@ -1188,7 +1188,7 @@ def scenario():
     listing = console("compare")
     check("compare lists saved traces", hashes[0] in listing, listing[:300])
     compared = console(f"compare {hashes[0]}.json")
-    check("compare reports the path and the effect difference", ("Same path" in compared or "First divergence" in compared) and "Storage effects differ" in compared and f"balanceOf[{OWNER}]" in compared, compared)
+    check("compare reports observed tuples and the effect difference", ("observed tuples match" in compared or "First observed tuple difference" in compared) and "Observed storage effects differ" in compared and f"balanceOf[{OWNER}]" in compared, compared)
     print("  | " + " || ".join(compared.strip().splitlines())[:300])
 
 from networks import networks

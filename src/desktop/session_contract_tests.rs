@@ -12,6 +12,7 @@ fn bank_state() -> DesktopState {
     }}]});
     let mut state = DesktopState::new(PathBuf::from("."), 1.0);
     state.contracts = contracts_from_compile(&raw.to_string()).unwrap();
+    state.build_state = BuildState::Ready;
     state
 }
 
@@ -31,6 +32,62 @@ fn result(address: &str) -> CallResult {
         simple: "result A".into(),
         trace: TraceState::Empty,
     }
+}
+
+fn verified_import(address: &str) -> crate::desktop::contract_import::Imported {
+    let import = crate::desktop::contract_import::Import {
+        chain: 1,
+        address: address.into(),
+        source: address.into(),
+        note: String::new(),
+    };
+    let answer = json!({
+        "verified": true,
+        "name": "Bank",
+        "abi": [{"type":"function","name":"read","inputs":[],"outputs":[],"stateMutability":"view"}]
+    });
+    crate::desktop::contract_import::from_answer(&import, &answer).unwrap()
+}
+
+#[test]
+fn stale_build_never_authorizes_import_marker_after_same_name_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = DesktopState::new(dir.path().to_path_buf(), 1.0);
+    state.open_import(verified_import("0x0000000000000000000000000000000000001111"));
+    let workspace = json!({"type":"compile_success","contracts":[
+        {"name":"Bank@1111","artifact":{"abi":[],"bytecode":{"object":"6000"}}}
+    ]});
+    let contracts = contracts_from_compile(&workspace.to_string()).unwrap();
+    state.build_state = BuildState::Failed;
+    state.replace_compiled_contracts(contracts);
+    assert!(state.artifact_block_reason(Some("Bank@1111")).is_some());
+    state.build_state = BuildState::Compiling;
+    assert!(state.artifact_block_reason(Some("Bank@1111")).is_some());
+    state.build_state = BuildState::Ready;
+    assert!(state.artifact_block_reason(Some("Bank@1111")).is_some());
+}
+
+#[test]
+fn colliding_import_and_workspace_keep_documents_and_drafts_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = DesktopState::new(dir.path().to_path_buf(), 1.0);
+    let raw = json!({"type":"compile_success","contracts":[
+        {"name":"Bank@1111","artifact":{"abi":[],"bytecode":{"object":"6000"}}}
+    ]});
+    state.accept_compile_report(contracts_from_compile_report(&raw.to_string()).unwrap());
+    state.select_contract(0);
+    let workspace_doc = state.current_document_id().unwrap();
+    state.current_contract_view_mut().unwrap().arguments = "keep this draft".into();
+    state.open_import(verified_import("0x0000000000000000000000000000000000001111"));
+    assert_eq!(state.contracts.iter().filter(|item| item.name == "Bank@1111").count(), 2);
+    assert!(state.artifact_block_reason(Some("Bank@1111")).is_some());
+    let doc = state.documents.iter().find(|doc| doc.id == workspace_doc).unwrap();
+    assert_eq!(doc.contract_view.arguments, "keep this draft");
+    assert!(state.notice.contains("blocked"));
+    state.accept_compile_report(contracts_from_compile_report(&raw.to_string()).unwrap());
+    assert!(state.artifact_block_reason(Some("Bank@1111")).is_some());
+    let doc = state.documents.iter().find(|doc| doc.id == workspace_doc).unwrap();
+    assert_eq!(doc.contract_view.arguments, "keep this draft");
 }
 
 #[test]
@@ -54,7 +111,7 @@ fn deployment_completion_keeps_two_banks_and_owner_drafts_separate() {
     state.open_wallet_doc();
     let active = state.current_document_id().unwrap();
     let bound_a = state
-        .complete_deployment(
+        .complete_fixture_deployment(
             &a,
             "Bank",
             "0x1111111111111111111111111111111111111111",
@@ -69,7 +126,7 @@ fn deployment_completion_keeps_two_banks_and_owner_drafts_separate() {
     );
     let token = state.begin_request(Operation::Deploy, "deploy B", false);
     let b = state
-        .complete_deployment(
+        .complete_fixture_deployment(
             &a,
             "Bank",
             "0x2222222222222222222222222222222222222222",
@@ -141,12 +198,10 @@ fn selection_recompile_tracks_signature_or_clears_it_per_document() {
     let a = state.current_document_id().unwrap();
     assert!(state.select_document_function(&a, 1));
     state.current_contract_view_mut().unwrap().arguments = "17".into();
-    state.deployments.push(Deployment {
-        name: "Bank".into(),
-        address: "0x2222222222222222222222222222222222222222".into(),
-    });
-    state.select_deployment(0);
-    let b = state.current_document_id().unwrap();
+    assert!(state.set_contract_address("0x1111111111111111111111111111111111111111".into()));
+    let token = state.begin_request(Operation::Deploy, "deploy B", false);
+    let b = state.complete_fixture_deployment(&a, "Bank", "0x2222222222222222222222222222222222222222", &token).unwrap().unwrap();
+    state.select_document(state.documents.iter().position(|doc| doc.id == b).unwrap() as i32);
     assert!(state.select_document_function(&b, 0));
     let mut reordered = state.contracts.clone();
     reordered[0].functions.swap(0, 1);
@@ -167,6 +222,24 @@ fn selection_recompile_tracks_signature_or_clears_it_per_document() {
     assert_eq!(state.current_contract_view().unwrap().arguments, "17");
     assert!(!state.select_document_function(&a, 999));
     assert_eq!(state.selected_function, -1);
+}
+
+#[test]
+fn duplicate_name_with_invalid_abi_blocks_the_valid_artifact() {
+    for invalid_first in [false, true] {
+        let valid = json!({"name":"Twin","artifact":{"abi":[],"bytecode":{"object":"6000"},"storageLayout":{"storage":[],"types":{}}}});
+        let invalid = json!({"name":"Twin","artifact":{"abi":null}});
+        let contracts = if invalid_first { vec![invalid, valid] } else { vec![valid, invalid] };
+        let raw = json!({"type":"compile_success","contracts":contracts}).to_string();
+        let report = contracts_from_compile_report(&raw).unwrap();
+        assert!(report.contracts.is_empty());
+        assert!(report.ambiguous_names.contains("Twin"));
+        assert!(!report.layouts.contains_key("Twin"));
+        assert!(!report.runtimes.contains_key("Twin"));
+        let mut state = bank_state();
+        state.accept_compile_report(report);
+        assert!(state.artifact_block_reason(Some("Twin")).is_some());
+    }
 }
 
 #[test]
@@ -319,7 +392,7 @@ fn stale_network_and_confirmation_do_not_rebind_or_edit_targets() {
     let token = state.begin_request(Operation::Deploy, "deploy", false);
     state.network_epoch += 1;
     assert!(state
-        .complete_deployment(
+        .complete_fixture_deployment(
             &owner,
             "Bank",
             "0x1111111111111111111111111111111111111111",
@@ -329,7 +402,7 @@ fn stale_network_and_confirmation_do_not_rebind_or_edit_targets() {
     assert!(state.deployments.is_empty());
     state.network_epoch -= 1;
     state
-        .complete_deployment(
+        .complete_fixture_deployment(
             &owner,
             "Bank",
             "0x1111111111111111111111111111111111111111",
@@ -370,10 +443,10 @@ fn revert_drops_post_snapshot_deployments_and_rebinds_survivors() {
     state.select_contract(0);
     let a = state.current_document_id().unwrap();
     let token = state.begin_request(Operation::Deploy, "deploy old", false);
-    state.complete_deployment(&a, "Bank", OLD, &token).unwrap();
+    state.complete_fixture_deployment(&a, "Bank", OLD, &token).unwrap();
     state.record_snapshot("0x5".into());
     let token = state.begin_request(Operation::Deploy, "deploy new", false);
-    let b = state.complete_deployment(&a, "Bank", NEW, &token).unwrap().unwrap();
+    let b = state.complete_fixture_deployment(&a, "Bank", NEW, &token).unwrap().unwrap();
     let before = state.network_epoch;
 
     state.apply_revert();
@@ -398,7 +471,84 @@ fn revert_drops_post_snapshot_deployments_and_rebinds_survivors() {
     assert!(state.select_deployment_by_id(&id));
     // The reverted address can be deployed again in the new context.
     let token = state.begin_request(Operation::Deploy, "redeploy", false);
-    assert!(state.complete_deployment(&a, "Bank", NEW, &token).is_ok());
+    assert!(state.complete_fixture_deployment(&a, "Bank", NEW, &token).is_ok());
+}
+
+#[test]
+fn new_deployment_keeps_artifact_identity_when_reselected() {
+    let mut state = bank_state();
+    state.select_contract(0);
+    let owner = state.current_document_id().unwrap();
+    let expected = state.documents[state.active_document as usize].artifact_id.clone().unwrap();
+    let token = state.begin_request(Operation::Deploy, "deploy", false);
+    state.complete_fixture_deployment(&owner, "Bank", "0x1111111111111111111111111111111111111111", &token).unwrap();
+    let id = state.deployment_id(0).unwrap();
+    state.close_document(state.active_document);
+    assert!(state.select_deployment_by_id(&id));
+    let doc = &state.documents[state.active_document as usize];
+    assert_eq!(doc.artifact_id.as_ref(), Some(&expected));
+    assert_eq!(doc.contract_view.target.as_ref().unwrap().artifact_id.as_ref(), Some(&expected));
+    assert!(state.document_artifact(doc).is_some());
+}
+
+#[test]
+fn deployment_completion_keeps_snapshot_when_origin_was_closed() {
+    let mut state = bank_state();
+    state.select_contract(0);
+    let owner = state.current_document_id().unwrap();
+    let artifact = state.documents[state.active_document as usize].artifact_id.clone().unwrap();
+    let token = state.begin_request(Operation::Deploy, "deploy", false);
+    state.close_document(state.active_document);
+    assert!(state.complete_deployment(&owner, "Bank", "0x1111111111111111111111111111111111111111", &token, &artifact).unwrap().is_none());
+    let id = state.deployment_id(0).unwrap();
+    assert!(state.select_deployment_by_id(&id));
+    let doc = &state.documents[state.active_document as usize];
+    assert_eq!(doc.artifact_id.as_ref(), Some(&artifact));
+    assert_eq!(doc.contract_view.target.as_ref().unwrap().artifact_id.as_ref(), Some(&artifact));
+    assert!(state.document_artifact(doc).is_some());
+}
+
+#[test]
+fn deployment_completion_records_snapshot_but_does_not_bind_changed_artifact() {
+    for change_document in [false, true] {
+        let mut state = bank_state();
+        state.select_contract(0);
+        let owner = state.current_document_id().unwrap();
+        let index = state.active_document as usize;
+        let artifact = state.documents[index].artifact_id.clone().unwrap();
+        let token = state.begin_request(Operation::Deploy, "deploy", false);
+        let changed = super::super::contract_state::ArtifactId("changed".into());
+        if change_document {
+            state.documents[index].artifact_id = Some(changed);
+        } else {
+            state.contracts[0].artifact_id = Some(changed);
+        }
+        assert!(state.complete_deployment(&owner, "Bank", "0x1111111111111111111111111111111111111111", &token, &artifact).unwrap().is_none());
+        assert!(state.documents[index].contract_view.target.is_none());
+        assert_eq!(state.deployments.len(), 1);
+        let id = state.deployment_id(0).unwrap();
+        assert!(state.select_deployment_by_id(&id));
+        let doc = &state.documents[state.active_document as usize];
+        assert_eq!(doc.artifact_id.as_ref(), Some(&artifact));
+        assert_eq!(doc.contract_view.target.as_ref().unwrap().artifact_id.as_ref(), Some(&artifact));
+        if !change_document { assert!(state.document_artifact(doc).is_none()); }
+    }
+}
+
+#[test]
+fn changing_address_invalidates_variable_reads() {
+    let mut state = bank_state();
+    state.select_contract(0);
+    let view = state.current_contract_view_mut().unwrap();
+    view.variables_generation = 4;
+    view.variables_busy = true;
+    view.variables_status = "reading".into();
+    assert!(state.set_contract_address("0x1111111111111111111111111111111111111111".into()));
+    let view = state.current_contract_view().unwrap();
+    assert_eq!(view.variables_generation, 5);
+    assert!(!view.variables_busy);
+    assert!(view.variables.is_empty());
+    assert!(view.variables_status.is_empty());
 }
 
 #[test]
@@ -414,7 +564,7 @@ fn inline_deploy_uses_an_unbound_tab_and_opens_one_when_all_are_bound() {
     assert!(state.deployment_problem().contains("wallet key") || state.deployment_problem().contains("account"));
     let token = state.begin_request(Operation::Deploy, "deploy A", false);
     state
-        .complete_deployment(&a, "Bank", "0x1111111111111111111111111111111111111111", &token)
+        .complete_fixture_deployment(&a, "Bank", "0x1111111111111111111111111111111111111111", &token)
         .unwrap();
     assert!(state.open_inline_deploy());
     let b = state.current_document_id().unwrap();

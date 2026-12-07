@@ -91,7 +91,7 @@ pub fn wire(
                     let switch = result
                         .as_ref()
                         .ok()
-                        .is_some_and(|value| value["effect"] == "workspace_switch");
+                        .and_then(|value| (value["effect"] == "workspace_switch").then(|| value["path"].as_str().map(std::path::PathBuf::from)).flatten());
                     if result.is_ok() { super::panels::focus_current(); }
                     super::paint(&weak, &held);
                     if result.is_ok() && matches!(request.command, Command::Navigate { activity: Activity::Explorer }) {
@@ -109,8 +109,8 @@ pub fn wire(
                     }
                     sync(&ui, &hub);
                     let _ = reply.send(result);
-                    if switch {
-                        let _ = slint::quit_event_loop();
+                    if let Some(path) = switch {
+                        super::request_exit(&ui.as_weak(), &held, &runtime, super::ExitIntent::Open(path));
                     }
                 }
             }
@@ -220,7 +220,7 @@ pub fn wire(
             let switch = result
                 .as_ref()
                 .ok()
-                .is_some_and(|(value, _)| value["effect"] == "workspace_switch");
+                .and_then(|(value, _)| (value["effect"] == "workspace_switch").then(|| value["path"].as_str().map(std::path::PathBuf::from)).flatten());
             // The approval left the queue; lift its confirmation gate before the
             // callbacks run, or they would see a pending confirmation and stop.
             sync(&ui, &hub);
@@ -236,8 +236,8 @@ pub fn wire(
             }
             super::paint(&weak, &held);
             sync(&ui, &hub);
-            if switch {
-                let _ = slint::quit_event_loop();
+            if let Some(path) = switch {
+                super::request_exit(&weak, &held, &runtime, super::ExitIntent::Open(path));
             }
         };
         if accepted {

@@ -8,6 +8,9 @@
 //! capture/witness layer. A web3.py driver still needs the Python interpreter; native
 //! support for each mode is subject to its chain and witness limitations.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chasm_revm_core::{TerminalHaltReason, TerminalOutcome};
 use revm::primitives::U256;
 
 use crate::artifact::{Project, hex_lower};
@@ -24,6 +27,41 @@ pub const MAX_DISASM_ROWS: usize = 128;
 pub const MAX_SOURCE_LINES: usize = 101;
 pub const MAX_FIND_HITS: usize = 200;
 pub const MAX_MEMORY_SCAN: usize = 65536;
+pub const EXECUTION_OUTCOME_SCHEMA: &str = chasm_revm_core::EXECUTION_OUTCOME_SCHEMA;
+
+pub(crate) fn terminal_outcome_text(outcome: TerminalOutcome) -> Option<String> {
+    match outcome {
+        TerminalOutcome::Success => None,
+        TerminalOutcome::Revert => Some("EVM outcome: reverted".into()),
+        TerminalOutcome::Halt(TerminalHaltReason::OutOfGas(kind)) => Some(format!("EVM outcome: out of gas ({})", kind.code())),
+        TerminalOutcome::Halt(reason) => Some(format!("EVM outcome: halted ({})", reason.code())),
+    }
+}
+
+pub(crate) const FOUNDRY_ACTIVE_SESSION: &str = "stop the active session before starting a Foundry target";
+const FOUNDRY_WORKER_INVALID: &str = "Foundry launch may have changed the process environment; start a fresh worker process";
+static FOUNDRY_ENV_TAINTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+#[path = "p0_driver_tests.rs"]
+mod p0_driver_tests;
+
+fn ensure_clean_environment(tainted: &AtomicBool) -> Result<(), DriverError> {
+    if tainted.load(Ordering::Acquire) {
+        Err(DriverError::new(FOUNDRY_WORKER_INVALID))
+    } else {
+        Ok(())
+    }
+}
+
+fn foundry_launch_failed(tainted: &AtomicBool, processor_created: bool, error: DriverError) -> DriverError {
+    if processor_created {
+        tainted.store(true, Ordering::Release);
+        DriverError::new(FOUNDRY_WORKER_INVALID)
+    } else {
+        error
+    }
+}
 
 /// A tool-level failure with an actionable message.
 ///
@@ -238,6 +276,7 @@ impl DebugDriver {
     }
 
     fn require(&mut self) -> Result<&mut CommandProcessor, DriverError> {
+        ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
         self.processor.as_mut().ok_or_else(|| {
             DriverError::new("no active debug session; call chasm_start_session first (script_path for a web3.py driver or a .t.sol Foundry test)".to_string())
         })
@@ -258,23 +297,32 @@ impl DebugDriver {
 
     // -- lifecycle -------------------------------------------------------------
 
-    /// Compile and start a Foundry test; replaces any existing session.
+    pub(crate) fn has_active_session(&self) -> bool {
+        self.processor.is_some()
+    }
+
+    /// Compile and start a Foundry test when no session is active.
     pub fn start(&mut self, target: &str, options: StartOptions) -> DriverResult {
-        self.stop();
-        self.notices.clear();
+        ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
+        if self.has_active_session() {
+            return Err(DriverError::new(FOUNDRY_ACTIVE_SESSION));
+        }
         if !std::path::Path::new(target).is_file() {
             return Err(DriverError::new(format!("no such file: {target}")));
         }
-        self.target_path = Some(target.to_string());
         if !target.ends_with(".sol") {
             return Err(DriverError::new("a .py web3 driver needs the Python package (chasm-debugger); the native build debugs Foundry tests".to_string()));
         }
-        self.target_kind = Some("foundry".to_string());
-        let result = self.start_foundry(target, &options);
-        if result.is_err() {
-            self.stop();
-        }
-        result
+        let mut replacement = Self::new();
+        replacement.target_path = Some(target.to_string());
+        replacement.target_kind = Some("foundry".to_string());
+        let report = match replacement.start_foundry(target, &options) {
+            Ok(report) => report,
+            Err(error) => return Err(foundry_launch_failed(&FOUNDRY_ENV_TAINTED, replacement.processor.is_some(), error)),
+        };
+        let mut previous = std::mem::replace(self, replacement);
+        previous.stop();
+        Ok(report)
     }
 
     fn start_foundry(&mut self, target: &str, options: &StartOptions) -> DriverResult {
@@ -457,6 +505,29 @@ impl DebugDriver {
         Ok(self.report())
     }
 
+    /// Structured terminal outcome, separate from the runner's completion status.
+    pub fn terminal_outcome(&mut self) -> Result<Option<Json>, DriverError> {
+        let processor = self.require()?;
+        if !Self::finished(processor) {
+            return Ok(None);
+        }
+        Ok(processor.session.finished.as_ref().map(|finished| {
+            let (halt, out_of_gas) = match finished.outcome {
+                TerminalOutcome::Halt(reason) => (
+                    Some(reason.code()),
+                    match reason { TerminalHaltReason::OutOfGas(kind) => Some(kind.code()), _ => None },
+                ),
+                _ => (None, None),
+            };
+            Json::obj([
+                ("schema", Json::from(EXECUTION_OUTCOME_SCHEMA)),
+                ("kind", Json::from(finished.outcome.kind())),
+                ("halt_reason", Json::from(halt)),
+                ("out_of_gas", Json::from(out_of_gas)),
+            ])
+        }))
+    }
+
     pub fn capabilities(&mut self) -> DriverResult {
         let kind = self.target_kind.clone();
         let processor = self.require()?;
@@ -497,6 +568,7 @@ impl DebugDriver {
 
     /// `start_replay`: a mined transaction or an offline capture.
     pub fn start_replay(&mut self, tx_hash: Option<&str>, rpc_env: Option<&str>, contracts: Option<&str>, offline: Option<&str>, capture: Option<&str>) -> DriverResult {
+        ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
         self.start_mainnet("replay", tx_hash, rpc_env, None, contracts, offline, capture, None)
     }
 
@@ -515,6 +587,7 @@ impl DebugDriver {
         nonce: Option<U256>,
         contracts: Option<&str>,
     ) -> DriverResult {
+        ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
         let target = crate::runner::fork_transaction(Some(to), Some(caller), data, value, gas, gas_price, nonce).map_err(DriverError::new)?;
         self.start_mainnet("fork", None, Some(rpc_env), Some(block_number), contracts, None, None, Some(target))
     }
@@ -531,8 +604,6 @@ impl DebugDriver {
         capture: Option<&str>,
         target: Option<Json>,
     ) -> DriverResult {
-        self.stop();
-        self.notices.clear();
         let outcome = (|| -> Result<Json, String> {
             let project = crate::runner::mainnet_project(contracts)?;
             let (plan, baseline) = crate::runner::prepare_mainnet(kind, rpc_env, tx_hash, block, offline, capture)?;
@@ -540,18 +611,17 @@ impl DebugDriver {
             let mut session = LiveSession::from_fork_plan(project, plan.clone(), target, baseline_report)?;
             crate::runner::install_condition_hook(&mut session);
             session.set_cheats(Box::new(crate::commands::live_seams::SessionCheats::default()));
-            self.target_kind = Some(kind.to_string());
-            self.target_path = if kind == "replay" { tx_hash.map(str::to_string) } else { Some(format!("block {}", block.unwrap_or_default())) };
             session.start_fork_target()?;
-            let first = session.run(StepMode::Stepi, 1, None);
+            session.run(StepMode::Stepi, 1, None)?;
             let mut processor = CommandProcessor::new(session);
             crate::commands::live_seams::install(&mut processor);
             processor.restart = Some(Box::new(crate::commands::live_seams::ForkRestart));
+            self.stop();
+            self.notices.clear();
+            self.target_kind = Some(kind.to_string());
+            self.target_path = if kind == "replay" { tx_hash.map(str::to_string) } else { Some(format!("block {}", block.unwrap_or_default())) };
             self.processor = Some(processor);
             self.prev_snapshot = None;
-            if first.is_err() {
-                return Err("timed out waiting for the target to reach contract code".to_string());
-            }
             self.fork_plan = Some(plan);
             self.fork_baseline = baseline;
             Ok(self.report())
@@ -559,7 +629,6 @@ impl DebugDriver {
         match outcome {
             Ok(report) => Ok(report),
             Err(message) => {
-                self.stop();
                 let endpoint = rpc_env.and_then(|name| std::env::var(name).ok()).filter(|endpoint| !endpoint.is_empty());
                 let message = match endpoint {
                     Some(endpoint) => message.replace(&endpoint, "[RPC endpoint redacted]"),
@@ -592,7 +661,15 @@ impl DebugDriver {
             // The engine's finished record carries no Python traceback.
             report.set("exit_traceback", Json::Null);
             report.set("last_revert", Json::from(session.last_revert.clone()));
-            let execution = session.fork_state().and_then(|fork| fork.experiment_result.as_ref()).map(|outcome| {
+            let finished = session.finished.as_ref();
+            if session.fork_state().is_none() {
+                if let Some(finished) = finished {
+                    report.set("success", Json::Bool(finished.success));
+                }
+            }
+            let outcome = session.fork_state().and_then(|fork| fork.experiment_result.clone())
+                .or_else(|| finished.map(crate::fork::execution::finished_event));
+            let execution = outcome.as_ref().map(|outcome| {
                 Json::obj(["success", "gas_used", "output", "error"].map(|key| (key, outcome.get(key).cloned().unwrap_or(Json::Null))))
             });
             report.set("execution", execution.unwrap_or(Json::Null));
@@ -1144,7 +1221,6 @@ impl DebugDriver {
             let joined = args.join(" ");
             argv = Some(crate::commands::parsing::expand_file_args(args, &joined, |path| std::fs::read_to_string(path)).map_err(DriverError::new)?);
         }
-        self.prev_snapshot = None;
         let processor = self.processor.as_mut().expect("required above");
         if processor.session.fork_state().is_none() {
             // `except SessionError as exc: raise DriverError(str(exc))`: no class prefix.
@@ -1154,6 +1230,7 @@ impl DebugDriver {
             return Err(DriverError::new("fork/replay restart does not accept script arguments"));
         }
         processor.session.restart_fork(true).map_err(DriverError::new)?;
+        self.prev_snapshot = None;
         processor.session.run(StepMode::Stepi, 1, None).map_err(DriverError::new)?;
         Ok(self.report())
     }

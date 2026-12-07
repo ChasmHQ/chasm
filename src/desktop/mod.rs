@@ -4,12 +4,19 @@ mod call_trace;
 mod contract_state;
 mod contract_service;
 mod native_contract;
+#[cfg(test)]
+mod contract_owner_interaction_tests;
 mod console;
 mod layout;
 mod panels;
+#[cfg(test)]
+mod panel_interaction_tests;
 mod owned_node;
 mod cases;
 mod chain_read;
+mod explorer_values;
+#[cfg(test)]
+mod explorer_rpc_tests;
 mod investigation;
 #[cfg(test)]
 mod investigation_tests;
@@ -80,7 +87,7 @@ use crate::Cli;
 use session::{
     cast_block_number, cast_rpc,
     cast_unlock, compile_workspace_report,
-    create_keystore, establish_debugger, latest_chain, load_zoom,
+    create_keystore, establish_debugger_at, latest_chain, load_zoom,
     load_sidebar, save_sidebar, save_zoom, DesktopState,
 };
 use slint::{ComponentHandle, Model, ModelRc, VecModel, Weak};
@@ -99,7 +106,6 @@ struct Services {
 impl Drop for Services {
     fn drop(&mut self) {
         self.gateway.abort();
-        self.anvil.stop();
     }
 }
 
@@ -107,19 +113,24 @@ impl Services {
     async fn shutdown(mut self) -> anyhow::Result<()> {
         // Release port 8545 first: the remaining steps can wait several
         // seconds, and a user who force-closes then must not orphan the node.
-        self.anvil.stop();
+        let cleanup = self.anvil.stop();
         self.manager.shutdown().await;
         if let Some(shutdown) = self.gateway_shutdown.take() {
             let _ = shutdown.send(());
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.gateway).await {
-            Ok(result) => result.map_err(|error| anyhow::anyhow!("Debugger server shutdown failed: {error}"))?,
+        let gateway = match tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.gateway).await {
+            Ok(result) => result.map_err(|error| anyhow::anyhow!("Debugger server shutdown failed: {error}")),
             Err(_) => {
                 self.gateway.abort();
                 let _ = (&mut self.gateway).await;
+                Ok(())
             }
+        };
+        match (cleanup, gateway) {
+            (Err(cleanup), Err(gateway)) => Err(anyhow::anyhow!("Anvil cleanup unconfirmed: {cleanup:#}; {gateway:#}")),
+            (Err(cleanup), Ok(())) => Err(cleanup),
+            (Ok(()), result) => result,
         }
-        Ok(())
     }
 }
 
@@ -221,8 +232,11 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
         ui.global::<InvestigationData>().set_binding_generation(generation);
         // Dump before shutdown; a switch may already have saved or archived this profile.
         if services.is_some() {
-            if let Err(error) = runtime.block_on(network::save_running_profile(&state)) {
-                eprintln!("Chasm: this network's state was not saved on close: {error}");
+            let held = state.lock().unwrap().profile_state_held;
+            if !held {
+                if let Err(error) = runtime.block_on(network::save_running_profile(&state)) {
+                    eprintln!("Chasm: this network's state was not saved on close: {error}");
+                }
             }
         }
         let next = {
@@ -301,11 +315,18 @@ async fn recover_startup<T>(future: impl std::future::Future<Output = anyhow::Re
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Project startup failed unexpectedly. Check dependencies and try another project.")))
 }
 
+fn checkpoint_restore_incomplete(restored: usize, deployments: usize, tabs: usize, rebound: usize, signer_restored: bool, accounts_only: bool) -> bool {
+    // A modern checkpoint stores deployment and tab names/addresses only; saving
+    // again keeps exactly those fields. Artifact provenance is guarded separately
+    // when a call starts, so it does not by itself force the checkpoint to be held.
+    restored != deployments || rebound != tabs || !signer_restored || accounts_only
+}
+
 /// Per-profile state (N3): resume what a previous session saved for this
 /// network — the node's dumped state, deployments, bound tabs and the signer
 /// choice — or pin a fresh starting point on the timeline. A saved state from
-/// another chain is archived aside with a notice; an unknown identity defers
-/// and holds the saved files so nothing overwrites them. Saved files are
+/// another chain starts clean with a notice; an unknown identity defers and
+/// holds the saved files so nothing overwrites or moves them. Saved files are
 /// never deleted automatically. A notice already set (a failed switch) is
 /// kept; these notes go to the log then.
 async fn apply_saved_state(state: &mut DesktopState, root: &std::path::Path) {
@@ -387,9 +408,21 @@ async fn apply_saved_state(state: &mut DesktopState, root: &std::path::Path) {
                 Some(network::SignerChoice::Impersonate { address }) => state.impersonate(address),
                 None => {}
             }
+            let signer_restored = saved.signer.as_ref().map_or(true, |signer| state.saved_signer().as_ref() == Some(signer));
             // Choosing a signer rewrites the notice; restore the earlier one.
             if !notice_before.is_empty() {
                 state.notice = notice_before;
+            }
+            if saved.legacy_format || checkpoint_restore_incomplete(restored, saved.deployments.len(), saved.tabs.len(), rebound, signer_restored, accounts_only) {
+                state.profile_state_held = true;
+                let message = if saved.legacy_format {
+                    "The legacy checkpoint is held unchanged until lossless migration is available; later session changes will not be saved to it."
+                } else {
+                    "The saved session could not be fully restored. Its files are held and will not be overwritten; a checkpoint saved later in this session may not be."
+                };
+                if !state.notice.is_empty() { state.notice.push('\n'); }
+                state.notice.push_str(message);
+                state.push_log(message.into());
             }
             let snapshot = network::snapshot(&state.rpc).await.ok();
             let keys = state.current_deployment_keys();
@@ -472,7 +505,50 @@ async fn start_network(anvil: &mut AnvilNode, network: &crate::config::NetworkSe
     Ok((source, expected, source_error, optimism))
 }
 
+async fn bind_gateway(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
+    for _ in 0..75 {
+        match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+        }
+    }
+    if port == 3000 {
+        anyhow::bail!("Port 3000 stayed busy; close other Chasm instances.");
+    }
+    anyhow::bail!("Could not bind the local debugger gateway.")
+}
+
+fn gateway_authority(listener: &tokio::net::TcpListener) -> anyhow::Result<debug_transport::DebuggerAuthority> {
+    let address = listener.local_addr()?;
+    debug_transport::DebuggerAuthority::from_listener(address)
+        .ok_or_else(|| anyhow::anyhow!("Debugger gateway did not bind a valid IPv4 loopback address."))
+}
+
+#[cfg(test)]
+mod gateway_authority_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bound_gateway_authority_reaches_desktop_state() {
+        let first = bind_gateway(0).await.unwrap();
+        let second = bind_gateway(0).await.unwrap();
+        let authority = gateway_authority(&first).unwrap();
+        let other = gateway_authority(&second).unwrap();
+        assert_eq!(authority.port(), first.local_addr().unwrap().port());
+        assert_ne!(authority, other);
+        assert_ne!(authority.port(), 0);
+        let state = DesktopState::new_with_debug_authority(std::path::PathBuf::new(), 1.0, authority);
+        assert_eq!(state.debug_authority, authority);
+        assert_eq!(state.debug_authority.base(), format!("http://{}", first.local_addr().unwrap()));
+        assert_eq!(DesktopState::new(std::path::PathBuf::new(), 1.0).debug_authority.port(), 3000);
+    }
+}
+
 async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
+    boot_with_gateway_port(cli, zoom, 3000).await
+}
+
+async fn boot_with_gateway_port(cli: Cli, zoom: f32, gateway_port: u16) -> anyhow::Result<(Services, DesktopState)> {
     let root = platform::validate_workspace(&cli.path).map_err(anyhow::Error::msg)?;
     // A config that exists but cannot be read refuses to boot: silently
     // starting a local chain would hide the user's saved fork setting.
@@ -494,17 +570,8 @@ async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
     let mut network = config.resolve_network().map_err(|error| anyhow::anyhow!("{error} Fix [[networks]] or [network] in .chasm/chasm.toml."))?;
     let remappings = config.remappings.clone();
 
-    let mut listener = None;
-    for _ in 0..75 {
-        match tokio::net::TcpListener::bind("127.0.0.1:3000").await {
-            Ok(bound) => {
-                listener = Some(bound);
-                break;
-            }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
-        }
-    }
-    let listener = listener.ok_or_else(|| anyhow::anyhow!("Port 3000 stayed busy; close other Chasm instances."))?;
+    let listener = bind_gateway(gateway_port).await?;
+    let debug_authority = gateway_authority(&listener)?;
 
     let reservation = std::net::TcpListener::bind("127.0.0.1:8545")
         .map_err(|_| anyhow::anyhow!("Local Anvil port 8545 is already in use. Close the owning application before opening this project."))?;
@@ -518,7 +585,7 @@ async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
             let Some(previous) = network::fallback_settings(&root, &network.profile_id) else { anyhow::bail!("{error:#}") };
             let target = config.profile(&network.profile_id).map(|profile| profile.title().to_string()).unwrap_or_else(|| network.profile_id.clone());
             let previous_id = previous.profile_id.clone();
-            anvil.stop();
+            anvil.stop().map_err(|cleanup| anyhow::anyhow!("{error:#}; Anvil cleanup unconfirmed, previous profile was not started: {cleanup:#}"))?;
             let (source, exec, source_error, optimism) = start_network(&mut anvil, &previous).await
                 .map_err(|second| anyhow::anyhow!("{error:#} Booting the previous profile {previous_id} also failed: {second:#}"))?;
             // Keep the saved config in step with the network that now runs.
@@ -548,6 +615,7 @@ async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
         execution_chain_id,
     };
     let mut debugger_config = cli.debugger_config(root.clone())?;
+    debugger_config.port = debug_authority.port();
     let build_root = root.clone();
     let build_remappings = remappings.clone();
     debugger_config.build_info = Some(Arc::new(move || {
@@ -562,7 +630,7 @@ async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
     });
     let services = Services { anvil, manager, gateway_shutdown: Some(gateway_shutdown), gateway };
 
-    let mut state = DesktopState::new(root.clone(), zoom);
+    let mut state = DesktopState::new_with_debug_authority(root.clone(), zoom, debug_authority);
     state.network = network;
     state.fork_chain_id = fork_chain_id;
     state.fork_optimism = optimism;
@@ -575,14 +643,14 @@ async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
     match compile_workspace_report(&root) {
         Ok(report) => {
             let warning = report.warning();
-            state.compile_label = format!("{} contracts", report.contracts.len());
-            state.storage_layouts = report.layouts;
-            state.runtimes = report.runtimes;
-            state.replace_compiled_contracts(report.contracts);
+            state.compile_label = format!("{} contract{}", report.contracts.len(), if report.contracts.len() == 1 { "" } else { "s" });
+            state.accept_compile_report(report);
             if let Some(warning) = warning { state.notice = warning; }
             state.push_log("Workspace compile finished.".into());
         }
         Err(error) => {
+            state.build_state = session::BuildState::Failed;
+            state.replace_compiled_contracts(Vec::new());
             state.compile_label = "Compile failed".into();
             state.notice = error.clone();
             state.push_log(error);
@@ -618,7 +686,7 @@ async fn boot(cli: Cli, zoom: f32) -> anyhow::Result<(Services, DesktopState)> {
         if state.notice.is_empty() { state.notice = text.clone(); }
         state.push_log(text);
     }
-    match establish_debugger(&state.client).await {
+    match establish_debugger_at(&state.client, state.debug_authority).await {
         Ok(csrf) => {
             state.csrf = csrf;
             state.debugger_label = "Debugger ready".into();
@@ -909,17 +977,9 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                 }
                 "jobs" => ui.global::<PanelLogic>().invoke_dock("jobs".into(), -1),
                 "reopen" => {
-                    let mut state = held.lock().unwrap();
-                    if state.can_change_workspace() {
-                        let path = state.workspace.clone();
-                        state.next_workspace = Some(path);
-                        state.workspace_busy = true;
-                        state.status_left = "Reopening the project…".into();
-                        state.active = false;
-                        drop(state);
-                        let _ = slint::quit_event_loop();
-                        return;
-                    }
+                    let path = held.lock().unwrap().workspace.clone();
+                    request_exit(&weak, &held, &rt, ExitIntent::Open(path));
+                    return;
                 }
                 _ => return,
             }
@@ -931,11 +991,13 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
     {
         let weak = ui.as_weak();
         let held = state.clone();
-        ui.global::<Logic>().on_quit(move || request_close(&weak, &held));
+        let rt = runtime.clone();
+        ui.global::<Logic>().on_quit(move || request_exit(&weak, &held, &rt, ExitIntent::Close));
         let weak = ui.as_weak();
         let held = state.clone();
+        let rt = runtime.clone();
         ui.window().on_close_requested(move || {
-            request_close(&weak, &held);
+            request_exit(&weak, &held, &rt, ExitIntent::Close);
             slint::CloseRequestResponse::KeepWindowShown
         });
     }
@@ -1050,6 +1112,7 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
         let token = {
             let mut state = held.lock().unwrap();
             if state.transition_pending() || !state.workspace_ready { return; }
+            state.build_state = session::BuildState::Compiling;
             state.compile_label = "Compiling…".into();
             state.begin_request(Operation::Compile, "compile workspace", false)
         };
@@ -1069,11 +1132,9 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                     match compiled {
                         Ok(report) => {
                             let warning = report.warning();
-                            state.compile_label = format!("{} contracts", report.contracts.len());
+                            state.compile_label = format!("{} contract{}", report.contracts.len(), if report.contracts.len() == 1 { "" } else { "s" });
                             state.notice.clear();
-                            state.storage_layouts = report.layouts;
-                            state.runtimes = report.runtimes;
-                            state.replace_compiled_contracts(report.contracts);
+                            state.accept_compile_report(report);
                             for warning in [config_warning, warning].into_iter().flatten() {
                                 if !state.notice.is_empty() { state.notice.push('\n'); }
                                 state.notice.push_str(&warning);
@@ -1081,6 +1142,7 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                             state.push_log("Recompile finished.".into());
                         }
                         Err(error) => {
+                            state.build_state = session::BuildState::Failed;
                             state.compile_label = "Compile failed".into();
                             // An unmapped library import is the usual cause; name the fix.
                             let missing: Vec<&str> = toolchain::missing_imports(&state.workspace).iter().map(|library| library.title).collect();
@@ -1185,6 +1247,7 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
             let _lease = lease;
             let name = prepared.name;
             let origin = prepared.origin;
+            let artifact_id = prepared.artifact_id;
             let point = chain_tools::snapshot(&prepared.rpc).await.ok();
             // The same creation as a call, for Debug this call when the estimate reverts.
             let creation_call = serde_json::json!({
@@ -1196,14 +1259,14 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
             let result = contract_service::deploy(prepared.rpc, prepared.key, prepared.creation, prepared.value, prepared.chain_id, owned).await;
             let _ = slint::invoke_from_event_loop(move || {
                 let mut state = held_task.lock().unwrap();
-                if let Some((id, block)) = point {
-                    let keys = state.current_deployment_keys();
-                    state.push_timeline(id, block, format!("before deploy {name}"), keys);
-                }
                 let summary = result.as_ref().map(|result| result.simple.clone()).map_err(Clone::clone);
                 let transaction_hash = result.as_ref().ok().and_then(|result| result.context.request["transactionHash"].as_str()).map(str::to_string);
                 state.finish_request(&token, &summary, transaction_hash.clone());
                 if !state.active || state.workspace_epoch != token.workspace_epoch || state.network_epoch != token.network_epoch || state.rpc != token.rpc { return; }
+                if let Some((id, block)) = point {
+                    let keys = state.current_deployment_keys();
+                    state.push_timeline(id, block, format!("before deploy {name}"), keys);
+                }
                 state.deploy_busy = false;
                 if let Some(hash) = transaction_hash { state.last_tx = hash; }
                 match result {
@@ -1213,7 +1276,7 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                         let confirmed = result.context.request["submissionState"] == "confirmed" && result.raw["result"]["status"] == "0x1";
                         if confirmed {
                             if let Some(address) = address {
-                                match state.complete_deployment(&origin, &name, &address, &token) {
+                                match state.complete_deployment(&origin, &name, &address, &token, &artifact_id) {
                                     Ok(Some(instance)) => {
                                         state.notice.clear();
                                         state.status_left = format!("Deployed {name}");
@@ -1222,7 +1285,7 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                                             state.select_document(index as i32);
                                         }
                                     }
-                                    Ok(None) => state.status_left = format!("Deployed {name}; the originating tab was closed"),
+                                    Ok(None) => state.status_left = format!("Deployed {name}; no tab was bound"),
                                     Err(error) => state.notice = error,
                                 }
                             } else { state.notice = "The confirmed receipt has no valid contract address. Check the transaction before retrying.".into(); }
@@ -1320,7 +1383,10 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
     ui.global::<Logic>().on_explorer_edited(move |input| {
         let mut state = held.lock().unwrap();
         if state.transition_pending() || input.len() > 4096 { return; }
-        state.explorer_input = input.to_string();
+        if state.explorer_input != input.as_str() {
+            state.explorer_input = input.to_string();
+            state.explorer_result.clear();
+        }
         drop(state);
         paint(&weak, &held);
     });
@@ -1508,6 +1574,7 @@ struct PreparedDeployment {
     /// Public signer address, for replaying the creation as a call.
     from: String,
     origin: String,
+    artifact_id: contract_state::ArtifactId,
     rpc: String,
     key: String,
     creation: Vec<u8>,
@@ -1522,14 +1589,17 @@ fn prepare_deployment(state: &DesktopState) -> Result<PreparedDeployment, String
         return Err(problem);
     }
     let name = state.selected_contract.clone().ok_or("Select a contract before deploying.")?;
-    let contract = state.contracts.iter().find(|contract| contract.name == name)
-        .ok_or("The selected contract is not available in the current build.")?;
+    let origin = state.deployment_origin_document().ok_or("The originating contract document is unavailable.")?;
+    let doc = state.documents.iter().find(|doc| doc.id == origin).ok_or("The originating contract document is unavailable.")?;
+    let contract = state.document_artifact(doc).filter(|contract| contract.name == name)
+        .ok_or("The selected artifact is missing or changed.")?;
+    let artifact_id = contract.artifact_id.clone().ok_or("The selected artifact has no identity.")?;
     let draft = state.selected_deployment_draft();
     let creation = deployment::prepare_creation(&contract.bytecode, contract.constructor.as_ref(), &draft)?;
     let key = state.wallet_key.clone().filter(|key| !key.trim().is_empty())
         .ok_or("Select a signing account before deploying.")?;
     let chain_id = state.known_execution_chain_id().ok_or("The node's chain id is not known yet; wait for the workspace to finish loading, then deploy again.")?;
-    Ok(PreparedDeployment { name, from: state.wallet_address.clone(), origin: state.deployment_origin_document().unwrap_or_default(), rpc: state.rpc.clone(), key, creation, value: draft.value_wei, chain_id })
+    Ok(PreparedDeployment { name, from: state.wallet_address.clone(), origin, artifact_id, rpc: state.rpc.clone(), key, creation, value: draft.value_wei, chain_id })
 }
 
 fn deployment_presentation(state: &DesktopState, doc: &session::Document) -> DeploymentView {
@@ -1727,16 +1797,127 @@ fn wire_keystore_actions(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runt
     });
 }
 
-fn request_close(weak: &Weak<MainWindow>, state: &Arc<Mutex<DesktopState>>) {
-    let mut state = state.lock().unwrap();
-    if !state.can_change_workspace() || state.folder_picker_busy {
-        state.notice = "Wait for the current wallet or chain operation to finish before closing.".into();
-        if let Some(ui) = weak.upgrade() { render(&ui, &state); }
-        return;
+#[derive(Clone)]
+enum ExitIntent {
+    Close,
+    Open(std::path::PathBuf),
+}
+
+struct ExitSnapshot {
+    workspace: std::path::PathBuf,
+    workspace_epoch: u64,
+    network_epoch: u64,
+    identity: Option<network::NetworkIdentity>,
+    rpc: String,
+    deployments: Vec<(String, String)>,
+    tabs: Vec<(String, String)>,
+    signer: Option<network::SignerChoice>,
+    workspace_ready: bool,
+}
+
+impl ExitSnapshot {
+    fn capture(state: &DesktopState) -> Self {
+        Self {
+            workspace: state.workspace.clone(), workspace_epoch: state.workspace_epoch,
+            network_epoch: state.network_epoch, identity: state.network_identity.clone(), rpc: state.rpc.clone(),
+            deployments: state.current_network_deployments(), tabs: state.current_network_tabs(),
+            signer: state.saved_signer(), workspace_ready: state.workspace_ready,
+        }
     }
-    state.pending_workspace = None;
-    state.active = false;
-    let _ = slint::quit_event_loop();
+
+    fn matches(&self, state: &DesktopState) -> bool {
+        state.active && state.workspace_busy && state.workspace == self.workspace
+            && state.workspace_epoch == self.workspace_epoch && state.network_epoch == self.network_epoch
+            && state.network_identity == self.identity && state.rpc == self.rpc
+            && state.workspace_ready == self.workspace_ready
+            && state.current_network_deployments() == self.deployments
+            && state.current_network_tabs() == self.tabs && state.saved_signer() == self.signer
+    }
+}
+
+fn request_exit(weak: &Weak<MainWindow>, held: &Arc<Mutex<DesktopState>>, runtime: &tokio::runtime::Handle, intent: ExitIntent) {
+    let (snapshot, lease, held_checkpoint) = {
+        let mut state = held.lock().unwrap();
+        if !state.active || !state.can_change_workspace() || state.folder_picker_busy {
+            state.notice = "Wait for the current operation to finish before closing or changing projects.".into();
+            if let Some(ui) = weak.upgrade() { render(&ui, &state); }
+            return;
+        }
+        if !state.workspace_ready && state.owned_node.is_some() {
+            state.notice = "The network is not ready to save; the project remains open.".into();
+            if let Some(ui) = weak.upgrade() { render(&ui, &state); }
+            return;
+        }
+        let held = state.profile_state_held;
+        let warned = state.close_without_save.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10));
+        if held && !warned {
+            state.close_without_save = Some(std::time::Instant::now());
+            state.notice = "The saved checkpoint is held because it cannot be updated safely, so the latest changes will not be saved. Close again within a few seconds to leave without saving, or keep working.".into();
+            if let Some(ui) = weak.upgrade() { render(&ui, &state); }
+            return;
+        }
+        let Some(lease) = state.mutation_gate.try_acquire() else {
+            state.notice = "Wait for the current chain operation to finish before closing or changing projects.".into();
+            if let Some(ui) = weak.upgrade() { render(&ui, &state); }
+            return;
+        };
+        let snapshot = ExitSnapshot::capture(&state);
+        state.workspace_busy = true;
+        state.status_left = "Saving the current network before leaving…".into();
+        (snapshot, lease, held)
+    };
+    paint(weak, held);
+    let weak = weak.clone();
+    let held = held.clone();
+    runtime.spawn(async move {
+        let result: Result<Option<std::path::PathBuf>, String> = if snapshot.workspace_ready {
+            if held_checkpoint {
+                network::save_held_candidate(&held).await.map(Some)
+            } else {
+                network::save_running_profile(&held).await.and_then(|saved| {
+                    if saved { Ok(None) } else { Err("The current network state was not saved.".into()) }
+                })
+            }
+        } else {
+            Ok(None)
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let _lease = lease;
+            let mut state = held.lock().unwrap();
+            if !snapshot.matches(&state) {
+                if state.active && state.workspace_busy {
+                    state.workspace_busy = false;
+                    state.notice = "The workspace changed during save; the project remains open.".into();
+                }
+                drop(state);
+                paint(&weak, &held);
+                return;
+            }
+            if let Err(error) = &result {
+                state.workspace_busy = false;
+                state.next_workspace = None;
+                state.notice = format!("Could not save the current network: {error} The project remains open.");
+                state.status_left = "Project remains open".into();
+                drop(state);
+                paint(&weak, &held);
+                return;
+            }
+            if let Ok(Some(candidate)) = &result {
+                state.push_log(format!(
+                    "Left the held profile without saving: the latest chain state was written to {} and is not restored automatically.",
+                    candidate.display()
+                ));
+            }
+            state.profile_state_saved = snapshot.workspace_ready && !held_checkpoint;
+            state.close_without_save = None;
+            state.pending_workspace = None;
+            state.next_workspace = match intent { ExitIntent::Close => None, ExitIntent::Open(path) => Some(path) };
+            state.wallet_generation = state.wallet_generation.wrapping_add(1);
+            state.active = false;
+            drop(state);
+            let _ = slint::quit_event_loop();
+        });
+    });
 }
 
 fn wire_file_actions(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runtime::Handle) {
@@ -1759,6 +1940,7 @@ fn wire_file_actions(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime:
         paint(&weak, &held);
         let weak = weak.clone();
         let held = held.clone();
+        let rt = runtime_open.clone();
         runtime_open.spawn(async move {
             let result = tokio::task::spawn_blocking(move || platform::pick_folder(initial.as_deref())).await;
             let _ = slint::invoke_from_event_loop(move || {
@@ -1768,10 +1950,10 @@ fn wire_file_actions(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime:
                 match result {
                     Ok(Ok(Some(path))) => match platform::validate_workspace(&path) {
                         Ok(path) => {
-                            if state.accept_project_folder(path) {
-                                if let Some(ui) = weak.upgrade() { render(&ui, &state); }
-                                state.active = false;
-                                let _ = slint::quit_event_loop();
+                            if state.accept_project_folder(path.clone()) {
+                                drop(state);
+                                request_exit(&weak, &held, &rt, ExitIntent::Open(path));
+                                return;
                             }
                         }
                         Err(error) => state.notice = error,
@@ -1788,28 +1970,29 @@ fn wire_file_actions(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime:
     on_void!(ui, state, on_cancel_open_folder, |state: &mut DesktopState| state.pending_workspace = None);
     let weak = ui.as_weak();
     let held = state.clone();
+    let rt = runtime.clone();
     ui.global::<Logic>().on_confirm_open_folder(move || {
-        let mut state = held.lock().unwrap();
-        if !state.can_change_workspace() { return; }
-        let Some(path) = state.pending_workspace.as_ref() else { return };
-        match platform::validate_workspace(path) {
-            Ok(path) => {
-                state.pending_workspace = None;
-                state.next_workspace = Some(path);
-                state.workspace_busy = true;
-                state.wallet_generation = state.wallet_generation.wrapping_add(1);
-                state.status_left = "Closing the current project…".into();
-                if let Some(ui) = weak.upgrade() { render(&ui, &state); }
-                state.active = false;
-                let _ = slint::quit_event_loop();
-            }
+        let pending = {
+            let state = held.lock().unwrap();
+            if !state.can_change_workspace() { return; }
+            state.pending_workspace.clone()
+        };
+        let Some(path) = pending else { return };
+        match platform::validate_workspace(&path) {
+            Ok(path) => request_exit(&weak, &held, &rt, ExitIntent::Open(path)),
             Err(error) => {
+                let mut state = held.lock().unwrap();
                 state.pending_workspace = None;
                 state.notice = error;
-                if let Some(ui) = weak.upgrade() { render(&ui, &state); }
+                drop(state);
+                paint(&weak, &held);
             }
         }
     });
+}
+
+fn explorer_request_is_current(state: &DesktopState, token: &jobs::RequestToken, query: &str) -> bool {
+    state.accepts_request(token) && state.explorer_input == query
 }
 
 fn search_chain(weak: Weak<MainWindow>, state: Arc<Mutex<DesktopState>>, runtime: tokio::runtime::Handle, query: String) {
@@ -1829,7 +2012,7 @@ fn search_chain(weak: Weak<MainWindow>, state: Arc<Mutex<DesktopState>>, runtime
         let _ = slint::invoke_from_event_loop(move || {
             let mut state = held.lock().unwrap();
             state.finish_request(&token, &result, None);
-            if state.accepts_request(&token) {
+            if explorer_request_is_current(&state, &token, &query) {
                 match result {
                     Ok(text) => {
                         state.explorer_result = text;
@@ -2094,6 +2277,31 @@ fn keep_rows<T: Clone + PartialEq + 'static>(shown: ModelRc<T>, next: ModelRc<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_checkpoint_metadata_requires_a_hold() {
+        // A complete restore of a modern checkpoint stays re-savable even with deployments.
+        assert!(!checkpoint_restore_incomplete(0, 0, 0, 0, true, false));
+        assert!(!checkpoint_restore_incomplete(2, 2, 3, 3, true, false));
+        // A missing deployment, tab or signer, or an accounts-only restore, holds it.
+        assert!(checkpoint_restore_incomplete(1, 2, 3, 3, true, false));
+        assert!(checkpoint_restore_incomplete(2, 2, 2, 3, true, false));
+        assert!(checkpoint_restore_incomplete(2, 2, 3, 3, false, false));
+        assert!(checkpoint_restore_incomplete(2, 2, 3, 3, true, true));
+    }
+
+    #[test]
+    fn explorer_lookup_cannot_replace_results_after_query_changes() {
+        let mut state = DesktopState::new(std::path::PathBuf::new(), 1.0);
+        state.explorer_input = "first".into();
+        let first = state.begin_request(Operation::Explorer, "explorer lookup", false);
+        assert!(explorer_request_is_current(&state, &first, "first"));
+        state.explorer_input = "second".into();
+        assert!(!explorer_request_is_current(&state, &first, "first"));
+        let second = state.begin_request(Operation::Explorer, "explorer lookup", false);
+        assert!(!explorer_request_is_current(&state, &first, "first"));
+        assert!(explorer_request_is_current(&state, &second, "second"));
+    }
 
     #[test]
     fn contract_owners_share_controllers_without_retargeting_or_starting_unowned_jobs() {

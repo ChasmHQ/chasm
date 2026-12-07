@@ -1,0 +1,16 @@
+usage: chasm compile [-h] [--solc SOLC] [--solc-binary PATH] [-y] [--no-install] [--no-cache]
+                     [--force]
+                     contracts
+
+positional arguments:
+  contracts           directory or file of .sol sources
+
+options:
+  -h, --help          show this help message and exit
+  --solc SOLC
+  --solc-binary PATH
+  -y, --yes           assume yes: write foundry.toml and install missing libraries without
+                      prompting
+  --no-install        never fetch a library; fail if an import is not already on disk
+  --no-cache          write nothing: no build cache, no out/ artifacts
+  --force             recompile even if the cache has this build

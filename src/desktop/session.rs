@@ -52,6 +52,7 @@ pub struct FunctionInfo {
 
 #[derive(Clone, Debug)]
 pub struct ContractItem {
+    pub artifact_id: Option<super::contract_state::ArtifactId>,
     pub abi: ethers::abi::Abi,
     pub name: String,
     pub kind: String,
@@ -65,6 +66,7 @@ pub struct ContractItem {
 
 #[derive(Clone, Debug)]
 pub struct Document {
+    pub artifact_id: Option<super::contract_state::ArtifactId>,
     pub id: String,
     pub contract_view: super::contract_state::ContractView,
     pub title: String,
@@ -82,6 +84,7 @@ impl Document {
             _ => None,
         };
         Self {
+            artifact_id: None,
             id: super::contract_state::new_document_id(),
             contract_view: super::contract_state::ContractView::new(None),
             title,
@@ -165,6 +168,14 @@ pub enum ChainQuery {
     Invalid,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildState {
+    NotBuilt,
+    Compiling,
+    Ready,
+    Failed,
+}
+
 pub struct DesktopState {
     pub active: bool,
     pub startup_screen: bool,
@@ -183,6 +194,9 @@ pub struct DesktopState {
     pub send_busy: bool,
     pub rpc_busy: bool,
     pub mutation_gate: super::mutation_gate::MutationGate,
+    /// When the held-checkpoint warning was shown; a second close within a few
+    /// seconds leaves without saving.
+    pub close_without_save: Option<std::time::Instant>,
     pub activity: i32,
     pub submenu: i32,
     pub sidebar_width: f32,
@@ -192,6 +206,9 @@ pub struct DesktopState {
     pub zoom: f32,
     pub zoom_index: i32,
     pub contracts: Vec<ContractItem>,
+    pub build_state: BuildState,
+    imported_contracts: HashSet<String>,
+    ambiguous_artifacts: HashSet<String>,
     pub documents: Vec<Document>,
     pub active_document: i32,
     last_contracts_document: Option<String>,
@@ -220,6 +237,7 @@ pub struct DesktopState {
     /// once the workspace has more than a few deployments.
     pub expanded_instances: HashSet<String>,
     deployment_epochs: HashMap<(String, String), u64>,
+    deployment_artifacts: HashMap<(String, String, u64), super::contract_state::ArtifactId>,
     deployment_default_epoch: u64,
     pub macros: Vec<MacroNote>,
     pub logs: Vec<String>,
@@ -250,6 +268,7 @@ pub struct DesktopState {
     pub debug_build_info_id: String,
     pub debug_launch_summary: String,
     pub debug_prepared_launch: Option<super::debug_transport::PreparedLaunch>,
+    pub(crate) debug_authority: super::debug_transport::DebuggerAuthority,
     pub console: super::console::ConsoleState,
     pub layout: super::layout::Layout,
     pub explorer_input: String,
@@ -347,6 +366,14 @@ impl DesktopState {
     }
 
     pub fn new(workspace: PathBuf, zoom: f32) -> Self {
+        Self::new_with_debug_authority(workspace, zoom, Default::default())
+    }
+
+    pub(crate) fn new_with_debug_authority(
+        workspace: PathBuf,
+        zoom: f32,
+        debug_authority: super::debug_transport::DebuggerAuthority,
+    ) -> Self {
         Self {
             active: true,
             startup_screen: false,
@@ -365,6 +392,7 @@ impl DesktopState {
             send_busy: false,
             rpc_busy: false,
             mutation_gate: super::mutation_gate::MutationGate::default(),
+            close_without_save: None,
             activity: 0,
             submenu: 0,
             sidebar_width: 250.0,
@@ -374,6 +402,9 @@ impl DesktopState {
             zoom,
             zoom_index: zoom_index_for(zoom),
             contracts: Vec::new(),
+            build_state: BuildState::NotBuilt,
+            imported_contracts: HashSet::new(),
+            ambiguous_artifacts: HashSet::new(),
             documents: Vec::new(),
             active_document: -1,
             last_contracts_document: None,
@@ -394,6 +425,7 @@ impl DesktopState {
             collapsed_instances: HashSet::new(),
             expanded_instances: HashSet::new(),
             deployment_epochs: HashMap::new(),
+            deployment_artifacts: HashMap::new(),
             deployment_default_epoch: 1,
             macros: Vec::new(),
             logs: vec!["Desktop session ready. Activity changes keep this workspace.".into()],
@@ -422,6 +454,7 @@ impl DesktopState {
             debug_build_info_id: String::new(),
             debug_launch_summary: "Synthetic fixture selected. No project or chain transaction is implied.".into(),
             debug_prepared_launch: None,
+            debug_authority,
             console: super::console::ConsoleState::default(),
             layout: super::layout::Layout::preset(super::layout::Preset::Contracts),
             explorer_input: String::new(),
@@ -494,24 +527,67 @@ impl DesktopState {
         }
     }
 
+    pub fn artifact_block_reason(&self, name: Option<&str>) -> Option<&'static str> {
+        if name.is_some_and(|name| self.ambiguous_artifacts.contains(name)) {
+            return Some("This artifact name is ambiguous. Its import and workspace provenance cannot be distinguished safely.");
+        }
+        match self.build_state {
+            BuildState::Ready => None,
+            BuildState::NotBuilt => Some("Compile the workspace before using artifacts; verified imports are temporarily blocked too."),
+            BuildState::Compiling => Some("The workspace is compiling; artifacts and verified imports are temporarily blocked."),
+            BuildState::Failed => Some("The last workspace compile failed. Fix the errors and compile again; verified imports are temporarily blocked too."),
+        }
+    }
+
+    pub fn document_artifact(&self, doc: &Document) -> Option<&ContractItem> {
+        let name = doc.contract_name()?;
+        let id = doc.artifact_id.as_ref()?;
+        let contract = unique_contract(&self.contracts, name)?;
+        (contract.artifact_id.as_ref() == Some(id)).then_some(contract)
+    }
+
+    pub fn accept_compile_report(&mut self, report: CompileReport) {
+        self.build_state = BuildState::Ready;
+        self.ambiguous_artifacts.extend(report.ambiguous_names);
+        let mut contracts = report.contracts;
+        let mut layouts = report.layouts;
+        let mut runtimes = report.runtimes;
+        for imported in self.contracts.iter().filter(|item| self.imported_contracts.contains(&item.name)) {
+            if contracts.iter().any(|contract| contract.name == imported.name) {
+                self.ambiguous_artifacts.insert(imported.name.clone());
+                layouts.remove(&imported.name);
+                runtimes.remove(&imported.name);
+            } else if let Some(layout) = self.storage_layouts.get(&imported.name) {
+                layouts.insert(imported.name.clone(), layout.clone());
+            }
+            contracts.push(imported.clone());
+        }
+        self.storage_layouts = layouts;
+        self.runtimes = runtimes;
+        self.replace_compiled_contracts(contracts);
+    }
+
     pub fn replace_compiled_contracts(&mut self, mut contracts: Vec<ContractItem>) {
+        for name in &self.imported_contracts {
+            self.ambiguous_artifacts.insert(name.clone());
+        }
+        self.imported_contracts.retain(|name| contracts.iter().any(|item| &item.name == name));
         // Verified imports stay listed across recompiles, read from their
         // cache — only the ones for the chain this node forks, if known.
         let mut names: HashSet<String> = contracts.iter().map(|item| item.name.clone()).collect();
         for imported in super::contract_import::reload(&self.workspace, self.fork_chain_id) {
-            if contracts.iter().any(|item| item.name == imported.contract.name) {
+            if names.contains(&imported.contract.name)
+                || self.documents.iter().any(|doc| doc.contract_name() == Some(imported.contract.name.as_str()))
+            {
+                self.ambiguous_artifacts.insert(imported.contract.name.clone());
                 continue;
             }
-            // Two imports can share the `Name@abcd` shape; with the chain in
-            // the name they stay distinguishable in the Contracts list.
-            let name = match names.contains(&imported.contract.name) {
-                true => format!("{}@{}", imported.contract.name, imported.import.chain),
-                false => imported.contract.name.clone(),
-            };
+            let name = imported.contract.name.clone();
             if let Some(layout) = imported.layout {
                 self.storage_layouts.insert(name.clone(), layout);
             }
             names.insert(name.clone());
+            self.imported_contracts.insert(name.clone());
             let mut item = imported.contract;
             item.name = name;
             contracts.push(item);
@@ -546,6 +622,10 @@ impl DesktopState {
         }
         if cleared > 0 {
             self.notice = format!("Cleared {cleared} function selection(s) that are unavailable or ambiguous in the new ABI.");
+        }
+        if !self.ambiguous_artifacts.is_empty() {
+            if !self.notice.is_empty() { self.notice.push('\n'); }
+            self.notice.push_str("Some artifact names have ambiguous provenance; affected imports and contracts are blocked.");
         }
     }
 
@@ -653,6 +733,8 @@ impl DesktopState {
         if let Some(index) = self.documents.iter().position(|doc| {
             doc.kind == 0
                 && doc.contract_name() == Some(item.name.as_str())
+                && doc.artifact_id == item.artifact_id
+                && doc.artifact_id.is_some()
                 && doc.contract_view.target.is_none()
         }) {
             self.select_document(index as i32);
@@ -720,10 +802,14 @@ impl DesktopState {
             self.select_document(index as i32);
             return true;
         }
+        let key = deployment_key(&deployment);
+        let artifact_id = self.deployment_artifacts.get(&(key.0, key.1, epoch)).cloned();
         let title = self.next_contract_title(&deployment.name);
         let mut doc = Document::new(title, String::new(), 0);
         doc.contract_name = Some(deployment.name.clone());
+        doc.artifact_id = artifact_id.clone();
         doc.contract_view.target = Some(super::contract_state::Target {
+            artifact_id,
             contract: deployment.name,
             address: deployment.address,
             deployment_id: Some(id.to_string()),
@@ -795,21 +881,32 @@ impl DesktopState {
     /// its address, so it can be called at once.
     pub fn open_import(&mut self, imported: super::contract_import::Imported) {
         let name = imported.contract.name.clone();
-        let mut imports = super::contract_import::saved(&self.workspace);
-        imports.retain(|item| !(item.chain == imported.import.chain && item.address == imported.import.address));
-        imports.push(imported.import.clone());
-        if let Err(error) = super::contract_import::save(&self.workspace, &imports) {
+        let saved = super::contract_import::saved(&self.workspace).and_then(|mut imports| {
+            imports.retain(|item| !(item.chain == imported.import.chain && item.address == imported.import.address));
+            imports.push(imported.import.clone());
+            super::contract_import::save(&self.workspace, &imports)
+        });
+        if let Err(error) = saved {
             self.notice = format!("Imported, but the import list was not saved: {error}");
         }
-        if let Some(layout) = imported.layout {
+        let collision = self.contracts.iter().any(|item| item.name == name)
+            || self.documents.iter().any(|doc| doc.contract_name() == Some(name.as_str()));
+        if collision {
+            self.ambiguous_artifacts.insert(name.clone());
+            if !self.notice.is_empty() { self.notice.push('\n'); }
+            self.notice.push_str(&format!("Import {name} shares an artifact name. Both artifacts are retained but blocked until their provenance can be distinguished."));
+        } else if let Some(layout) = imported.layout {
             self.storage_layouts.insert(name.clone(), layout);
         }
-        self.contracts.retain(|item| item.name != name);
+        self.imported_contracts.insert(name.clone());
+        let artifact_id = imported.contract.artifact_id.clone();
         self.contracts.push(imported.contract);
         let title = self.next_contract_title(&name);
         let mut doc = Document::new(title, String::new(), 0);
         doc.contract_name = Some(name.clone());
+        doc.artifact_id = artifact_id.clone();
         doc.contract_view.target = Some(super::contract_state::Target {
+            artifact_id,
             contract: name.clone(),
             address: imported.import.address.clone(),
             deployment_id: None,
@@ -838,6 +935,7 @@ impl DesktopState {
         };
         let title = self.next_contract_title(&name);
         let mut doc = Document::new(title, body, 0);
+        doc.artifact_id = unique_contract(&self.contracts, &name).and_then(|item| item.artifact_id.clone());
         doc.contract_name = Some(name.clone());
         self.documents.push(doc);
         self.select_document(self.documents.len() as i32 - 1);
@@ -866,7 +964,8 @@ impl DesktopState {
             return false;
         };
         let unbound = self.documents.iter().position(|doc| {
-            doc.kind == 0 && doc.contract_name() == Some(name.as_str()) && doc.contract_view.target.is_none()
+            doc.kind == 0 && doc.contract_name() == Some(name.as_str()) && doc.artifact_id.is_some()
+                && doc.artifact_id == item.artifact_id && doc.contract_view.target.is_none()
         });
         match unbound {
             Some(index) => self.select_document(index as i32),
@@ -950,6 +1049,7 @@ impl DesktopState {
         contract_name: &str,
         address: &str,
         token: &RequestToken,
+        artifact_id: &super::contract_state::ArtifactId,
     ) -> Result<Option<String>, String> {
         if token.operation != Operation::Deploy
             || !self.active
@@ -988,10 +1088,7 @@ impl DesktopState {
             .documents
             .iter()
             .position(|doc| doc.kind == 0 && doc.id == origin_document_id);
-        if origin.is_some_and(|index| self.documents[index].contract_name() != Some(contract_name))
-        {
-            return Err("The originating document no longer refers to this contract; its address was not bound.".into());
-        }
+        self.deployment_artifacts.insert((key.0.clone(), key.1.clone(), token.network_epoch), artifact_id.clone());
         self.deployment_epochs.insert(key, token.network_epoch);
         self.deployments.push(deployment);
         let id = self
@@ -1002,7 +1099,15 @@ impl DesktopState {
                 "Deployment recorded, but its originating contract document was closed.".into();
             return Ok(None);
         };
+        if self.documents[origin].contract_name() != Some(contract_name)
+            || self.documents[origin].artifact_id.as_ref() != Some(artifact_id)
+            || self.document_artifact(&self.documents[origin]).is_none()
+        {
+            self.notice = "Deployment recorded, but its originating artifact changed; no tab was bound.".into();
+            return Ok(None);
+        }
         let target = super::contract_state::Target {
+            artifact_id: Some(artifact_id.clone()),
             contract: contract_name.to_string(),
             address: address.to_string(),
             deployment_id: Some(id),
@@ -1018,6 +1123,7 @@ impl DesktopState {
         } else {
             let title = self.next_contract_title(contract_name);
             let mut doc = Document::new(title, self.documents[origin].body.clone(), 0);
+            doc.artifact_id = self.documents[origin].artifact_id.clone();
             doc.contract_name = Some(contract_name.to_string());
             doc.contract_view.target = Some(target);
             self.documents.push(doc);
@@ -1028,6 +1134,13 @@ impl DesktopState {
             self.restore_contract_view();
         }
         Ok(Some(self.documents[index].id.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn complete_fixture_deployment(&mut self, origin: &str, name: &str, address: &str, token: &RequestToken) -> Result<Option<String>, String> {
+        let artifact_id = self.documents.iter().find(|doc| doc.id == origin)
+            .and_then(|doc| doc.artifact_id.clone()).ok_or("Fixture document has no artifact identity.")?;
+        self.complete_deployment(origin, name, address, token, &artifact_id)
     }
 
     pub fn set_contract_address(&mut self, address: String) -> bool {
@@ -1064,6 +1177,7 @@ impl DesktopState {
             None
         } else {
             Some(super::contract_state::Target {
+                artifact_id: self.documents[index].artifact_id.clone(),
                 contract,
                 address: address.clone(),
                 deployment_id: None,
@@ -1078,6 +1192,10 @@ impl DesktopState {
         view.revision = view.revision.wrapping_add(1);
         view.call_generation = view.call_generation.wrapping_add(1);
         view.storage_generation = view.storage_generation.wrapping_add(1);
+        view.variables_generation = view.variables_generation.wrapping_add(1);
+        view.variables.clear();
+        view.variables_busy = false;
+        view.variables_status.clear();
         view.result = None;
         view.storage.clear();
         view.storage_raw = None;
@@ -1106,7 +1224,7 @@ impl DesktopState {
         if doc.contract_name() != Some(name) {
             return None;
         }
-        let target = unique_contract(&self.contracts, name).filter(|item| item.kind == "src")?;
+        let target = self.document_artifact(owner_doc).filter(|item| item.kind == "src")?;
         Some((owner.to_string(), target))
     }
 
@@ -1194,6 +1312,9 @@ impl DesktopState {
         let Some((_, target)) = self.deployment_context(document_id) else {
             return "The selected contract is not in the current compile output or its originating document is closed. Compile it again before deploying.".into();
         };
+        if let Some(reason) = self.artifact_block_reason(Some(&target.name)) {
+            return reason.into();
+        }
         if self.transition_pending() || !self.workspace_ready || self.wallet_busy || self.send_busy
         {
             return "Finish the current confirmation or wallet operation before deploying.".into();
@@ -1464,12 +1585,16 @@ impl DesktopState {
             let current = self.deployment_epoch(&deployment) == previous;
             if current && kept.contains(&key) {
                 let old_id = self.deployment_id_for(&deployment);
+                if let Some(artifact_id) = self.deployment_artifacts.remove(&(key.0.clone(), key.1.clone(), previous)) {
+                    self.deployment_artifacts.insert((key.0.clone(), key.1.clone(), self.network_epoch), artifact_id);
+                }
                 self.deployment_epochs.insert(key, self.network_epoch);
                 surviving_ids.insert(old_id, self.deployment_id_for(&deployment));
                 self.deployments.push(deployment);
             } else if current {
                 // The address can be reused by the next deployment after a revert.
                 self.deployment_epochs.remove(&key);
+                self.deployment_artifacts.remove(&(key.0.clone(), key.1.clone(), previous));
                 dropped += 1;
             } else {
                 self.deployments.push(deployment);
@@ -1516,6 +1641,9 @@ impl DesktopState {
         }
         let removed_id = self.deployment_id(index);
         let removed = self.deployments.remove(index);
+        let key = deployment_key(&removed);
+        let epoch = self.deployment_epoch(&removed);
+        self.deployment_artifacts.remove(&(key.0, key.1, epoch));
         let mut detached = false;
         for doc in self.documents.iter_mut().filter(|doc| doc.kind == 0) {
             if let Some(target) = doc.contract_view.target.as_mut() {
@@ -1630,10 +1758,8 @@ impl DesktopState {
     }
 
     pub fn selected_contract_functions(&self) -> Vec<FunctionInfo> {
-        let Some(name) = self.selected_contract.as_deref() else {
-            return Vec::new();
-        };
-        unique_contract(&self.contracts, name)
+        self.documents.get(self.active_document as usize)
+            .and_then(|doc| self.document_artifact(doc))
             .map(|item| item.functions.clone())
             .unwrap_or_default()
     }
@@ -1655,9 +1781,7 @@ impl DesktopState {
         else {
             return false;
         };
-        let functions = self.documents[doc_index]
-            .contract_name()
-            .and_then(|name| unique_contract(&self.contracts, name))
+        let functions = self.document_artifact(&self.documents[doc_index])
             .map(|item| item.functions.clone())
             .unwrap_or_default();
         let selected = if index >= 0 && (index as usize) < functions.len() {
@@ -2221,6 +2345,7 @@ fn checked_abi_type_label(entry: &Value) -> Result<String, String> {
 
 pub struct CompileReport {
     pub contracts: Vec<ContractItem>,
+    pub ambiguous_names: HashSet<String>,
     pub skipped: usize,
     /// Storage layout per contract name, when the compiler emitted one.
     pub layouts: HashMap<String, Value>,
@@ -2233,6 +2358,8 @@ pub struct RuntimeInfo {
     pub code: Vec<u8>,
     pub source_map: String,
     pub source_path: String,
+    pub source_snapshot: Option<String>,
+    pub source_unit: Option<String>,
     /// solc source id of `source_path`; source map entries with another id
     /// are imports or compiler-generated code.
     pub source_id: Option<u32>,
@@ -2246,7 +2373,7 @@ impl CompileReport {
     pub fn warning(&self) -> Option<String> {
         (self.skipped > 0).then(|| {
             format!(
-                "Skipped {} artifact(s) with an invalid ABI or missing name.",
+                "Skipped {} artifact(s) with an invalid ABI, ambiguous name or missing name.",
                 self.skipped
             )
         })
@@ -2254,6 +2381,14 @@ impl CompileReport {
 }
 
 pub fn contracts_from_compile_report(raw: &str) -> Result<CompileReport, String> {
+    parse_compile_report(raw, None)
+}
+
+fn report_from_workspace(compiled: crate::compiler::WorkspaceCompile) -> Result<CompileReport, String> {
+    parse_compile_report(compiled.json(), Some(&compiled))
+}
+
+fn parse_compile_report(raw: &str, compiled: Option<&crate::compiler::WorkspaceCompile>) -> Result<CompileReport, String> {
     let value: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     if value.get("type").and_then(Value::as_str) != Some("compile_success") {
         return Err(value
@@ -2265,6 +2400,7 @@ pub fn contracts_from_compile_report(raw: &str) -> Result<CompileReport, String>
     let Some(items) = value.get("contracts").and_then(Value::as_array) else {
         return Ok(CompileReport {
             contracts: Vec::new(),
+            ambiguous_names: HashSet::new(),
             skipped: 0,
             layouts: HashMap::new(),
             runtimes: HashMap::new(),
@@ -2274,28 +2410,15 @@ pub fn contracts_from_compile_report(raw: &str) -> Result<CompileReport, String>
     let mut skipped = 0;
     let mut layouts = HashMap::new();
     let mut runtimes = HashMap::new();
-    for item in items {
-        if let (Some(name), Some(code)) = (
-            item.get("name").and_then(Value::as_str),
-            item.pointer("/artifact/deployedBytecode/object").and_then(Value::as_str),
-        ) {
-            if let Ok(code) = ethers::utils::hex::decode(code.trim_start_matches("0x")) {
-                runtimes.insert(name.to_string(), RuntimeInfo {
-                    code,
-                    source_map: item.pointer("/artifact/deployedBytecode/sourceMap").and_then(Value::as_str).unwrap_or("").to_string(),
-                    source_path: item.get("source_path").and_then(Value::as_str).unwrap_or("").to_string(),
-                    source_id: item.pointer("/artifact/id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()),
-                    ast: item.pointer("/artifact/ast").filter(|ast| ast.is_object()).cloned(),
-                    variable: item.pointer("/artifact/deployedBytecode").map(super::trace_debug::variable_ranges).unwrap_or_default(),
-                });
-            }
-        }
-        if let (Some(name), Some(layout)) = (
-            item.get("name").and_then(Value::as_str),
-            item.pointer("/artifact/storageLayout").filter(|layout| layout["storage"].is_array()),
-        ) {
-            layouts.insert(name.to_string(), layout.clone());
-        }
+    let mut name_counts = HashMap::new();
+    for name in items.iter().filter_map(|item| item.get("name").and_then(Value::as_str).filter(|name| !name.is_empty())) {
+        *name_counts.entry(name).or_insert(0usize) += 1;
+    }
+    let ambiguous_names: HashSet<String> = name_counts.iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    for (index, item) in items.iter().enumerate() {
         let Some(name) = item
             .get("name")
             .and_then(Value::as_str)
@@ -2304,6 +2427,10 @@ pub fn contracts_from_compile_report(raw: &str) -> Result<CompileReport, String>
             skipped += 1;
             continue;
         };
+        if ambiguous_names.contains(name) {
+            skipped += 1;
+            continue;
+        }
         let kind = item
             .get("source_type")
             .and_then(Value::as_str)
@@ -2399,7 +2526,31 @@ pub fn contracts_from_compile_report(raw: &str) -> Result<CompileReport, String>
             skipped += 1;
             continue;
         };
+        if name_counts.get(name) == Some(&1) {
+            if let Some(layout) = item.pointer("/artifact/storageLayout").filter(|layout| layout["storage"].is_array()) {
+                layouts.insert(name.to_string(), layout.clone());
+            }
+            if let Some(code) = item.pointer("/artifact/deployedBytecode/object").and_then(Value::as_str)
+                .and_then(|code| ethers::utils::hex::decode(code.trim_start_matches("0x")).ok()) {
+                runtimes.insert(name.to_string(), RuntimeInfo {
+                    code,
+                    source_map: item.pointer("/artifact/deployedBytecode/sourceMap").and_then(Value::as_str).unwrap_or("").to_string(),
+                    source_path: item.get("source_path").and_then(Value::as_str).unwrap_or("").to_string(),
+                    source_snapshot: compiled.and_then(|compiled| compiled.provenance(index)).map(|(source, _)| source.to_owned()),
+                    source_unit: compiled.and_then(|compiled| compiled.provenance(index)).map(|(_, unit)| unit.to_owned()),
+                    source_id: item.pointer("/artifact/id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()),
+                    ast: item.pointer("/artifact/ast").filter(|ast| ast.is_object()).cloned(),
+                    variable: item.pointer("/artifact/deployedBytecode").map(super::trace_debug::variable_ranges).unwrap_or_default(),
+                });
+            }
+        }
+        let artifact_id = super::contract_state::ArtifactId::from_parts(&serde_json::json!({
+            "version": 1, "origin": "workspace", "name": name,
+            "source": item.get("source_path"), "abi": raw_abi, "bytecode": bytecode,
+            "storage_layout": artifact.and_then(|value| value.get("storageLayout")),
+        }));
         contracts.push(ContractItem {
+            artifact_id: Some(artifact_id),
             abi,
             name: name.to_string(),
             kind,
@@ -2410,7 +2561,7 @@ pub fn contracts_from_compile_report(raw: &str) -> Result<CompileReport, String>
             constructor_error: None,
         });
     }
-    Ok(CompileReport { contracts, skipped, layouts, runtimes })
+    Ok(CompileReport { contracts, ambiguous_names, skipped, layouts, runtimes })
 }
 
 #[cfg(test)]
@@ -2428,10 +2579,10 @@ pub fn compile_workspace_report(root: &Path) -> Result<CompileReport, String> {
     // Remappings and solc settings come from foundry.toml or chasm.toml, never both.
     let effective = crate::build_config::resolve(root)?;
     let (remappings, settings) = (effective.remappings.clone(), effective.compiler.clone());
-    let compile = || -> Result<String, String> {
+    let compile = || -> Result<crate::compiler::WorkspaceCompile, String> {
         Compiler::new_for_storage_layout_with_solc(root.to_path_buf(), remappings.clone(), &settings.solc)
             .and_then(|mut compiler| compiler.apply_settings(&settings).map(|_| compiler))
-            .and_then(|compiler| compiler.compile_to_json())
+            .and_then(|compiler| compiler.compile_workspace())
             .map_err(|error| error.to_string())
     };
     // solc can be interrupted (0xc000013a) while the desktop detaches from its
@@ -2444,7 +2595,7 @@ pub fn compile_workspace_report(root: &Path) -> Result<CompileReport, String> {
         Some(hint) => format!("{hint}\n\n{error}"),
         None => error,
     })?;
-    contracts_from_compile_report(&raw)
+    report_from_workspace(raw)
 }
 
 // ── Foundry workspace client ────────────────────────────────────────────────
@@ -2676,9 +2827,14 @@ fn address_from_private_key(key: &str) -> Result<String, String> {
 // ── Debugger gateway client ─────────────────────────────────────────────────
 
 pub async fn establish_debugger(client: &reqwest::Client) -> Result<String, String> {
+    establish_debugger_at(client, Default::default()).await
+}
+
+pub(crate) async fn establish_debugger_at(client: &reqwest::Client, authority: super::debug_transport::DebuggerAuthority) -> Result<String, String> {
     let response = client
-        .get("http://127.0.0.1:3000/api/debugger/capabilities")
-        .header("host", "127.0.0.1:3000")
+        .get(format!("{}/api/debugger/capabilities", authority.base()))
+        .header("host", authority.host())
+        .header("origin", authority.base())
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
@@ -2698,6 +2854,7 @@ pub async fn establish_debugger(client: &reqwest::Client) -> Result<String, Stri
 
 pub async fn debugger_command(
     client: &reqwest::Client,
+    authority: super::debug_transport::DebuggerAuthority,
     csrf: &str,
     session_id: &str,
     generation: u64,
@@ -2707,6 +2864,7 @@ pub async fn debugger_command(
 ) -> Result<Value, String> {
     debugger_post(
         client,
+        authority,
         csrf,
         &format!("/api/debugger/sessions/{session_id}/commands"),
         json!({
@@ -2721,17 +2879,16 @@ pub async fn debugger_command(
 }
 
 /// Registers a capture with the gateway; returns its resource id.
-pub async fn debugger_upload_capture(client: &reqwest::Client, csrf: &str, name: &str, content: Value) -> Result<String, String> {
-    let value = debugger_post(client, csrf, "/api/debugger/resources", json!({"kind": "capture", "name": name, "content": content})).await?;
+pub async fn debugger_upload_capture(client: &reqwest::Client, authority: super::debug_transport::DebuggerAuthority, csrf: &str, name: &str, content: Value) -> Result<String, String> {
+    let value = debugger_post(client, authority, csrf, "/api/debugger/resources", json!({"kind": "capture", "name": name, "content": content})).await?;
     value["id"].as_str().map(str::to_string).ok_or_else(|| "The gateway did not return a resource id.".into())
 }
 
-pub async fn debugger_snapshot(client: reqwest::Client, session_id: &str) -> Result<Value, String> {
+pub async fn debugger_snapshot(client: reqwest::Client, authority: super::debug_transport::DebuggerAuthority, session_id: &str) -> Result<Value, String> {
     let response = client
-        .get(format!(
-            "http://127.0.0.1:3000/api/debugger/sessions/{session_id}"
-        ))
-        .header("host", "127.0.0.1:3000")
+        .get(format!("{}/api/debugger/sessions/{session_id}", authority.base()))
+        .header("host", authority.host())
+        .header("origin", authority.base())
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
@@ -2749,14 +2906,14 @@ pub async fn debugger_snapshot(client: reqwest::Client, session_id: &str) -> Res
 
 pub async fn cancel_debugger(
     client: &reqwest::Client,
+    authority: super::debug_transport::DebuggerAuthority,
     csrf: &str,
     session_id: &str,
 ) -> Result<(), String> {
     let response = client
-        .delete(format!(
-            "http://127.0.0.1:3000/api/debugger/sessions/{session_id}"
-        ))
-        .header("host", "127.0.0.1:3000")
+        .delete(format!("{}/api/debugger/sessions/{session_id}", authority.base()))
+        .header("host", authority.host())
+        .header("origin", authority.base())
         .header("x-chasm-csrf", csrf)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -2802,17 +2959,8 @@ fn is_hash(value: &str) -> bool {
         && value[2..].chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
-fn hex_quantity(value: &str) -> String {
-    let value = value.trim();
-    let number = if let Some(hex) = value.strip_prefix("0x") {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        value.parse::<u64>().ok()
-    };
-    match number {
-        Some(number) => format!("0x{number:x}"),
-        None => "0x0".into(),
-    }
+fn hex_quantity(value: &str) -> Option<String> {
+    super::explorer_values::parse_wei(value.trim()).ok().map(|number| format!("{number:#x}"))
 }
 
 fn quantity_to_u64(value: &Value) -> Option<u64> {
@@ -2827,9 +2975,7 @@ fn quantity_to_dec(value: &Value) -> String {
 }
 
 fn wei_to_ether(value: &Value) -> String {
-    let text = value.as_str().unwrap_or("0x0");
-    let wei = u128::from_str_radix(text.trim_start_matches("0x"), 16).unwrap_or(0);
-    format_ether(wei)
+    super::explorer_values::format_wei_value(value).unwrap_or_else(|| "unknown".into())
 }
 
 fn short_hex(value: &str) -> String {
@@ -2886,26 +3032,27 @@ pub async fn lookup_chain(rpc: &str, query: &str) -> Result<String, String> {
                     json!([address, "latest"])
                 ),
             )?;
-            let code = code.as_str().unwrap_or("0x");
-            let kind = if code == "0x" || code.is_empty() {
-                "Address"
-            } else {
-                "Contract"
+            let code = code.as_str().and_then(|code| {
+                let hex = code.strip_prefix("0x")?;
+                (hex.len() % 2 == 0 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hex)
+            });
+            let kind = match code {
+                Some("") => "Address",
+                Some(_) => "Contract",
+                None => "Address or contract (code unavailable)",
             };
+            let code_size = code.map(|code| (code.len() / 2).to_string()).unwrap_or_else(|| "unknown".into());
             Ok(format!(
-                "{kind}\n{address}\n\nBalance   {} ETH\nNonce     {}\nCode      {} bytes",
+                "{kind}\n{address}\n\nBalance   {} ETH\nNonce     {}\nCode      {code_size} bytes",
                 wei_to_ether(&balance),
                 quantity_to_dec(&nonce),
-                code.len().saturating_sub(2) / 2,
             ))
         }
         ChainQuery::Hash(hash) => {
             let tx = rpc_call(&client, rpc, "eth_getTransactionByHash", json!([hash])).await?;
             if !tx.is_null() {
-                let receipt = rpc_call(&client, rpc, "eth_getTransactionReceipt", json!([hash]))
-                    .await
-                    .unwrap_or(Value::Null);
-                return Ok(format_transaction(&tx, &receipt));
+                let receipt = rpc_call(&client, rpc, "eth_getTransactionReceipt", json!([hash])).await;
+                return Ok(format_transaction(&tx, receipt.as_ref().map_err(|_| ())));
             }
             let block = rpc_call(&client, rpc, "eth_getBlockByHash", json!([hash, false])).await?;
             if block.is_null() {
@@ -2915,7 +3062,7 @@ pub async fn lookup_chain(rpc: &str, query: &str) -> Result<String, String> {
             }
         }
         ChainQuery::BlockNumber(number) => {
-            let tag = hex_quantity(&number);
+            let tag = hex_quantity(&number).ok_or("Block number is outside the supported uint256 range.")?;
             let block = rpc_call(&client, rpc, "eth_getBlockByNumber", json!([tag, false])).await?;
             if block.is_null() {
                 Err(format!("Block {number} does not exist."))
@@ -2938,8 +3085,8 @@ fn format_block(block: &Value) -> String {
     let txs = block
         .get("transactions")
         .and_then(Value::as_array)
-        .map(|items| items.len())
-        .unwrap_or(0);
+        .map(|items| items.len().to_string())
+        .unwrap_or_else(|| "unknown".into());
     format!(
         "Block #{}\nHash        {hash}\nParent      {parent}\nTimestamp   {}\nTransactions {txs}\nGas used    {}",
         quantity_to_dec(block.get("number").unwrap_or(&Value::Null)),
@@ -2948,38 +3095,56 @@ fn format_block(block: &Value) -> String {
     )
 }
 
-fn format_transaction(tx: &Value, receipt: &Value) -> String {
+fn format_transaction(tx: &Value, receipt: Result<&Value, ()>) -> String {
+    use super::explorer_values::{classify_receipt, ReceiptObservation, ReceiptStatus};
     let hash = tx.get("hash").and_then(Value::as_str).unwrap_or("unknown");
-    let to = tx
-        .get("to")
-        .and_then(Value::as_str)
-        .unwrap_or("Contract creation");
-    let status = match receipt.get("status").and_then(Value::as_str) {
-        Some("0x1") => "success",
-        Some("0x0") => "reverted",
-        _ => "pending",
+    let to = match tx.get("to") {
+        Some(Value::Null) => "Contract creation",
+        Some(Value::String(address)) => address.as_str(),
+        _ => "unknown",
     };
-    let created = receipt
-        .get("contractAddress")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let created = if created.is_empty() {
-        String::new()
-    } else {
-        format!("\nCreated     {created}")
+    let mined = tx.get("blockNumber").and_then(Value::as_str)
+        .is_some_and(|number| number.starts_with("0x") && super::explorer_values::parse_wei(number).is_ok());
+    let observation = match receipt {
+        Err(()) => ReceiptObservation::ReadError,
+        Ok(value) if value.is_null() && tx.get("blockNumber") == Some(&Value::Null) => ReceiptObservation::PendingTransaction,
+        Ok(value) if value.is_null() && mined => ReceiptObservation::MinedReceiptMissing,
+        Ok(value) if value.is_object() && mined => ReceiptObservation::Receipt { status: value.get("status").and_then(Value::as_str) },
+        _ => ReceiptObservation::Unknown,
     };
-    let input = tx.get("input").and_then(Value::as_str).unwrap_or("0x");
-    let logs = receipt.get("logs").and_then(Value::as_array).map(|logs| logs.len()).unwrap_or(0);
+    let status = match classify_receipt(observation) {
+        ReceiptStatus::Pending => "pending",
+        ReceiptStatus::Error => "unknown (receipt lookup failed)",
+        ReceiptStatus::MinedMissing => "unknown (mined transaction has no receipt)",
+        ReceiptStatus::Unknown => "unknown",
+        ReceiptStatus::Success => "success",
+        ReceiptStatus::Revert => "reverted",
+    };
+    let receipt = receipt.ok();
+    let created = receipt.and_then(|receipt| receipt.get("contractAddress"))
+        .and_then(Value::as_str).filter(|address| !address.is_empty())
+        .map_or_else(String::new, |address| format!("\nCreated     {address}"));
+    let input = tx.get("input").and_then(Value::as_str);
+    let input_hex = input.and_then(|input| input.strip_prefix("0x"))
+        .filter(|hex| hex.len() % 2 == 0 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let selector = match input_hex {
+        Some(hex) if hex.len() >= 8 => input.and_then(|input| input.get(..10)).unwrap_or("unknown"),
+        Some(_) => "none",
+        None => "unknown",
+    };
+    let input_bytes = input_hex.map(|hex| (hex.len() / 2).to_string()).unwrap_or_else(|| "unknown".into());
+    let logs = receipt.and_then(|receipt| receipt.get("logs")).and_then(Value::as_array)
+        .map(|logs| logs.len().to_string()).unwrap_or_else(|| "unknown".into());
+    let gas_used = receipt.and_then(|receipt| receipt.get("gasUsed")).unwrap_or(&Value::Null);
     format!(
-        "Transaction\nHash      {hash}\nStatus    {status}\nBlock     {}\nFrom      {}\nTo        {to}{created}\nValue     {} ETH\nNonce     {}\nGas used  {} of {}\nLogs      {logs}\nSelector  {}\nInput     {} bytes\n\n{input}",
+        "Transaction\nHash      {hash}\nStatus    {status}\nBlock     {}\nFrom      {}\nTo        {to}{created}\nValue     {} ETH\nNonce     {}\nGas used  {} of {}\nLogs      {logs}\nSelector  {selector}\nInput     {input_bytes} bytes\n\n{}",
         quantity_to_dec(tx.get("blockNumber").unwrap_or(&Value::Null)),
         tx.get("from").and_then(Value::as_str).unwrap_or("unknown"),
         wei_to_ether(tx.get("value").unwrap_or(&Value::Null)),
         quantity_to_dec(tx.get("nonce").unwrap_or(&Value::Null)),
-        quantity_to_dec(receipt.get("gasUsed").unwrap_or(&Value::Null)),
+        quantity_to_dec(gas_used),
         quantity_to_dec(tx.get("gas").unwrap_or(&Value::Null)),
-        if input.len() >= 10 { &input[..10] } else { "none" },
-        input.len().saturating_sub(2) / 2,
+        input.unwrap_or("unknown"),
     )
 }
 
@@ -3003,7 +3168,7 @@ pub async fn latest_chain(
             &client,
             rpc,
             "eth_getBlockByNumber",
-            json!([hex_quantity(&number.to_string()), true]),
+            json!([format!("0x{number:x}"), true]),
         )
         .await?;
         if !block.is_null() {
@@ -3046,13 +3211,15 @@ pub async fn latest_chain(
 
 async fn debugger_post(
     client: &reqwest::Client,
+    authority: super::debug_transport::DebuggerAuthority,
     csrf: &str,
     path: &str,
     body: Value,
 ) -> Result<Value, String> {
     let response = client
-        .post(format!("http://127.0.0.1:3000{path}"))
-        .header("host", "127.0.0.1:3000")
+        .post(format!("{}{path}", authority.base()))
+        .header("host", authority.host())
+        .header("origin", authority.base())
         .header("x-chasm-csrf", csrf)
         .timeout(std::time::Duration::from_secs(10))
         .json(&body)
@@ -3075,14 +3242,6 @@ fn request_id() -> String {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     )
-}
-
-fn format_ether(wei: u128) -> String {
-    let whole = wei / 1_000_000_000_000_000_000;
-    let frac = wei % 1_000_000_000_000_000_000;
-    let frac = format!("{frac:018}");
-    let frac = frac.trim_end_matches('0');
-    if frac.is_empty() { whole.to_string() } else { format!("{whole}.{frac}") }
 }
 
 #[cfg(test)]
@@ -3115,6 +3274,7 @@ mod tests {
         state.contracts = ["Vault", "Bank", "Token"]
             .into_iter()
             .map(|name| ContractItem {
+                artifact_id: Some(super::super::contract_state::ArtifactId(name.into())),
                 abi: Default::default(),
                 name: name.into(),
                 kind: "src".into(),
@@ -3594,6 +3754,7 @@ mod tests {
     fn activity_switch_keeps_documents_and_macros() {
         let mut state = DesktopState::new(PathBuf::from("."), 1.0);
         state.contracts.push(ContractItem {
+            artifact_id: Some(super::super::contract_state::ArtifactId("test".into())),
             abi: Default::default(),
             name: "WorkshopVault".into(),
             kind: "src".into(),
@@ -3624,6 +3785,7 @@ mod tests {
     fn deploy_and_wallet_docs_are_separate_tabs() {
         let mut state = DesktopState::new(PathBuf::from("."), 1.0);
         state.contracts.push(ContractItem {
+            artifact_id: Some(super::super::contract_state::ArtifactId("test".into())),
             abi: Default::default(),
             name: "Bank".into(),
             kind: "src".into(),
@@ -4446,8 +4608,31 @@ mod tests {
         );
         assert_eq!(classify_chain_query("0x12"), ChainQuery::Invalid);
         assert_eq!(classify_chain_query("latest"), ChainQuery::Invalid);
-        assert_eq!(hex_quantity("0"), "0x0");
-        assert_eq!(hex_quantity("12"), "0xc");
+        assert_eq!(hex_quantity("0").as_deref(), Some("0x0"));
+        assert_eq!(hex_quantity("12").as_deref(), Some("0xc"));
+        assert!(hex_quantity("not-a-number").is_none());
+        assert!(hex_quantity(&format!("0x1{}", "0".repeat(64))).is_none());
+    }
+
+    #[test]
+    fn explorer_does_not_replace_missing_values_with_zero_or_pending() {
+        let pending = json!({"hash":"synthetic", "blockNumber":null, "value":"0x0", "input":"0x"});
+        let mined = json!({"hash":"synthetic", "blockNumber":"0x1", "value":"0x100000000000000000000000000000000", "input":"0x"});
+        let missing = json!({"hash":"synthetic"});
+        assert!(format_transaction(&pending, Ok(&Value::Null)).contains("Status    pending"));
+        assert!(format_transaction(&pending, Err(())).contains("Status    unknown (receipt lookup failed)"));
+        assert!(format_transaction(&mined, Ok(&Value::Null)).contains("Status    unknown (mined transaction has no receipt)"));
+        assert!(format_transaction(&missing, Ok(&Value::Null)).contains("Status    unknown"));
+        let success = json!({"status":"0x1", "gasUsed":"0x5", "logs":[]});
+        assert!(format_transaction(&mined, Ok(&success)).contains("Status    success"));
+        assert!(format_transaction(&pending, Ok(&success)).contains("Status    unknown"));
+        let malformed = json!({"status":"0x2"});
+        let display = format_transaction(&mined, Ok(&malformed));
+        assert!(display.contains("Status    unknown"));
+        assert!(display.contains("Logs      unknown"));
+        assert!(!display.contains("Value     0 ETH"));
+        assert_eq!(wei_to_ether(&Value::Null), "unknown");
+        assert_eq!(wei_to_ether(&json!("not-a-quantity")), "unknown");
     }
 
     #[test]

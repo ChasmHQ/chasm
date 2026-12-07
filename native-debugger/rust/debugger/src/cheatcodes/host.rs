@@ -6,6 +6,7 @@
 //! in-memory fake the parity corpus is recorded against (`MemoryHost`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use chasm_revm_core::{CommandValue, DebugEngine, PrankConfig, StateCommand};
 use revm::primitives::{Address, B256, Bytes, U256};
@@ -212,9 +213,31 @@ impl CheatHost for MemoryHost {
     }
 }
 
+/// Session-local writes, with dynamic fallback to the caller's process environment.
+/// External environment changes remain visible for keys not written by this session.
+#[derive(Clone, Default)]
+pub struct SessionEnvironment {
+    values: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl SessionEnvironment {
+    fn key(name: &str) -> String {
+        if cfg!(windows) { name.to_ascii_uppercase() } else { name.to_string() }
+    }
+
+    fn get(&self, name: &str) -> Option<String> {
+        self.values.lock().unwrap_or_else(|error| error.into_inner()).get(&Self::key(name)).cloned().or_else(|| std::env::var(name).ok())
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        self.values.lock().unwrap_or_else(|error| error.into_inner()).insert(Self::key(name), value.to_string());
+    }
+}
+
 /// A `CheatHost` over a paused `DebugEngine`, matching Python's `_RevmState`.
 pub struct EngineHost<'a> {
     pub engine: &'a DebugEngine,
+    pub environment: &'a SessionEnvironment,
 }
 
 impl EngineHost<'_> {
@@ -348,18 +371,15 @@ impl CheatHost for EngineHost<'_> {
     }
 
     fn env_get(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+        self.environment.get(name)
     }
 
     fn env_set(&mut self, name: &str, value: &str) {
-        // Edition 2024 marks set_var unsafe because another thread could read the
-        // environment concurrently. The live session applies cheats from the thread
-        // that owns the engine, as Python does.
-        unsafe { std::env::set_var(name, value) };
+        self.environment.set(name, value);
     }
 
     fn env_exists(&self, name: &str) -> bool {
-        std::env::var(name).is_ok()
+        self.environment.get(name).is_some()
     }
 }
 
@@ -378,11 +398,12 @@ pub fn sync_prank(cheats: &CheatState, engine: &DebugEngine) -> Result<(), Cheat
 /// The cheatcode table as the live session installs it behind `VM_ADDRESS`.
 pub struct EngineCheats {
     pub state: CheatState,
+    environment: SessionEnvironment,
 }
 
 impl EngineCheats {
     pub fn new() -> Self {
-        Self { state: CheatState::new() }
+        Self { state: CheatState::new(), environment: SessionEnvironment::default() }
     }
 }
 
@@ -392,9 +413,33 @@ impl Default for EngineCheats {
     }
 }
 
+#[cfg(test)]
+mod environment_tests {
+    use super::SessionEnvironment;
+
+    #[test]
+    fn clones_share_writes_but_new_test_overlays_are_separate() {
+        let first = SessionEnvironment::default();
+        let clone = first.clone();
+        let second = SessionEnvironment::default();
+        first.set("CHASM_SYNTHETIC_TEST_KEY", "first");
+        second.set("CHASM_SYNTHETIC_TEST_KEY", "second");
+        assert_eq!(clone.get("CHASM_SYNTHETIC_TEST_KEY").as_deref(), Some("first"));
+        assert_eq!(second.get("CHASM_SYNTHETIC_TEST_KEY").as_deref(), Some("second"));
+    }
+}
+
 impl CheatHandler for EngineCheats {
+    fn fresh_for_test(&self) -> Result<Box<dyn CheatHandler>, String> {
+        Ok(Box::new(Self::new()))
+    }
+
+    fn set_environment(&mut self, environment: SessionEnvironment) {
+        self.environment = environment;
+    }
+
     fn apply(&mut self, engine: &DebugEngine, caller: Address, data: &[u8]) -> HostReply {
-        let mut host = EngineHost { engine };
+        let mut host = EngineHost { engine, environment: &self.environment };
         let name = cheat_name(data);
         let outcome = apply_cheat(&mut self.state, &mut host, data, Some(caller)).and_then(|output| {
             if matches!(name, Some("prank" | "startPrank" | "stopPrank")) {

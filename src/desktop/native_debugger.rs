@@ -8,6 +8,10 @@ use std::time::Duration;
 
 type State = Arc<Mutex<DesktopState>>;
 
+#[cfg(all(test, windows))]
+#[path = "native_debugger_gui_e2e.rs"]
+mod gui_e2e;
+
 const MAX_DRAFT_BYTES: usize = 4096;
 const DRAFT_FIELDS: [&str; 6] = [
     "run-to",
@@ -44,6 +48,7 @@ fn draft<'a>(state: &'a DesktopState, field: &str) -> &'a str {
 #[derive(Clone)]
 struct Client {
     http: reqwest::Client,
+    authority: super::debug_transport::DebuggerAuthority,
     csrf: String,
     workspace_epoch: u64,
 }
@@ -289,12 +294,12 @@ fn save_capture(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Ha
     super::paint(&weak, &held);
     let (client, envelope, workspace, label) = prepared;
     runtime.spawn(async move {
-        let sent = session::debugger_command(&client.http, &client.csrf, &envelope.id, envelope.generation, envelope.revision, "export_capture", json!({})).await;
+        let sent = session::debugger_command(&client.http, client.authority, &client.csrf, &envelope.id, envelope.generation, envelope.revision, "export_capture", json!({})).await;
         let mut outcome = sent.map(|_| ());
         let started = tokio::time::Instant::now();
         let mut capture = Value::Null;
         while outcome.is_ok() && started.elapsed() < Duration::from_secs(60) {
-            match session::debugger_snapshot(client.http.clone(), &envelope.id).await {
+            match session::debugger_snapshot(client.http.clone(), client.authority, &envelope.id).await {
                 Ok(value) if value["busy"] == false && value["revision"].as_u64() > Some(envelope.revision) => {
                     if let Some(error) = value["error"].as_object() {
                         outcome = Err(error.get("message").and_then(Value::as_str).unwrap_or("The worker refused the export.").to_string());
@@ -345,11 +350,11 @@ fn open_capture(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Ha
     let Some((mut client, content)) = prepared else { return };
     runtime.spawn(async move {
         if client.csrf.is_empty() {
-            if let Ok(csrf) = session::establish_debugger(&client.http).await {
+            if let Ok(csrf) = session::establish_debugger_at(&client.http, client.authority).await {
                 client.csrf = csrf;
             }
         }
-        let uploaded = session::debugger_upload_capture(&client.http, &client.csrf, &name, content).await;
+        let uploaded = session::debugger_upload_capture(&client.http, client.authority, &client.csrf, &name, content).await;
         let _ = slint::invoke_from_event_loop(move || {
             let mut state = held.lock().unwrap();
             if same_workspace(&state, &client) {
@@ -430,6 +435,7 @@ fn launch_summary(state: &DesktopState) -> String {
 fn client(state: &DesktopState) -> Client {
     Client {
         http: state.client.clone(),
+        authority: state.debug_authority,
         csrf: state.csrf.clone(),
         workspace_epoch: state.workspace_epoch,
     }
@@ -439,6 +445,7 @@ fn same_workspace(state: &DesktopState, client: &Client) -> bool {
         && state.workspace_ready
         && !state.workspace_busy
         && state.workspace_epoch == client.workspace_epoch
+        && state.debug_authority == client.authority
 }
 
 fn update_summary(state: &mut DesktopState) {
@@ -487,7 +494,7 @@ fn start(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) {
     runtime.spawn(async move {
         let (mut client, ticket, request, synthetic) = prepared;
         let issued = client.csrf.clone();
-        let result = super::debug_transport::start(&client.http, &mut client.csrf, &request).await;
+        let result = super::debug_transport::start(&client.http, client.authority, &mut client.csrf, &request).await;
         if client.csrf != issued {
             let mut state = held.lock().unwrap();
             if same_workspace(&state, &client) {
@@ -506,7 +513,7 @@ fn start(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) {
                     }
                     Acceptance::Cancel(id) => {
                         let result =
-                            session::cancel_debugger(&client.http, &client.csrf, &id).await;
+                            session::cancel_debugger(&client.http, client.authority, &client.csrf, &id).await;
                         let _ = slint::invoke_from_event_loop(move || {
                             let mut state = held.lock().unwrap();
                             if same_workspace(&state, &client)
@@ -741,10 +748,11 @@ fn command_tracked(
     runtime.spawn(async move {
         let (client, ticket, id, generation, revision, operation) = prepared;
         let result = if method == "refresh" {
-            session::debugger_snapshot(client.http.clone(), &id).await
+            session::debugger_snapshot(client.http.clone(), client.authority, &id).await
         } else {
             session::debugger_command(
                 &client.http,
+                client.authority,
                 &client.csrf,
                 &id,
                 generation,
@@ -954,7 +962,7 @@ async fn poll_command(
             ).await;
             return;
         }
-        let result = session::debugger_snapshot(client.http.clone(), &id).await;
+        let result = session::debugger_snapshot(client.http.clone(), client.authority, &id).await;
         let settled = result
             .as_ref()
             .ok()
@@ -970,7 +978,7 @@ async fn poll_command(
         )
         .await;
         if let Acceptance::Cancel(orphan) = &accepted {
-            let _ = session::cancel_debugger(&client.http, &client.csrf, orphan).await;
+            let _ = session::cancel_debugger(&client.http, client.authority, &client.csrf, orphan).await;
             return;
         }
         if accepted != Acceptance::Accepted {
@@ -1004,7 +1012,7 @@ async fn poll(
             let _=deliver(&weak,&held,&client,&ticket,Err("Debugger is still busy. Use Refresh to reconcile or Cancel; commands are not retried.".into())).await;
             return;
         }
-        let result = session::debugger_snapshot(client.http.clone(), &id).await;
+        let result = session::debugger_snapshot(client.http.clone(), client.authority, &id).await;
         let settled = result
             .as_ref()
             .ok()
@@ -1024,7 +1032,7 @@ async fn poll(
         }
         let accepted = deliver(&weak, &held, &client, &ticket, result).await;
         if let Acceptance::Cancel(orphan) = accepted {
-            let _ = session::cancel_debugger(&client.http, &client.csrf, &orphan).await;
+            let _ = session::cancel_debugger(&client.http, client.authority, &client.csrf, &orphan).await;
             return;
         }
         if settled {
@@ -1051,6 +1059,7 @@ async fn post_preset_breakpoint(
     }
     let result = session::debugger_command(
         &client.http,
+        client.authority,
         &client.csrf,
         &id,
         generation,
@@ -1077,14 +1086,14 @@ async fn poll_simple(
                 return;
             }
         }
-        let result = session::debugger_snapshot(client.http.clone(), &id).await;
+        let result = session::debugger_snapshot(client.http.clone(), client.authority, &id).await;
         let settled = result
             .as_ref()
             .ok()
             .is_some_and(|value| value.get("busy") == Some(&json!(false)));
         let accepted = deliver(&weak, &held, &client, &ticket, result).await;
         if let Acceptance::Cancel(orphan) = accepted {
-            let _ = session::cancel_debugger(&client.http, &client.csrf, &orphan).await;
+            let _ = session::cancel_debugger(&client.http, client.authority, &client.csrf, &orphan).await;
             return;
         }
         if settled {
@@ -1116,9 +1125,9 @@ fn cancel(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) 
     runtime.spawn(async move {
         let (client, id, epoch, recovery) = prepared;
         let result = match (id, recovery) {
-            (Some(id), _) => session::cancel_debugger(&client.http, &client.csrf, &id).await,
+            (Some(id), _) => session::cancel_debugger(&client.http, client.authority, &client.csrf, &id).await,
             (None, Some(request)) => {
-                super::debug_transport::reconcile_cancel(&client.http, &client.csrf, &request).await
+                super::debug_transport::reconcile_cancel(&client.http, client.authority, &client.csrf, &request).await
             }
             (None, None) => return,
         };
@@ -1424,13 +1433,7 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
             .into(),
         );
         let experiment = fork.get("experiment_result").unwrap_or(&Value::Null);
-        data.set_outcome(
-            match experiment.get("success").or_else(|| status.get("success")) {
-                Some(Value::Bool(true)) => "EVM outcome: success".into(),
-                Some(Value::Bool(false)) => "EVM outcome: reverted / failed".into(),
-                _ => format!("EVM outcome: {}", display(&status["stop_reason"])).into(),
-            },
-        );
+        data.set_outcome(evm_outcome_label(status, experiment).into());
         data.set_completion(
             if status.get("finished") == Some(&json!(true)) {
                 "Worker completion: completed"
@@ -1687,6 +1690,59 @@ fn execution_stats(status: &Value) -> Vec<ExecStat> {
     .collect()
 }
 
+fn evm_outcome_label(status: &Value, experiment: &Value) -> String {
+    if status.get("stopped") == Some(&Value::Bool(true)) {
+        return format!("EVM outcome: {}", display(&status["stop_reason"]));
+    }
+    let status_success = status.get("success").and_then(Value::as_bool);
+    let experiment_success = experiment.get("success").and_then(Value::as_bool);
+    if status_success.zip(experiment_success).is_some_and(|(status, experiment)| status != experiment) {
+        return "EVM outcome: inconsistent result".into();
+    }
+    let success = experiment_success.or(status_success);
+    if let Some(detail) = status.get("terminal_outcome").filter(|value| !value.is_null()) {
+        if detail.get("schema").and_then(Value::as_str) != Some("chasm-execution/1") {
+            return "EVM outcome: unknown".into();
+        }
+        let kind = detail.get("kind").and_then(Value::as_str);
+        let halt_reason = detail.get("halt_reason");
+        let out_of_gas = detail.get("out_of_gas");
+        let valid_shape = match kind {
+            Some("success" | "revert") => halt_reason == Some(&Value::Null) && out_of_gas == Some(&Value::Null),
+            Some("halt") => halt_reason.and_then(Value::as_str).is_some()
+                && out_of_gas.is_some_and(|value| value.is_null() || value.is_string()),
+            _ => false,
+        };
+        if !valid_shape {
+            return "EVM outcome: unknown".into();
+        }
+        if let Some(expected) = success {
+            if matches!(kind, Some("success" | "revert" | "halt")) && (kind == Some("success")) != expected {
+                return "EVM outcome: inconsistent result".into();
+            }
+        }
+        return match kind {
+            Some("success") => "EVM outcome: success".into(),
+            Some("revert") => "EVM outcome: reverted".into(),
+            Some("halt") => match detail.get("halt_reason").and_then(Value::as_str) {
+                Some("out_of_gas") => "EVM outcome: out of gas".into(),
+                Some("invalid_opcode" | "opcode_not_found") => "EVM outcome: invalid opcode".into(),
+                Some("invalid_jump") => "EVM outcome: invalid jump".into(),
+                Some("stack_underflow") => "EVM outcome: stack underflow".into(),
+                Some("stack_overflow") => "EVM outcome: stack overflow".into(),
+                Some("precompile_error") => "EVM outcome: precompile error".into(),
+                _ => "EVM outcome: halted (reason unavailable)".into(),
+            },
+            _ => "EVM outcome: unknown".into(),
+        };
+    }
+    match success {
+        Some(true) => "EVM outcome: success".into(),
+        Some(false) => "EVM outcome: failed (reason unavailable)".into(),
+        None => format!("EVM outcome: {}", display(&status["stop_reason"])),
+    }
+}
+
 /// `File.sol:LINE` for the paused source line, the location a breakpoint at
 /// the current position uses. Opcode-only stops have no source location.
 fn breakpoint_location(status: &Value) -> Option<String> {
@@ -1751,6 +1807,31 @@ fn window_params(memory: &str, slots: &str, source: &str, pc: &str) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_outcome_distinguishes_revert_halt_and_caught_revert() {
+        let detail = |kind: &str, reason: Value| json!({"schema":"chasm-execution/1", "kind":kind, "halt_reason":reason, "out_of_gas":null});
+        let caught = json!({"success":true, "last_revert":"a caught revert", "terminal_outcome":detail("success", Value::Null)});
+        assert_eq!(evm_outcome_label(&caught, &Value::Null), "EVM outcome: success");
+        let revert = json!({"success":false, "terminal_outcome":detail("revert", Value::Null)});
+        assert_eq!(evm_outcome_label(&revert, &Value::Null), "EVM outcome: reverted");
+        let oog = json!({"success":false, "terminal_outcome":detail("halt", json!("out_of_gas"))});
+        assert_eq!(evm_outcome_label(&oog, &Value::Null), "EVM outcome: out of gas");
+        let invalid = json!({"success":false, "terminal_outcome":detail("halt", json!("invalid_opcode"))});
+        assert_eq!(evm_outcome_label(&invalid, &Value::Null), "EVM outcome: invalid opcode");
+        let inconsistent = json!({"success":true, "terminal_outcome":detail("revert", Value::Null)});
+        assert_eq!(evm_outcome_label(&inconsistent, &Value::Null), "EVM outcome: inconsistent result");
+        assert_eq!(evm_outcome_label(&caught, &json!({"success":false})), "EVM outcome: inconsistent result");
+        let malformed = json!({"success":true, "terminal_outcome":{"schema":"chasm-execution/1", "kind":"success", "halt_reason":"invalid_opcode", "out_of_gas":null}});
+        assert_eq!(evm_outcome_label(&malformed, &Value::Null), "EVM outcome: unknown");
+        let legacy = json!({"success":false});
+        assert_eq!(evm_outcome_label(&legacy, &Value::Null), "EVM outcome: failed (reason unavailable)");
+        let unknown = json!({"success":false, "terminal_outcome":detail("future", Value::Null)});
+        assert_eq!(evm_outcome_label(&unknown, &Value::Null), "EVM outcome: unknown");
+        let paused = json!({"stopped":true, "stop_reason":"breakpoint", "terminal_outcome":null});
+        assert_eq!(evm_outcome_label(&paused, &json!({"success":true})), "EVM outcome: breakpoint");
+    }
+
     #[test]
     fn source_window_drops_only_shared_indentation() {
         let row = |text: &str| CodeRow { position: "1".into(), text: text.into(), current: false };

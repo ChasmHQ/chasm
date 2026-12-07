@@ -537,6 +537,7 @@ fn call_tool(driver: &mut DebugDriver, name: &str, args: &[Arg]) -> DriverResult
 pub struct McpServer {
     driver: DebugDriver,
     initialized: bool,
+    execution_outcome: bool,
 }
 
 impl Default for McpServer {
@@ -598,7 +599,7 @@ fn text_result(text: String, is_error: bool) -> Json {
 
 impl McpServer {
     pub fn new() -> Self {
-        Self { driver: DebugDriver::new(), initialized: false }
+        Self { driver: DebugDriver::new(), initialized: false, execution_outcome: false }
     }
 
     /// One inbound JSON-RPC message to at most one response line.
@@ -649,12 +650,20 @@ impl McpServer {
                 }
                 let requested = version.unwrap_or_default();
                 let negotiated = if HANDSHAKE_VERSIONS.contains(&requested) { requested } else { LATEST_VERSION };
+                self.execution_outcome = params.get("capabilities")
+                    .and_then(|caps| caps.get("experimental"))
+                    .and_then(|caps| caps.get("chasm_execution_outcome"))
+                    .and_then(Value::as_str) == Some(crate::driver::EXECUTION_OUTCOME_SCHEMA);
+                let mut experimental = Json::Obj(vec![]);
+                if self.execution_outcome {
+                    experimental.set("chasm_execution_outcome", Json::from(crate::driver::EXECUTION_OUTCOME_SCHEMA));
+                }
                 self.initialized = true;
                 return Ok(Json::obj([
                     (
                         "capabilities",
                         Json::obj([
-                            ("experimental", Json::Obj(vec![])),
+                            ("experimental", experimental),
                             ("prompts", Json::obj([("listChanged", Json::Bool(false))])),
                             ("resources", Json::obj([("listChanged", Json::Bool(false)), ("subscribe", Json::Bool(false))])),
                             ("tools", Json::obj([("listChanged", Json::Bool(false))])),
@@ -706,7 +715,15 @@ impl McpServer {
             Err(message) => return text_result(format!("Error executing tool {name}: {message}"), true),
         };
         let result = match call_tool(&mut self.driver, name, &args) {
-            Ok(value) => value,
+            Ok(mut value) => {
+                if self.execution_outcome && value.get("finished") == Some(&Json::Bool(true)) {
+                    match self.driver.terminal_outcome() {
+                        Ok(outcome) => value.set("terminal_outcome", outcome.unwrap_or(Json::Null)),
+                        Err(error) => return text_result(error.for_tool(), true),
+                    }
+                }
+                value
+            }
             Err(error) => Json::obj([("error", Json::from(error.for_tool()))]),
         };
         text_result(result.pydantic_pretty(), false)
@@ -735,6 +752,70 @@ pub fn serve<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_outcome_is_negotiated_without_changing_legacy_handshake() {
+        let initialize = |capabilities: Value| serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize",
+            "params":{"protocolVersion":"2025-06-18", "capabilities":capabilities,
+                "clientInfo":{"name":"fixture", "version":"1"}}
+        }).to_string();
+        let decode = |value: Json| serde_json::from_str::<Value>(&value.dumps()).unwrap();
+        let mut legacy = McpServer::new();
+        let response = decode(legacy.handle(&initialize(serde_json::json!({}))).unwrap());
+        assert_eq!(response["result"]["capabilities"]["experimental"], serde_json::json!({}));
+        assert!(!legacy.execution_outcome);
+        let mut modern = McpServer::new();
+        let response = decode(modern.handle(&initialize(serde_json::json!({"experimental":{"chasm_execution_outcome":"chasm-execution/1"}}))).unwrap());
+        assert_eq!(response["result"]["capabilities"]["experimental"]["chasm_execution_outcome"], "chasm-execution/1");
+        assert!(modern.execution_outcome);
+        for offered in [serde_json::json!(null), serde_json::json!(true), serde_json::json!("unsupported")] {
+            let mut server = McpServer::new();
+            let response = decode(server.handle(&initialize(serde_json::json!({"experimental":{"chasm_execution_outcome":offered}}))).unwrap());
+            assert_eq!(response["result"]["capabilities"]["experimental"], serde_json::json!({}));
+            assert!(!server.execution_outcome);
+        }
+        let response = decode(modern.handle(&initialize(serde_json::json!({}))).unwrap());
+        assert_eq!(response["result"]["capabilities"]["experimental"], serde_json::json!({}));
+        assert!(!modern.execution_outcome);
+    }
+
+    #[test]
+    fn negotiated_mcp_reports_terminal_outcome_but_legacy_does_not() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let bundled = root.join("examples/mainnet/synthetic-replay.json");
+        let capture = if bundled.is_file() { bundled } else { root.parent().unwrap().join("debugger/examples/mainnet/synthetic-replay.json") };
+        assert!(capture.is_file());
+        let invoke = |server: &mut McpServer, id: u64, method: &str, params: Value| -> Value {
+            let message = serde_json::json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}).to_string();
+            serde_json::from_str(&server.handle(&message).expect("MCP response").dumps()).unwrap()
+        };
+        let tool = |server: &mut McpServer, id: u64, name: &str, arguments: Value| -> Value {
+            let response = invoke(server, id, "tools/call", serde_json::json!({"name":name, "arguments":arguments}));
+            assert_eq!(response["result"]["isError"], false);
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        for enabled in [false, true] {
+            let mut server = McpServer::new();
+            let capabilities = if enabled { serde_json::json!({"experimental":{"chasm_execution_outcome":"chasm-execution/1"}}) } else { serde_json::json!({}) };
+            let init = invoke(&mut server, 1, "initialize", serde_json::json!({"protocolVersion":"2025-06-18", "capabilities":capabilities, "clientInfo":{"name":"fixture", "version":"1"}}));
+            assert!(init.get("result").is_some());
+            let start = tool(&mut server, 2, "chasm_start_replay", serde_json::json!({"offline":capture.to_str().unwrap()}));
+            assert_eq!(start["stopped"], true);
+            let mut terminal = None;
+            for id in 3..19 {
+                let value = tool(&mut server, id, "chasm_continue", serde_json::json!({}));
+                if value["finished"] == true { terminal = Some(value); break; }
+            }
+            let terminal = terminal.expect("synthetic replay did not finish");
+            if enabled {
+                assert_eq!(terminal["terminal_outcome"]["schema"], "chasm-execution/1");
+                assert_eq!(terminal["terminal_outcome"]["kind"], "success");
+            } else {
+                assert!(terminal.get("terminal_outcome").is_none());
+            }
+        }
+    }
 
     #[test]
     fn floats_repr_like_python() {

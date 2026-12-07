@@ -18,7 +18,7 @@
 //! Output is Rich markup so both frontends render it identically.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use revm::primitives::U256;
 
@@ -206,6 +206,10 @@ pub struct CheatArgument {
 
 /// The Foundry cheatcode engine behind `vm.<name>(...)`.
 pub trait CheatExecutor: Send {
+    /// Reset executor-local state before use in a new Foundry test.
+    fn reset_for_test(&mut self) -> Result<(), String> {
+        Err("cheat executor cannot be reset for a fresh test".to_string())
+    }
     /// Python's `is_cheat_literal`.
     fn is_literal(&self, text: &str) -> bool;
     /// Python's `encode_cheat_call`: parse the literals, pick the overload, encode.
@@ -249,8 +253,8 @@ pub trait Clipboard: Send {
 ///
 /// `Finished` is Python's script-level event (`ok`, `error`, `traceback`), not the EVM
 /// outcome: the engine's `Finished` record stays on the session (`session.finished`), as
-/// `transact` returns it in the reference. A run the debugger drove to the end always
-/// reports `ok`.
+/// `transact` returns it in the reference. Runner failure is reported separately from a
+/// successfully handled transaction that itself failed.
 #[derive(Clone, Debug)]
 pub enum CommandEventRecord {
     Paused(Box<SnapshotView>),
@@ -298,7 +302,9 @@ pub fn build_line_indexes(project: &Project) -> HashMap<i64, LineIndex> {
 pub struct CommandProcessor {
     pub session: LiveSession,
     pub evaluator: Option<Box<dyn ExpressionEvaluator>>,
-    pub cheats: Option<Box<dyn CheatExecutor>>,
+    cheats: Option<Box<dyn CheatExecutor>>,
+    cheat_test_generation: u64,
+    cheat_session_identity: Option<Arc<()>>,
     pub assembly: Option<Box<dyn AssemblyRunner>>,
     pub restart: Option<Box<dyn RestartFactory>>,
     pub clipboard: Option<Box<dyn Clipboard>>,
@@ -332,6 +338,8 @@ impl CommandProcessor {
             session,
             evaluator: None,
             cheats: None,
+            cheat_test_generation: 0,
+            cheat_session_identity: None,
             assembly: None,
             restart: None,
             clipboard: None,
@@ -349,6 +357,14 @@ impl CommandProcessor {
             last_x_spec: None,
             last_x_next: 0,
         }
+    }
+
+    /// Replace or remove the cheat executor. Migrate direct `cheats` assignments to this method.
+    /// A replacement resets before first use in a nonzero test generation; generation 0 retains legacy behavior.
+    pub fn set_cheats(&mut self, cheats: Option<Box<dyn CheatExecutor>>) {
+        self.cheats = cheats;
+        self.cheat_test_generation = 0;
+        self.cheat_session_identity = None;
     }
 
     // ==================================================================
@@ -485,6 +501,16 @@ impl CommandProcessor {
         if self.cheats.is_none() {
             return Ok(CommandResult { error: Some("cheatcodes are not available".to_string()), ..CommandResult::new() });
         }
+        let generation = self.session.test_generation();
+        let different_session = generation != 0 && self.cheat_session_identity.as_ref()
+            .is_none_or(|identity| !Arc::ptr_eq(identity, self.session.identity()));
+        if self.cheat_test_generation != generation || different_session {
+            if let Err(error) = self.cheats.as_mut().unwrap().reset_for_test() {
+                return Ok(CommandResult { error: Some(error), ..CommandResult::new() });
+            }
+            self.cheat_test_generation = generation;
+            self.cheat_session_identity = Some(Arc::clone(self.session.identity()));
+        }
         let argstr = parsing::python_strip(argstr);
         let arg_texts = if argstr.is_empty() { Vec::new() } else { parsing::split_top_level(argstr) };
         let args: Vec<CheatArgument> = arg_texts.iter().map(|text| self.cheat_arg(text)).collect();
@@ -605,13 +631,22 @@ impl CommandProcessor {
     pub fn render_event(&mut self, event: SessionEvent) -> CommandResult {
         let record = match &event {
             SessionEvent::Paused(view) => CommandEventRecord::Paused(view.clone()),
-            SessionEvent::Finished(_) => CommandEventRecord::Finished { ok: true, error: None },
+            SessionEvent::Finished(_) => CommandEventRecord::Finished {
+                ok: self.session.exit_error.is_none(),
+                error: self.session.exit_error.clone(),
+            },
         };
         let mut result = CommandResult { resumed: true, event: Some(Box::new(record)), ..CommandResult::new() };
         self.emit_console(&mut result);
         match event {
-            SessionEvent::Finished(_) => {
-                result.add("[green]program finished[/green]");
+            SessionEvent::Finished(finished) => {
+                if let Some(error) = &self.session.exit_error {
+                    result.add(format!("[red]program failed:[/red] {}", render::escape(error)));
+                } else if finished.success {
+                    result.add("[green]program finished[/green]");
+                } else {
+                    result.add("[yellow]program finished; transaction failed[/yellow]");
+                }
             }
             SessionEvent::Paused(view) => {
                 for line in self.describe_stop(&view) {
@@ -871,6 +906,132 @@ impl CommandProcessor {
         self.session
             .bind_local(name, stack_index, self.selected_internal.map(|index| index as i64), self.selected_frame)
             .map_err(CmdError::Session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    struct CountingExecutor(Arc<AtomicUsize>);
+
+    impl CheatExecutor for CountingExecutor {
+        fn reset_for_test(&mut self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn is_literal(&self, _: &str) -> bool { true }
+        fn encode_call(&mut self, _: &str, _: &[CheatArgument]) -> Result<Vec<u8>, String> { Ok(Vec::new()) }
+        fn format_result(&mut self, _: &str, _: &[u8]) -> String { "ok".to_string() }
+        fn apply(&mut self, _: &mut LiveSession, _: &[u8]) -> Result<Vec<u8>, String> { Ok(Vec::new()) }
+    }
+
+    struct NonResettableExecutor(Arc<AtomicUsize>);
+
+    impl CheatExecutor for NonResettableExecutor {
+        fn is_literal(&self, _: &str) -> bool { true }
+        fn encode_call(&mut self, _: &str, _: &[CheatArgument]) -> Result<Vec<u8>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn format_result(&mut self, _: &str, _: &[u8]) -> String { "ok".to_string() }
+        fn apply(&mut self, _: &mut LiveSession, _: &[u8]) -> Result<Vec<u8>, String> { Ok(Vec::new()) }
+    }
+
+    struct ResetOnceExecutor {
+        resets: usize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl CheatExecutor for ResetOnceExecutor {
+        fn reset_for_test(&mut self) -> Result<(), String> {
+            self.resets += 1;
+            if self.resets == 1 { Ok(()) } else { Err("reset refused".to_string()) }
+        }
+        fn is_literal(&self, _: &str) -> bool { true }
+        fn encode_call(&mut self, _: &str, _: &[CheatArgument]) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn format_result(&mut self, _: &str, _: &[u8]) -> String { "ok".to_string() }
+        fn apply(&mut self, _: &mut LiveSession, _: &[u8]) -> Result<Vec<u8>, String> { Ok(Vec::new()) }
+    }
+
+    fn session() -> LiveSession {
+        let project = Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        LiveSession::new(project, Vec::new(), false)
+    }
+
+    #[test]
+    fn same_generation_session_replacement_resets_executor() {
+        let mut first = session();
+        let mut second = session();
+        first.reset_test_chain(Vec::new()).unwrap();
+        second.reset_test_chain(Vec::new()).unwrap();
+        assert_eq!(first.test_generation(), second.test_generation());
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut processor = CommandProcessor::new(first);
+        processor.set_cheats(Some(Box::new(CountingExecutor(resets.clone()))));
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        processor.session = second;
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn same_generation_replacement_fails_closed_if_custom_reset_fails() {
+        let mut first = session();
+        let mut second = session();
+        first.reset_test_chain(Vec::new()).unwrap();
+        second.reset_test_chain(Vec::new()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut processor = CommandProcessor::new(first);
+        processor.set_cheats(Some(Box::new(ResetOnceExecutor { resets: 0, calls: calls.clone() })));
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        processor.session = second;
+        for _ in 0..2 {
+            assert_eq!(processor.cmd_cheat("vm.foo()").unwrap().error.as_deref(), Some("reset refused"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn non_resettable_executor_fails_closed_after_session_replacement() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut processor = CommandProcessor::new(session());
+        processor.set_cheats(Some(Box::new(NonResettableExecutor(calls.clone()))));
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        processor.session = session();
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        processor.session.reset_test_chain(Vec::new()).unwrap();
+        for _ in 0..2 {
+            assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_some());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn replacement_resets_once_per_executor_in_active_generation() {
+        let project = Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        let mut processor = CommandProcessor::new(LiveSession::new(project, Vec::new(), false));
+        let first = Arc::new(AtomicUsize::new(0));
+        processor.set_cheats(Some(Box::new(CountingExecutor(first.clone()))));
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(first.load(Ordering::SeqCst), 0);
+
+        processor.session.reset_test_chain(Vec::new()).unwrap();
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        let replacement = Arc::new(AtomicUsize::new(0));
+        processor.set_cheats(Some(Box::new(CountingExecutor(replacement.clone()))));
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(replacement.load(Ordering::SeqCst), 1);
     }
 }
 

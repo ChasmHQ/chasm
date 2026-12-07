@@ -27,6 +27,7 @@ impl Clipboard for SystemClipboard {
 #[derive(Default)]
 pub struct LiveCheats {
     state: CheatState,
+    environment: crate::cheatcodes::host::SessionEnvironment,
 }
 
 impl LiveCheats {
@@ -40,6 +41,11 @@ impl LiveCheats {
 }
 
 impl CheatExecutor for LiveCheats {
+    fn reset_for_test(&mut self) -> Result<(), String> {
+        self.state = CheatState::new();
+        Ok(())
+    }
+
     fn is_literal(&self, text: &str) -> bool {
         is_cheat_literal(text)
     }
@@ -65,7 +71,7 @@ impl CheatExecutor for LiveCheats {
         let engine = session.engine();
         let caller = session.frames().last().map(|frame| frame.address);
         let name = cheat_name(calldata);
-        let mut host = EngineHost { engine };
+        let mut host = EngineHost { engine, environment: session.cheat_environment() };
         let output = apply_cheat(&mut self.state, &mut host, calldata, caller).map_err(|error| error.to_string())?;
         // Python re-syncs the prank after the call that set it.
         if matches!(name, Some("prank" | "startPrank" | "stopPrank")) {
@@ -98,10 +104,18 @@ pub struct SessionCheats {
 }
 
 impl CheatHandler for SessionCheats {
+    fn fresh_for_test(&self) -> Result<Box<dyn CheatHandler>, String> {
+        Ok(Box::new(Self::default()))
+    }
+
+    fn set_environment(&mut self, environment: crate::cheatcodes::host::SessionEnvironment) {
+        self.cheats.environment = environment;
+    }
+
     fn apply(&mut self, engine: &DebugEngine, caller: Address, data: &[u8]) -> HostReply {
         let name = cheat_name(data);
-        let mut host = EngineHost { engine };
-        match apply_cheat(&mut self.cheats.state_mut(), &mut host, data, Some(caller)) {
+        let mut host = EngineHost { engine, environment: &self.cheats.environment };
+        match apply_cheat(&mut self.cheats.state, &mut host, data, Some(caller)) {
             Ok(output) => {
                 if matches!(name, Some("prank" | "startPrank" | "stopPrank")) {
                     if let Err(error) = sync_prank(self.cheats.state(), engine) {
@@ -115,34 +129,21 @@ impl CheatHandler for SessionCheats {
     }
 }
 
-/// `reset` / `run` in a frontend that owns no script runner: the session state is reset
-/// exactly as Python resets it and the last transaction is replayed. A target that needs a
-/// fresh interpreter (a `.py` driver) is the CLI runner's job and is refused with that
-/// wording rather than silently doing nothing.
+/// A frontend without a fresh-chain factory cannot safely restart a local target.
 pub struct StateRestart {
     pub last: Option<chasm_revm_core::TransactionRequest>,
     pub stop_at_start: bool,
 }
 
 impl RestartFactory for StateRestart {
-    fn restart(&mut self, session: &mut LiveSession, argv: Option<Vec<String>>) -> Result<SessionEvent, String> {
-        // The engine refuses a new transaction while one is parked; Python swaps the
-        // chain instead, and a frontend with no script target can only let the current
-        // transaction commit before replaying.
-        session.detach();
-        session.restart_state(self.stop_at_start);
-        let Some(mut transaction) = self.last.clone() else {
-            return Err("no target transaction to replay".to_string());
-        };
-        if let Some(argv) = argv {
-            // Python's `run <args>` replaces the script's arguments; without an
-            // interpreter the only honest answer is that this frontend cannot.
-            let _ = argv;
-            return Err("this frontend has no script runner; `reset` replays the last transaction".to_string());
+    fn restart(&mut self, _session: &mut LiveSession, argv: Option<Vec<String>>) -> Result<SessionEvent, String> {
+        if argv.is_some() {
+            return Err("this frontend has no script runner; restart with arguments is unsupported".to_string());
         }
-        transaction.commit = true;
-        session.transact(transaction)?;
-        session.run(StepMode::Run, 1, None)
+        if self.last.is_none() {
+            return Err("no target transaction to replay".to_string());
+        }
+        Err("local restart is unsupported: a fresh chain cannot be reconstructed".to_string())
     }
 }
 
@@ -160,12 +161,11 @@ impl RestartFactory for ForkRestart {
     }
 }
 
-/// Install the live adapters on a processor: the real evaluator, the cheat table, inline
-/// assembly, the system clipboard and a state-replaying restart. A frontend that owns a
-/// script target still supplies its own `RestartFactory`.
+/// Install the live adapters. A frontend that can reconstruct its target may supply
+/// its own `RestartFactory`.
 pub fn install(processor: &mut super::processor::CommandProcessor) {
     processor.evaluator = Some(Box::new(super::processor::LiveEvaluator::new(processor.session.project())));
-    processor.cheats = Some(Box::new(LiveCheats::default()));
+    processor.set_cheats(Some(Box::new(LiveCheats::default())));
     processor.assembly = Some(Box::new(crate::assembly::YulRunner::new()));
     processor.clipboard = Some(Box::new(SystemClipboard));
     let stop_at_start = true;
@@ -176,4 +176,79 @@ pub fn install(processor: &mut super::processor::CommandProcessor) {
 pub fn record_target(processor: &mut super::processor::CommandProcessor, transaction: chasm_revm_core::TransactionRequest) {
     let restart = StateRestart { last: Some(transaction), stop_at_start: true };
     processor.restart = Some(Box::new(restart));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifact::Project;
+    use crate::commands::processor::CommandProcessor;
+    use std::collections::BTreeMap;
+
+    struct CustomExecutor;
+
+    impl CheatExecutor for CustomExecutor {
+        fn is_literal(&self, _: &str) -> bool { false }
+        fn encode_call(&mut self, _: &str, _: &[CheatArgument]) -> Result<Vec<u8>, String> { panic!("must not encode") }
+        fn format_result(&mut self, _: &str, _: &[u8]) -> String { panic!("must not format") }
+        fn apply(&mut self, _: &mut LiveSession, _: &[u8]) -> Result<Vec<u8>, String> { panic!("must not apply") }
+    }
+
+    #[test]
+    fn local_restart_refuses_without_changing_test_generation_or_breakpoints() {
+        let project = Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        let mut session = LiveSession::new(project, Vec::new(), false);
+        session.reset_test_chain(Vec::new()).unwrap();
+        let generation = session.test_generation();
+        let breakpoint = session.break_at_pc(7, false, None);
+        let transaction = chasm_revm_core::TransactionRequest::call(Address::ZERO, Address::ZERO, Vec::new());
+        let mut restart = StateRestart { last: Some(transaction), stop_at_start: true };
+
+        for _ in 0..2 {
+            assert!(matches!(restart.restart(&mut session, None), Err(error) if error == "local restart is unsupported: a fresh chain cannot be reconstructed"));
+            assert_eq!(session.test_generation(), generation);
+            assert!(session.breakpoints.breakpoints().contains_key(&breakpoint));
+            assert!(!session.is_paused());
+        }
+        assert!(matches!(restart.restart(&mut session, Some(Vec::new())), Err(error) if error == "this frontend has no script runner; restart with arguments is unsupported"));
+        assert_eq!(session.test_generation(), generation);
+        assert!(session.breakpoints.breakpoints().contains_key(&breakpoint));
+    }
+
+    #[test]
+    fn live_executor_resets_test_local_state() {
+        let mut cheats = LiveCheats::default();
+        cheats.state_mut().labels.insert(Address::ZERO, "synthetic".to_string());
+        cheats.state_mut().reseed(42u32.into());
+        cheats.reset_for_test().unwrap();
+        assert!(cheats.state().labels.is_empty());
+        assert_eq!(cheats.state().seed, CheatState::new().seed);
+    }
+
+    #[test]
+    fn custom_replacement_is_blocked_in_same_test_generation() {
+        let project = Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        let mut processor = CommandProcessor::new(LiveSession::new(project, Vec::new(), false));
+        processor.session.reset_test_chain(Vec::new()).unwrap();
+        processor.set_cheats(Some(Box::new(LiveCheats::default())));
+        let first = processor.execute("vm.foo()");
+        assert_ne!(first.error.as_deref(), Some("cheat executor cannot be reset for a fresh test"));
+
+        processor.set_cheats(Some(Box::new(CustomExecutor)));
+        for _ in 0..2 {
+            let result = processor.execute("vm.foo()");
+            assert_eq!(result.error.as_deref(), Some("cheat executor cannot be reset for a fresh test"));
+        }
+    }
+
+    #[test]
+    fn custom_executor_is_blocked_after_test_boundary() {
+        let project = Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        let session = LiveSession::new(project, Vec::new(), false);
+        let mut processor = CommandProcessor::new(session);
+        processor.set_cheats(Some(Box::new(CustomExecutor)));
+        processor.session.reset_test_chain(Vec::new()).unwrap();
+        let result = processor.execute("vm.foo()");
+        assert_eq!(result.error.as_deref(), Some("cheat executor cannot be reset for a fresh test"));
+    }
 }

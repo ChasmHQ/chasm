@@ -9,11 +9,30 @@ use crate::session::policy::StepMode;
 use super::LiveSession;
 
 impl LiveSession {
+    /// Reconstruct test-local state before starting a Foundry test.
+    pub fn reset_test_chain(&mut self, accounts: Vec<chasm_revm_core::AccountSpec>) -> Result<(), String> {
+        if self.paused {
+            return Err("cannot reset the chain while a transaction is paused".to_string());
+        }
+        let generation = self.test_generation.checked_add(1).ok_or_else(|| "test generation exhausted".to_string())?;
+        let mut cheats = self.cheats.as_ref().map(|handler| handler.fresh_for_test()).transpose()?;
+        let environment = crate::cheatcodes::host::SessionEnvironment::default();
+        if let Some(handler) = cheats.as_mut() {
+            handler.set_environment(environment.clone());
+        }
+        self.reset_chain(accounts)?;
+        self.cheats = cheats;
+        self.cheat_environment = environment;
+        self.test_generation = generation;
+        Ok(())
+    }
+
     /// Python's `reset_chain`: a fresh chain under the same session, so each Foundry test
     /// deploys on clean state at the same addresses. Only valid when no transaction is
     /// parked (between tests, inside `TransactionDriver::on_finished`). Breakpoints, the
-    /// cheat and condition hooks, the driver and the provenance flag are kept, as Python
-    /// keeps them; a caller that holds cheat state supplies a fresh one itself.
+    /// cheat and condition hooks, the driver and the provenance flag are kept. Unlike
+    /// Python's reset, the cheat handler is not recreated here; the caller must replace it
+    /// to obtain fresh cheat state.
     pub fn reset_chain(&mut self, accounts: Vec<chasm_revm_core::AccountSpec>) -> Result<(), String> {
         if self.paused {
             return Err("cannot reset the chain while a transaction is paused".to_string());
@@ -44,6 +63,7 @@ impl LiveSession {
         self.armed = true;
         self.policy.armed = true;
         self.finished = None;
+        self.exit_error = None;
         self.last_snapshot = None;
         self.last_revert = None;
         self.gas_by_line.clear();
@@ -84,5 +104,49 @@ impl LiveSession {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifact::Project;
+    use crate::session::evm::{CheatHandler, HostReply};
+    use chasm_revm_core::DebugEngine;
+    use revm::primitives::Address;
+    use std::collections::BTreeMap;
+
+    struct CustomHandler;
+
+    impl CheatHandler for CustomHandler {
+        fn apply(&mut self, _: &DebugEngine, _: Address, _: &[u8]) -> HostReply {
+            HostReply::Return(Vec::new())
+        }
+    }
+
+    fn session() -> LiveSession {
+        let project = Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        LiveSession::new(project, Vec::new(), false)
+    }
+
+    #[test]
+    fn custom_handler_fails_closed_without_resetting_chain() {
+        let mut session = session();
+        session.set_cheats(Box::new(CustomHandler));
+        session.break_at_pc(7, false, None);
+        assert!(session.reset_test_chain(Vec::new()).is_err());
+        assert_eq!(session.test_generation(), 0);
+        assert_eq!(session.breakpoints.breakpoints().len(), 1);
+    }
+
+    #[test]
+    fn standard_handler_is_reconstructed_without_losing_breakpoints() {
+        let mut session = session();
+        session.set_cheats(Box::new(crate::cheatcodes::host::EngineCheats::new()));
+        session.break_at_pc(7, false, None);
+        session.reset_test_chain(Vec::new()).unwrap();
+        session.reset_test_chain(Vec::new()).unwrap();
+        assert_eq!(session.test_generation(), 2);
+        assert_eq!(session.breakpoints.breakpoints().len(), 1);
     }
 }

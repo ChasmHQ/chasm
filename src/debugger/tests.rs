@@ -836,6 +836,76 @@ async fn real_rust_fork_and_replay_gateway_roundtrip() {
         assert_eq!(cancelled["state"], "cancelled", "{request_id}: {cancelled}");
     }
 
+    std::env::set_var(&variable, format!("{endpoint}/fail-slot"));
+    let (status, accepted) = h.call("POST", "/sessions", json!({
+        "requestId":"invalid-fork", "mode":"fork", "blockNumber":199, "providerId":"synthetic",
+        "to":format!("0x{}", "46".repeat(20)), "caller":format!("0x{}", "11".repeat(20)),
+        "nonce":0, "gasPrice":"2", "gas":50000
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id = accepted["id"].as_str().unwrap();
+    let initial = h.idle(id).await;
+    assert_eq!(initial["state"], "paused", "{initial}");
+    assert!(initial["error"].is_null(), "{initial}");
+    assert!(!initial["snapshot"].is_null(), "{initial}");
+    let mut desktop = crate::desktop::debug_session::DebugSession::default();
+    let launch = desktop.begin_start().unwrap();
+    desktop.accept(&launch, &accepted).unwrap();
+    desktop.accept(&launch, &initial).unwrap();
+    let list = desktop.begin_command("breakpoint", Some("list")).unwrap();
+    let (status, pending) = h.cmd(&initial, "invalid-list", "breakpoint", json!({"action":"list"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pending}");
+    desktop.accept(&list, &pending).unwrap();
+    let stale = h.idle(id).await;
+    assert!(stale["error"].is_null(), "{stale}");
+    assert!(!stale["snapshot"].is_null(), "{stale}");
+    assert!(!stale["result"].is_null(), "{stale}");
+    desktop.accept(&list, &stale).unwrap();
+    assert!(desktop.snapshot.is_some());
+    assert!(desktop.result.is_some());
+    {
+        let registry = h.manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert!(session.events.iter().any(|event| event.snapshot.is_some()));
+        assert!(session.events.iter().any(|event| event.result.is_some()));
+    }
+    let command = desktop.begin_command("navigate", Some("continue")).unwrap();
+    let (status, pending) = h.cmd(&stale, "invalid-continue", "navigate", json!({"action":"continue"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pending}");
+    desktop.accept(&command, &pending).unwrap();
+    let marker = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        fixture_output.read_line(&mut line).unwrap();
+        (line, fixture_output)
+    });
+    let (marker, mut fixture_output) = tokio::time::timeout(Duration::from_secs(20), marker)
+        .await.expect("native worker did not request the synthetic failing slot").unwrap();
+    assert_eq!(marker.trim(), "RPC_STORAGE_FAILED");
+    let failed = h.idle(id).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["error"]["code"], "session_invalid", "{failed}");
+    assert!(failed["snapshot"].is_null(), "{failed}");
+    assert!(failed["result"].is_null(), "{failed}");
+    assert!(!failed.to_string().contains(&endpoint));
+    {
+        let registry = h.manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert!(!session.events.is_empty());
+        assert!(session.events.iter().all(|event| event.snapshot.is_none() && event.result.is_none()));
+        assert!(session.events.iter().all(|event| event.sequence > stale["sequence"].as_u64().unwrap()));
+    }
+    desktop.accept(&command, &failed).unwrap();
+    assert!(desktop.snapshot.is_none());
+    assert!(desktop.result.is_none());
+    assert!(!desktop.can_command());
+    assert!(desktop.notice.contains("session_invalid"));
+    assert_eq!(desktop.accept(&command, &stale).unwrap(), crate::desktop::debug_session::Acceptance::Ignored);
+    assert!(desktop.snapshot.is_none());
+    assert!(desktop.result.is_none());
+    assert!(!desktop.can_command());
+    let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+
     // Start another replay whose synthetic RPC deliberately stops responding. Once the
     // fixture confirms the request arrived, cancellation must not wait for the worker's
     // blocked JSONL response or the fixture's timeout.

@@ -1,12 +1,18 @@
+#[path = "verified_child_rpc.rs"]
+pub(super) mod verified_child_rpc;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 pub struct OwnedNode {
     active: AtomicBool,
     handle: usize,
     port: u16,
+    ephemeral: bool,
+    /// Serializes revocation with verified writes and response acceptance.
+    write_gate: Mutex<()>,
 }
 
 impl OwnedNode {
@@ -15,7 +21,17 @@ impl OwnedNode {
             active: AtomicBool::new(true),
             handle,
             port,
+            ephemeral: false,
+            write_gate: Mutex::new(()),
         })
+    }
+
+    pub fn from_ephemeral_child_handle(handle: usize, port: u16) -> anyhow::Result<Arc<Self>> {
+        let node = Arc::new(Self { active: AtomicBool::new(true), handle, port, ephemeral: true, write_gate: Mutex::new(()) });
+        if !node.valid() {
+            anyhow::bail!("The ephemeral Anvil listener is not owned by the live child.");
+        }
+        Ok(node)
     }
 
     pub fn valid(&self) -> bool {
@@ -29,9 +45,16 @@ impl OwnedNode {
                 System::Threading::{GetProcessId, WaitForSingleObject},
             };
             let handle = self.handle as _;
+            if self.ephemeral {
+                return self.port != 0
+                    && matches!(crate::anvil::owned_ephemeral_listener(handle), Ok(Some(port)) if port == self.port)
+                    && self.active.load(Ordering::Acquire);
+            }
             let live = unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT };
             let pid = unsafe { GetProcessId(handle) };
-            live && pid != 0 && owns_listener(pid, self.port)
+            live && self.port != 0 && pid != 0 && owns_listener(pid, self.port)
+                && unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT }
+                && self.active.load(Ordering::Acquire)
         }
         #[cfg(not(windows))]
         {
@@ -44,6 +67,8 @@ impl OwnedNode {
     }
 
     pub fn revoke(&self) {
+        // The guard covers only nonblocking verified writes, never an async wait.
+        let _guard = self.write_gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.active.store(false, Ordering::Release);
     }
 }
@@ -116,11 +141,15 @@ fn owns_listener(pid: u32, port: u16) -> bool {
 impl Drop for OwnedNode {
     fn drop(&mut self) {
         #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.handle as _);
+        if self.handle != 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle as _); }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "p1_owned_node_tests.rs"]
+mod p1_owned_node_tests;
 
 #[cfg(all(test, windows))]
 mod tests {

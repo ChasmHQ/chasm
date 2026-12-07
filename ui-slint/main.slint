@@ -511,7 +511,7 @@ component NavigationView inherits Rectangle {
             spacing: 0.125rem; alignment: start;
             if AppData.activity == 0: VerticalLayout {
                 SideHeader { title: "Contracts"; }
-                if AppData.contracts.length == 0: SideNote { text: "Recompile to load workspace contracts."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+                if AppData.contracts.length == 0: SideNote { text: "No contracts loaded. Recompile the project and check any compiler notice."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                 ListView {
                     height: min(AppData.contracts.length * Theme.row-height, 10.5rem); min-width: 0px;
                     for row[index] in AppData.contracts: Rectangle {
@@ -542,7 +542,7 @@ component NavigationView inherits Rectangle {
                     SideNote { text: "Writes <name>.sol with OpenZeppelin v5, then recompiles."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                 }
                 SideHeader { title: "Deployed"; trailing: AppData.deployments.length > 0 ? "\{AppData.deployments.length}" : ""; }
-                if AppData.deployments.length == 0: SideNote { text: "Deploy a contract to call its functions here."; color: Theme.faint; font-size: 0.75rem; }
+                if AppData.deployments.length == 0: SideNote { text: "No deployments yet. Select a contract to deploy, or attach an address in its Details tab."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                 for entry in AppData.instance-rows: InstanceRowView { item: entry; }
             }
             if AppData.activity == 1: VerticalLayout {
@@ -603,6 +603,7 @@ component DeployWorkspace inherits ScrollView {
         if !root.view.ready && root.view.block-reason != "": SelectableText { text: "Cannot deploy: \{root.view.block-reason}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
         HorizontalLayout { alignment: start; IconButton { icon: @image-url("icons/deploy.svg"); label: root.view.busy ? "Deploying…" : "Deploy to local Anvil"; primary: true; enabled: root.view.ready && !root.view.busy; clicked => { PanelLogic.deploy-contract(root.owner); } } }
         SelectableText { text: "Deployment output"; color: Theme.muted; font-size: 0.75rem; }
+        if root.view.output == "": SelectableText { text: "No deployment output yet."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
         OutputPane { text: root.view.output; height: 14rem; }
     }
 }
@@ -703,7 +704,7 @@ component WorkspacePane inherits Rectangle {
     if root.kind == 1 && root.document-kind < 0: VerticalLayout {
         padding: Theme.pad * 2; spacing: 0.5rem; alignment: start;
         SelectableText { text: "No tab open"; font-size: 1rem; font-weight: 600; }
-        SelectableText { text: AppData.compile-label == "Compile failed" ? "The workspace did not compile. Fix the error in the notice below, then Recompile (Ctrl+B)." : AppData.contracts.length == 0 ? "This folder has no Solidity contracts yet. Add a .sol file, then Recompile (Ctrl+B)." : "Pick a contract in the sidebar to open it, or a deployed function to call it. Ctrl+K finds anything by name."; color: Theme.muted; wrap: word-wrap; }
+        SelectableText { text: AppData.compile-label == "Compile failed" ? "Compilation failed. Check the compiler notice or logs, fix the error, then Recompile (Ctrl+B)." : AppData.contracts.length == 0 ? "No contracts are loaded. Recompile (Ctrl+B), then check the compiler notice or logs if the list is still empty." : "Select a contract in the sidebar. Deploy it or attach an address in Details, then select a function to read or simulate and inspect its result."; color: Theme.muted; wrap: word-wrap; min-width: 0px; }
         HorizontalLayout {
             alignment: start; spacing: 0.375rem;
             IconButton { icon: @image-url("icons/search.svg"); label: "Go to… (Ctrl+K)"; clicked => { PaletteData.query = ""; PaletteData.selected = 0; PaletteData.open = true; PaletteLogic.query-edited(""); } }
@@ -1339,9 +1340,9 @@ export component MainWindow inherits Window {
                             MenuRow { label: "Reload keystores"; clicked => { Logic.refresh-wallet(); Logic.close-menu(); } }
                         }
                         if AppData.menu-open == 2: VerticalLayout {
-                            MenuRow { label: "Start WorkshopVault"; enabled: !AppData.debugger-live; clicked => { Logic.start-lab(); Logic.close-menu(); } }
+                            MenuRow { label: "Start selected debug session"; enabled: !AppData.debugger-live; clicked => { Logic.start-lab(); Logic.close-menu(); } }
                             MenuRow { label: "Continue"; enabled: DebugData.can-command; clicked => { Logic.debug-continue(); Logic.close-menu(); } }
-                            MenuRow { label: "Read fee"; enabled: AppData.debugger-live; clicked => { Logic.read-fee(); Logic.close-menu(); } }
+                            MenuRow { label: "Read demo feeBps"; enabled: AppData.debugger-live; clicked => { Logic.read-fee(); Logic.close-menu(); } }
                             MenuRow { label: "Cancel session"; enabled: AppData.debugger-live; clicked => { Logic.debug-cancel(); Logic.close-menu(); } }
                         }
                         if AppData.menu-open == 3: VerticalLayout {
@@ -1461,7 +1462,7 @@ export component MainWindow inherits Window {
                     color: Theme.text; font-size: 1.25rem; font-weight: 600; wrap: word-wrap; min-width: 0px;
                 }
                 SelectableText {
-                    text: AppData.project-opening ? "Preparing the workspace and starting local services in the background." : "Choose a Solidity or Foundry project folder. Local services start only after you open a project.";
+                    text: AppData.project-opening ? "Preparing the workspace and starting local services in the background." : "Choose a Solidity or Foundry project folder. After opening it, recompile and select a contract. Local services start only after you open a project.";
                     color: Theme.muted; font-size: 0.875rem; wrap: word-wrap; min-width: 0px;
                 }
                 if AppData.workspace-path != "": SelectableText { text: AppData.workspace-path; color: Theme.faint; font-size: 0.8125rem; wrap: word-wrap; min-width: 0px; }

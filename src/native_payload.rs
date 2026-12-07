@@ -65,4 +65,24 @@ mod tests {
         };
         assert_eq!(payload(&bin.join("desktop"), &checkout, &profile, CLI), directory.join(name));
     }
+
+    #[test]
+    fn custom_profiles_and_similarly_named_directories_are_not_confused() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("workspace with spaces");
+        let profile = root.path().join("custom target/profile-x");
+        let worker = executable_name(WORKER);
+        assert_eq!(
+            payload(&profile.join("deps/test"), &checkout, &profile, WORKER),
+            checkout.join("native-debugger/target/profile-x").join(&worker),
+        );
+        // A sibling whose name begins with the profile name is not a descendant.
+        let installed_bin = root.path().join("custom target/profile-x-other");
+        let expected = if cfg!(windows) {
+            installed_bin.join("native-debugger")
+        } else {
+            root.path().join("custom target/share/chasm/native-debugger/bin")
+        };
+        assert_eq!(payload(&installed_bin.join("desktop"), &checkout, &profile, WORKER), expected.join(worker));
+    }
 }

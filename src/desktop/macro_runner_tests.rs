@@ -79,6 +79,7 @@ struct FakeState {
     snapshot_word: String,
     submission: FakeSubmission,
     revert_ok: bool,
+    revert_unknown: bool,
     bad_readback: bool,
     sweep_match: Option<u64>,
     sweep_revert: bool,
@@ -96,6 +97,10 @@ struct FakeState {
     queued: Vec<String>,
     mined: Vec<String>,
     fail_hash: Option<usize>,
+    unknown_receipt: bool,
+    unknown_mine: bool,
+    unknown_automine_restore: bool,
+    bundle_direct_confirmation: bool,
 }
 
 struct FakeBackend {
@@ -123,6 +128,7 @@ impl FakeBackend {
                 snapshot_word: WORD_ZERO.into(),
                 submission: FakeSubmission::Confirm,
                 revert_ok: true,
+                revert_unknown: false,
                 bad_readback: false,
                 sweep_match: None,
                 sweep_revert: false,
@@ -139,6 +145,10 @@ impl FakeBackend {
                 queued: Vec::new(),
                 mined: Vec::new(),
                 fail_hash: None,
+                unknown_receipt: false,
+                unknown_mine: false,
+                unknown_automine_restore: false,
+                bundle_direct_confirmation: false,
             }),
             current: AtomicBool::new(true),
             lease: AtomicBool::new(false),
@@ -159,7 +169,7 @@ impl FakeBackend {
         {
             // Automine off: the node only queues the transaction.
             let mut state = self.state.lock().unwrap();
-            if !state.automine {
+            if !state.automine && !state.bundle_direct_confirmation {
                 state.events.push(format!("queue:{kind}"));
                 let hash = format!("0x{:064x}", state.queued.len() + 1);
                 state.queued.push(hash.clone());
@@ -376,6 +386,9 @@ impl MacroBackend for FakeBackend {
             if state.cancel_during_revert {
                 cancel.cancel();
             }
+            if state.revert_unknown {
+                return ControlOutcome::Unknown(UnknownReason::Control);
+            }
             if !state.revert_ok {
                 return ControlOutcome::Confirmed(false);
             }
@@ -397,6 +410,9 @@ impl MacroBackend for FakeBackend {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             state.events.push(format!("automine:{enabled}"));
+            if enabled && state.unknown_automine_restore {
+                return ControlOutcome::Unknown(UnknownReason::Control);
+            }
             state.automine = enabled;
             ControlOutcome::Confirmed(true)
         })
@@ -406,6 +422,9 @@ impl MacroBackend for FakeBackend {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             state.events.push("mine".into());
+            if state.unknown_mine {
+                return ControlOutcome::Unknown(UnknownReason::Control);
+            }
             let queued = std::mem::take(&mut state.queued);
             state.mined.extend(queued);
             state.word = WORD_ONE.into();
@@ -419,6 +438,9 @@ impl MacroBackend for FakeBackend {
     fn confirm_pending<'a>(&'a self, _: &'a ExecutionToken, tx_hash: &'a str) -> BoxFuture<'a, MutationOutcome> {
         Box::pin(async move {
             let state = self.state.lock().unwrap();
+            if state.unknown_receipt {
+                return MutationOutcome::Unknown { tx_hash: Some(tx_hash.into()), reason: UnknownReason::Receipt };
+            }
             let Some(position) = state.mined.iter().position(|hash| hash == tx_hash) else {
                 return MutationOutcome::Unknown { tx_hash: Some(tx_hash.into()), reason: UnknownReason::Receipt };
             };
@@ -1059,6 +1081,141 @@ async fn snapshot_revert_requires_successful_readback_of_each_probe() {
     assert_eq!(report.steps[1].failure, Some(FailureCode::RevertRejected));
 }
 
+async fn direct_snapshot_step(
+    backend: &FakeBackend,
+    state: &mut State,
+    id: u64,
+    operation: Operation,
+) -> StepReport {
+    let step = PlanStep { id: StepId(id), operation };
+    let mut report = StepReport {
+        id: step.id,
+        kind: kind(&step.operation),
+        status: StepStatus::Running,
+        failure: None,
+        unknown: None,
+        skipped: None,
+        output: OutputSummary::default(),
+    };
+    execute_step(backend, &token(), &CancellationToken::new(), false, &step, state, &mut report).await;
+    report
+}
+
+fn empty_runner_state() -> State {
+    State {
+        outputs: HashMap::new(),
+        skipped: HashSet::new(),
+        snapshots: HashMap::new(),
+        sweeps: HashMap::new(),
+        remaining_output: MAX_TOTAL_OUTPUT_BYTES,
+        pending: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn nested_snapshots_use_creation_order_not_numeric_ids() {
+    let backend = FakeBackend::new();
+    let mut state = empty_runner_state();
+    for id in [90, 7, 45] {
+        let report = direct_snapshot_step(&backend, &mut state, id, Operation::Snapshot { probes: vec![probe()] }).await;
+        assert_eq!(report.status, StepStatus::Succeeded);
+    }
+    let report = direct_snapshot_step(&backend, &mut state, 3, Operation::Revert { snapshot: StepId(7) }).await;
+    assert_eq!(report.status, StepStatus::Succeeded);
+    assert!(state.snapshots.contains_key(&StepId(90)));
+    assert!(!state.snapshots.contains_key(&StepId(7)));
+    assert!(!state.snapshots.contains_key(&StepId(45)));
+    let report = direct_snapshot_step(&backend, &mut state, 4, Operation::Revert { snapshot: StepId(45) }).await;
+    assert_eq!(report.failure, Some(FailureCode::InvalidReference));
+    let report = direct_snapshot_step(&backend, &mut state, 2, Operation::Snapshot { probes: vec![probe()] }).await;
+    assert_eq!(report.status, StepStatus::Succeeded);
+    let report = direct_snapshot_step(&backend, &mut state, 5, Operation::Revert { snapshot: StepId(90) }).await;
+    assert_eq!(report.status, StepStatus::Succeeded);
+    assert!(state.snapshots.is_empty());
+}
+
+#[tokio::test]
+async fn unknown_nested_revert_discards_all_checkpoint_handles() {
+    let backend = FakeBackend::new();
+    let mut state = empty_runner_state();
+    for id in [90, 7] {
+        let report = direct_snapshot_step(&backend, &mut state, id, Operation::Snapshot { probes: vec![probe()] }).await;
+        assert_eq!(report.status, StepStatus::Succeeded);
+    }
+    backend.state.lock().unwrap().revert_unknown = true;
+    let report = direct_snapshot_step(&backend, &mut state, 3, Operation::Revert { snapshot: StepId(7) }).await;
+    assert_eq!(report.status, StepStatus::Unknown);
+    assert!(state.snapshots.is_empty());
+    let report = direct_snapshot_step(&backend, &mut state, 4, Operation::Revert { snapshot: StepId(90) }).await;
+    assert_eq!(report.failure, Some(FailureCode::InvalidReference));
+    assert_eq!(backend.events().iter().filter(|event| *event == "revert").count(), 1);
+}
+
+#[tokio::test]
+async fn reverting_an_older_snapshot_invalidates_newer_snapshots() {
+    let backend = FakeBackend::new();
+    let report = run(plan(false, vec![
+        Operation::Snapshot { probes: vec![probe()] },
+        Operation::Snapshot { probes: vec![probe()] },
+        Operation::Revert { snapshot: StepId(1) },
+        Operation::Revert { snapshot: StepId(2) },
+    ]), &backend).await;
+    assert_eq!(report.steps[2].status, StepStatus::Succeeded);
+    assert_eq!(report.steps[3].failure, Some(FailureCode::InvalidReference));
+    assert_eq!(backend.events().iter().filter(|event| *event == "revert").count(), 1);
+}
+
+#[tokio::test]
+async fn reverting_a_newer_snapshot_preserves_older_snapshots() {
+    let backend = FakeBackend::new();
+    let report = run(plan(false, vec![
+        Operation::Snapshot { probes: vec![probe()] },
+        Operation::Snapshot { probes: vec![probe()] },
+        Operation::Revert { snapshot: StepId(2) },
+        Operation::Revert { snapshot: StepId(1) },
+    ]), &backend).await;
+    assert_eq!(report.status, RunStatus::Completed);
+    assert_eq!(backend.events().iter().filter(|event| *event == "revert").count(), 2);
+}
+
+#[tokio::test]
+async fn unknown_revert_stops_without_claiming_a_rollback() {
+    let backend = FakeBackend::new();
+    backend.state.lock().unwrap().revert_unknown = true;
+    let report = run(plan(false, vec![
+        Operation::Snapshot { probes: vec![probe()] },
+        Operation::Revert { snapshot: StepId(1) },
+        Operation::Delay { milliseconds: 0 },
+    ]), &backend).await;
+    assert_eq!(report.status, RunStatus::Unknown);
+    assert_eq!(report.steps[1].status, StepStatus::Unknown);
+    assert_eq!(report.steps[1].unknown, Some(UnknownReason::Control));
+    assert_eq!(report.steps[2].status, StepStatus::Skipped);
+    assert!(!chain_effect(&report).contains("restored"));
+}
+
+#[tokio::test]
+async fn unknown_revert_preserves_confirmed_receipt_without_claiming_current_state() {
+    let backend = FakeBackend::new();
+    backend.state.lock().unwrap().revert_unknown = true;
+    let report = run(plan(false, vec![
+        Operation::Snapshot { probes: vec![probe()] },
+        Operation::RawSend {
+            transaction: transaction(),
+            gas: GasLimit::Exact(50_000),
+            signer: SignerAlias::Active,
+        },
+        Operation::Revert { snapshot: StepId(1) },
+    ]), &backend).await;
+    assert_eq!(report.status, RunStatus::Unknown);
+    assert_eq!(report.steps[1].status, StepStatus::Succeeded);
+    assert_eq!(report.steps[1].output.submission, Some(SubmissionState::Confirmed));
+    let effect = chain_effect(&report);
+    assert!(effect.contains("revert could not be confirmed"));
+    assert!(!effect.contains("stay applied"));
+    assert!(!effect.contains("restored"));
+}
+
 #[tokio::test]
 async fn empty_probe_revert_is_not_reported_as_success() {
     let backend = FakeBackend::new();
@@ -1690,7 +1847,7 @@ async fn the_chain_effect_says_sends_are_separate_and_what_stays_applied() {
     let backend = FakeBackend::new();
     let report = run(plan(false, vec![send(), send()]), &backend).await;
     let text = chain_effect(&report);
-    assert!(text.contains("2 transactions were confirmed") && text.contains("not atomic"), "{text}");
+    assert!(text.contains("2 transaction receipts were confirmed") && text.contains("not atomic"), "{text}");
 
     let unknown = FakeBackend::new();
     unknown.state.lock().unwrap().submission = FakeSubmission::Unknown;
@@ -1712,6 +1869,51 @@ fn send() -> Operation {
 }
 
 #[tokio::test]
+async fn bundle_report_json_versions_its_outcome_without_changing_legacy_evidence() {
+    let report = run(bundle_plan(vec![send()]), &FakeBackend::new()).await;
+    let value = serde_json::to_value(&report).unwrap();
+    assert_eq!(value["bundle"]["schema"], "chasm.macro-bundle.v2");
+    assert_eq!(value["bundle"]["outcome"]["mined"]["block"], 11);
+    let evidence = export_evidence(&report);
+    assert_eq!(evidence["evidence"]["schema"], "chasm.macro-evidence.v1");
+    assert!(evidence["evidence"].get("bundle").is_none());
+    let plain = run(plan(false, vec![Operation::Delay { milliseconds: 0 }]), &FakeBackend::new()).await;
+    assert!(serde_json::to_value(plain).unwrap().get("bundle").is_none());
+}
+
+#[tokio::test]
+async fn bundle_without_sends_is_rejected_before_backend_operations() {
+    for operations in [vec![], vec![Operation::Storage(probe())]] {
+        let backend = FakeBackend::new();
+        let report = run(bundle_plan(operations), &backend).await;
+        assert_eq!(report.status, RunStatus::InvalidPlan);
+        assert!(backend.events().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn bundle_lease_denial_prevents_snapshot_automine_and_send() {
+    let backend = FakeBackend::new();
+    backend.lease.store(true, Ordering::SeqCst);
+    let report = run(bundle_plan(vec![send()]), &backend).await;
+    assert_eq!(report.status, RunStatus::Failed);
+    assert_eq!(report.failure, Some(FailureCode::Unavailable));
+    assert_eq!(backend.events(), vec!["lease".to_string()]);
+}
+
+#[tokio::test]
+async fn bundle_without_established_mined_block_does_not_claim_one() {
+    let backend = FakeBackend::new();
+    backend.state.lock().unwrap().bundle_direct_confirmation = true;
+    let report = run(bundle_plan(vec![send()]), &backend).await;
+    assert_eq!(report.status, RunStatus::Unknown);
+    assert_eq!(report.bundle, Some(BundleOutcome::MiningUnconfirmed));
+    assert_eq!(report.steps[0].output.submission, Some(SubmissionState::Confirmed));
+    assert!(chain_effect(&report).contains("No bundle block was confirmed"));
+    assert!(!backend.events().iter().any(|event| event == "mine"));
+}
+
+#[tokio::test]
 async fn a_bundle_mines_its_sends_in_one_block_before_reads() {
     let backend = FakeBackend::new();
     let report = run(bundle_plan(vec![send(), send(), Operation::Storage(probe())]), &backend).await;
@@ -1725,7 +1927,20 @@ async fn a_bundle_mines_its_sends_in_one_block_before_reads() {
     assert!(position("mine") < events.iter().position(|item| item.starts_with("storage:")).unwrap(), "reads see the mined block");
     assert_eq!(events.last().map(String::as_str), Some("automine:true"));
     assert!(report.steps[..2].iter().all(|step| step.status == StepStatus::Succeeded && step.output.submission == Some(SubmissionState::Confirmed)));
-    assert!(chain_effect(&report).contains("one block"), "{}", chain_effect(&report));
+    assert!(chain_effect(&report).contains("last mining group reported block 11"), "{}", chain_effect(&report));
+}
+
+#[tokio::test]
+async fn bundle_multiple_mining_groups_do_not_claim_one_shared_block() {
+    let backend = FakeBackend::new();
+    let report = run(bundle_plan(vec![send(), Operation::Storage(probe()), send()]), &backend).await;
+    assert_eq!(report.status, RunStatus::Completed);
+    assert_eq!(backend.events().iter().filter(|event| *event == "mine").count(), 2);
+    assert_eq!(report.bundle, Some(BundleOutcome::Mined { block: 12 }));
+    let effect = chain_effect(&report);
+    assert!(effect.contains("last mining group reported block 12"), "{effect}");
+    assert!(effect.contains("shared block for all transactions was not verified"), "{effect}");
+    assert!(!effect.contains("mined together"), "{effect}");
 }
 
 #[tokio::test]
@@ -1734,13 +1949,60 @@ async fn a_failing_send_in_a_bundle_rolls_everything_back() {
     backend.state.lock().unwrap().fail_hash = Some(1);
     let report = run(bundle_plan(vec![send(), send(), Operation::Storage(probe())]), &backend).await;
     assert_eq!(report.status, RunStatus::Failed);
-    assert_eq!(report.bundle, Some(BundleOutcome::RolledBack { block: 10 }));
+    assert_eq!(report.bundle, Some(BundleOutcome::RevertAcknowledgedHeadMatched { block: 10 }));
     assert_eq!(report.steps[1].failure, Some(FailureCode::Reverted));
     assert_eq!(report.steps[2].status, StepStatus::Skipped);
     let events = backend.events();
     assert!(events.contains(&"revert".to_string()) && events.contains(&"automine:true".to_string()), "{events:?}");
     let text = chain_effect(&report);
-    assert!(text.contains("rolled back") && !text.contains("stay applied"), "{text}");
+    assert!(text.contains("head matched") && text.contains("other state was not verified"), "{text}");
+    assert!(!text.contains("rolled back"), "{text}");
+}
+
+#[tokio::test]
+async fn bundle_unknown_receipt_stays_unknown_after_acknowledged_revert() {
+    let backend = FakeBackend::new();
+    backend.state.lock().unwrap().unknown_receipt = true;
+    let report = run(bundle_plan(vec![send(), Operation::Storage(probe())]), &backend).await;
+    assert_eq!(report.status, RunStatus::Unknown);
+    assert_eq!(report.steps[0].status, StepStatus::Unknown);
+    assert_eq!(report.steps[0].output.submission, Some(SubmissionState::Unknown));
+    assert_eq!(report.steps[1].status, StepStatus::Skipped);
+    assert_eq!(report.bundle, Some(BundleOutcome::RevertAcknowledgedHeadMatched { block: 10 }));
+    let effect = chain_effect(&report);
+    assert!(effect.contains("other state was not verified"));
+    assert!(!effect.contains("Nothing from this run"));
+}
+
+#[tokio::test]
+async fn bundle_unknown_mining_or_revert_is_not_a_definite_failure() {
+    let backend = FakeBackend::new();
+    backend.state.lock().unwrap().unknown_mine = true;
+    let report = run(bundle_plan(vec![send()]), &backend).await;
+    assert_eq!(report.status, RunStatus::Unknown);
+    assert_eq!(report.steps[0].status, StepStatus::Unknown);
+    assert_eq!(report.steps[0].output.submission, Some(SubmissionState::Unknown));
+
+    let backend = FakeBackend::new();
+    {
+        let mut state = backend.state.lock().unwrap();
+        state.fail_hash = Some(0);
+        state.revert_unknown = true;
+    }
+    let report = run(bundle_plan(vec![send()]), &backend).await;
+    assert_eq!(report.status, RunStatus::Unknown);
+    assert_eq!(report.steps[0].status, StepStatus::Failed);
+    assert_eq!(report.steps[0].output.submission, Some(SubmissionState::Confirmed));
+    assert_eq!(report.bundle, Some(BundleOutcome::RevertUnconfirmed));
+}
+
+#[tokio::test]
+async fn bundle_unknown_automine_restore_is_not_reported_as_complete() {
+    let backend = FakeBackend::new();
+    backend.state.lock().unwrap().unknown_automine_restore = true;
+    let report = run(bundle_plan(vec![send()]), &backend).await;
+    assert_eq!(report.status, RunStatus::Unknown);
+    assert_eq!(report.steps[0].output.submission, Some(SubmissionState::Confirmed));
 }
 
 #[tokio::test]
@@ -1753,5 +2015,5 @@ async fn a_bundle_whose_rollback_cannot_be_verified_says_so() {
     }
     let report = run(bundle_plan(vec![send()]), &backend).await;
     assert_eq!(report.status, RunStatus::RollbackFailed);
-    assert_eq!(report.bundle, Some(BundleOutcome::RollbackFailed));
+    assert_eq!(report.bundle, Some(BundleOutcome::RevertUnconfirmed));
 }

@@ -2,10 +2,15 @@
 
 This directory contains the Rust workspace source and lockfile from the standalone
 `ChasmHQ/debugger` repository at commit `021df3c2212247b17c93157b6844c5ca33b4abc0`
-(branch `rust-debugger-parity`). Two module comments were corrected locally to reflect
-that fork and replay are implemented, and a trailing blank line was removed; executable
-logic has not been changed in this snapshot. The Python worker and offline example assets
-already bundled in `../debugger/` remain separate and are not replaced by this snapshot.
+(branch `rust-debugger-parity`). Local integration fixes to session/restart handling,
+transaction outcome reporting and fork/RPC validation have since diverged from that
+commit. Corresponding fixes and targeted tests, including structured execution outcomes,
+have been applied selectively to the standalone working tree. Consult both diffs and parity
+tests before assuming versions match. Neither working tree has been committed by this
+synchronization. The static CLI help fixtures
+are from the same standalone commit. The Python worker and
+offline example assets already bundled in `../debugger/` remain separate and are not
+replaced by this snapshot.
 
 Build the two executables offline from this directory with the repository's constrained
 Cargo wrapper. Development builds are resolved from `target/<profile>/`; installed

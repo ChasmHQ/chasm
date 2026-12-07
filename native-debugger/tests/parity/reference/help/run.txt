@@ -1,0 +1,28 @@
+usage: chasm run [options] SCRIPT [script args...]
+
+positional arguments:
+  script                a web3 .py driver script, or a Foundry .sol test to debug
+  args                  arguments passed to the script
+
+options:
+  -h, --help            show this help message and exit
+  -c CONTRACTS, --contracts CONTRACTS
+                        directory of .sol sources (default: ./contracts)
+  --solc SOLC           solc version to compile with
+  --solc-binary PATH    use this solc executable instead of downloading one (env: CHASM_SOLC)
+  --console             plain text frontend instead of the TUI
+  --optimize            compile with the optimizer on (degrades source maps; not recommended)
+  --no-mouse            disable mouse reporting, handing text selection back to the terminal
+  -x CMD, --exec CMD    run a debugger command at startup; repeatable
+  --timeout TIMEOUT     seconds to wait for the first stop
+  -m MATCH, --match MATCH
+                        (.sol tests) substring of the test function to debug
+  --match-contract MATCH_CONTRACT
+                        (.sol tests) substring of the test contract to debug
+  -y, --yes             assume yes: write foundry.toml and install missing libraries without
+                        prompting
+  --no-install          never fetch a library; fail if an import is not already on disk
+  --no-cache            write nothing: no build cache, no out/ artifacts
+  --force               recompile even if the cache has this build
+
+Options must come BEFORE the script; everything after it is passed to the script.

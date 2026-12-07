@@ -1,0 +1,792 @@
+{
+  "snapshotDate": "2026-11-13",
+  "origin": "Local Rust schema factory functions compiled in isolation; no application boot or network activity.",
+  "schemas": {
+    "analysis": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "context": {
+              "additionalProperties": false,
+              "properties": {
+                "networkEpoch": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "viewRevision": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "workspaceId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "workspaceId",
+                "networkEpoch",
+                "viewRevision"
+              ],
+              "type": "object"
+            },
+            "op": {
+              "const": "chain"
+            },
+            "request": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "full_tx": {
+                      "type": "boolean"
+                    },
+                    "op": {
+                      "const": "block"
+                    },
+                    "selector": {
+                      "oneOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "description": "latest, decimal/hex block number or exact 0x-prefixed 32-byte block hash",
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "selector"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "hash": {
+                      "type": "string"
+                    },
+                    "op": {
+                      "const": "transaction"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "hash"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "address": {
+                      "type": "string"
+                    },
+                    "block": {
+                      "oneOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "description": "latest, decimal/hex block number or exact 0x-prefixed 32-byte block hash",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "op": {
+                      "const": "account"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "address",
+                    "block"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "address": {
+                      "type": "string"
+                    },
+                    "block": {
+                      "oneOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "description": "latest, decimal/hex block number or exact 0x-prefixed 32-byte block hash",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "op": {
+                      "const": "storage"
+                    },
+                    "slot": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "address",
+                    "slot",
+                    "block"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "block": {
+                      "oneOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "description": "latest, decimal/hex block number or exact 0x-prefixed 32-byte block hash",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "call": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "data": {
+                          "type": "string"
+                        },
+                        "from": {
+                          "type": "string"
+                        },
+                        "gas": {
+                          "type": "string"
+                        },
+                        "gasPrice": {
+                          "type": "string"
+                        },
+                        "to": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "type": "object"
+                    },
+                    "op": {
+                      "const": "simulate"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "call",
+                    "block"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "count": {
+                      "maximum": 20,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "from_block": {
+                      "oneOf": [
+                        {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "description": "latest, decimal/hex block number or exact 0x-prefixed 32-byte block hash",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "full_tx": {
+                      "type": "boolean"
+                    },
+                    "op": {
+                      "const": "history"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "from_block",
+                    "count"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "context",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "enum": [
+                "history",
+                "case_list"
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "case_load"
+            }
+          },
+          "required": [
+            "op",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "case_id": {
+              "type": "string"
+            },
+            "left": {
+              "type": "string"
+            },
+            "op": {
+              "const": "case_compare"
+            },
+            "right": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "case_id",
+            "left",
+            "right"
+          ],
+          "type": "object"
+        }
+      ],
+      "type": "object"
+    },
+    "command": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "ui.navigate"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "activity": {
+                      "enum": [
+                        "contracts",
+                        "explorer",
+                        "converter",
+                        "macros",
+                        "debugger",
+                        "wallet"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "activity"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "ui.document.select"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "ui.document.close"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "contracts.select"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "contracts.function.select"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "deployments.select"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "deployments.remove"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "converter.edit"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "input": {
+                      "maxLength": 65536,
+                      "type": "string"
+                    },
+                    "mode": {
+                      "maximum": 3,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "tool": {
+                      "maximum": 3,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "tool",
+                    "mode",
+                    "input"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "ui.layout"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "collapsed": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "sidebar_width": {
+                      "maximum": 460,
+                      "minimum": 180,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "zoom_percent": {
+                      "enum": [
+                        null,
+                        100,
+                        110,
+                        125,
+                        150
+                      ]
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "contracts.address.edit"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "address": {
+                      "maxLength": 42,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "address"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "contracts.constructor.edit"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "value": {
+                      "maxLength": 65536,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "contracts.value.edit"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "wei": {
+                      "pattern": "^[0-9]{1,78}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "wei"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionId": {
+                  "const": "workspace.open"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": {
+                      "maxLength": 4096,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "actionId",
+                "params"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "context": {
+          "additionalProperties": false,
+          "properties": {
+            "networkEpoch": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "viewRevision": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workspaceId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspaceId",
+            "networkEpoch",
+            "viewRevision"
+          ],
+          "type": "object"
+        },
+        "requestId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "context",
+        "command"
+      ],
+      "type": "object"
+    },
+    "query": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "enum": [
+            "app.state",
+            "app.catalog",
+            "workspace.artifacts",
+            "jobs.list"
+          ]
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "status": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "requestId"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "mcpTools": [
+    "chasm_query",
+    "chasm_command",
+    "chasm_request_status",
+    "chasm_analyze"
+  ],
+  "httpRoutes": [
+    {
+      "method": "POST",
+      "path": "/api/v1/query",
+      "schema": "query",
+      "scope": "read"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/command",
+      "schema": "command",
+      "scope": "ui"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/requests/<requestId>",
+      "schema": "status",
+      "scope": "ui"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/analyze",
+      "schema": "analysis",
+      "scope": "analyze"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/schema",
+      "schema": null,
+      "scope": "read"
+    },
+    {
+      "method": "MCP Streamable HTTP",
+      "path": "/mcp",
+      "schema": null,
+      "scope": "per-tool"
+    }
+  ]
+}

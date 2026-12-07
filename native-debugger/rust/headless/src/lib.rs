@@ -1,7 +1,7 @@
 use chasm_revm_core::{
     AccountSpec, Breakpoint, ChainConfig, CommandValue, DEFAULT_CALLER, DebugCommand, DebugEngine,
-    DebugEvent, FrameContext, FrameKind, PauseReason, PrankConfig, SessionConfig, SessionError,
-    Snapshot, StateCommand, TransactionKind, TransactionRequest,
+    DebugEvent, EXECUTION_OUTCOME_SCHEMA, FrameContext, FrameKind, PauseReason, PrankConfig, SessionConfig, SessionError,
+    Snapshot, StateCommand, TerminalHaltReason, TerminalOutcome, TransactionKind, TransactionRequest,
 };
 use revm::primitives::{Address, B256, Bytes, U256};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -14,6 +14,10 @@ use std::{
 };
 
 pub const PROTOCOL_VERSION: &str = "chasm-debugger/1";
+
+#[cfg(test)]
+#[path = "outcome_tests.rs"]
+mod outcome_tests;
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -362,6 +366,7 @@ pub struct ProtocolServer {
     engine: Option<DebugEngine>,
     persistent: bool,
     shutdown: bool,
+    execution_outcome: bool,
 }
 
 impl Default for ProtocolServer {
@@ -376,6 +381,7 @@ impl ProtocolServer {
             engine: None,
             persistent: false,
             shutdown: false,
+            execution_outcome: false,
         }
     }
 
@@ -404,8 +410,16 @@ impl ProtocolServer {
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, ProtocolError> {
         match method {
             "hello" => {
-                empty_params(params)?;
-                Ok(json!({
+                let requested = params.as_object().is_some_and(|map| map.len() == 1 && map.contains_key("execution_schema"));
+                if requested {
+                    if params.get("execution_schema").and_then(Value::as_str) != Some(EXECUTION_OUTCOME_SCHEMA) {
+                        return Err(ProtocolError::invalid_params("unsupported execution outcome schema"));
+                    }
+                    self.execution_outcome = true;
+                } else {
+                    empty_params(params)?;
+                }
+                let mut response = json!({
                     "protocol": PROTOCOL_VERSION,
                     "transport": "jsonl-stdio",
                     "methods": [
@@ -437,7 +451,11 @@ impl ProtocolServer {
                         "close",
                         "shutdown"
                     ]
-                }))
+                });
+                if requested {
+                    response["execution_schema"] = json!(EXECUTION_OUTCOME_SCHEMA);
+                }
+                Ok(response)
             }
             "fork_open" => {
                 if self.engine.is_some() {
@@ -704,7 +722,7 @@ impl ProtocolServer {
             .wait(Duration::from_millis(params.timeout_ms))
             .map_err(engine_error)?;
         let terminal = matches!(event, DebugEvent::Finished(_) | DebugEvent::Failed(_));
-        let value = event_json(event);
+        let value = event_json(event, self.execution_outcome);
         if terminal && !self.persistent {
             self.engine.take();
         }
@@ -970,7 +988,7 @@ fn command_value_json(value: CommandValue) -> Value {
     }
 }
 
-fn event_json(event: DebugEvent) -> Value {
+fn event_json(event: DebugEvent, execution_outcome: bool) -> Value {
     match event {
         DebugEvent::Paused(snapshot) => json!({
             "type": "paused",
@@ -983,23 +1001,37 @@ fn event_json(event: DebugEvent) -> Value {
             "data": hex_bytes(&call.data),
             "gas_limit": call.gas_limit,
         }),
-        DebugEvent::Finished(finished) => json!({
-            "type": "finished",
-            "success": finished.success,
-            "gas_used": finished.gas_used,
-            "output": hex_bytes(&finished.output),
-            "created_address": finished.created_address.map(|address| format!("{address:#x}")),
-            "storage": finished.storage.into_iter().map(|slot| json!({
-                "address": format!("{:#x}", slot.address),
-                "key": word(slot.key),
-                "value": word(slot.value),
-            })).collect::<Vec<_>>(),
-            "logs": finished.logs.into_iter().map(|log| json!({
-                "address": format!("{:#x}", log.address),
-                "topics": log.topics.into_iter().map(|topic| hex_bytes(topic.as_slice())).collect::<Vec<_>>(),
-                "data": hex_bytes(&log.data),
-            })).collect::<Vec<_>>(),
-        }),
+        DebugEvent::Finished(finished) => {
+            let outcome = finished.outcome;
+            let mut event = json!({
+                "type": "finished",
+                "success": finished.success,
+                "gas_used": finished.gas_used,
+                "output": hex_bytes(&finished.output),
+                "created_address": finished.created_address.map(|address| format!("{address:#x}")),
+                "storage": finished.storage.into_iter().map(|slot| json!({
+                    "address": format!("{:#x}", slot.address),
+                    "key": word(slot.key),
+                    "value": word(slot.value),
+                })).collect::<Vec<_>>(),
+                "logs": finished.logs.into_iter().map(|log| json!({
+                    "address": format!("{:#x}", log.address),
+                    "topics": log.topics.into_iter().map(|topic| hex_bytes(topic.as_slice())).collect::<Vec<_>>(),
+                    "data": hex_bytes(&log.data),
+                })).collect::<Vec<_>>(),
+            });
+            if execution_outcome {
+                let (halt, out_of_gas) = match outcome {
+                    TerminalOutcome::Halt(reason) => (Some(reason.code()), match reason {
+                        TerminalHaltReason::OutOfGas(kind) => Some(kind.code()),
+                        _ => None,
+                    }),
+                    _ => (None, None),
+                };
+                event["terminal_outcome"] = json!({"schema":EXECUTION_OUTCOME_SCHEMA, "kind":outcome.kind(), "halt_reason":halt, "out_of_gas":out_of_gas});
+            }
+            event
+        },
         DebugEvent::Failed(message) => json!({
             "type": "failed",
             "message": message,

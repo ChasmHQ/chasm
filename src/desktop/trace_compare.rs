@@ -1,6 +1,4 @@
-//! Compares two recorded executions: where they first take different paths,
-//! then how their effects differ. Steps are aligned by code and pc in order,
-//! so two runs of the same code line up until one branches.
+//! Compares observed trace tuples and recorded effects in order.
 use super::trace_debug::Session;
 
 /// What differs between two traces, as console lines.
@@ -10,25 +8,38 @@ pub fn compare(this: &Session, other: &Session, other_name: &str) -> String {
         let step = &session.steps[index];
         let source = session.location(index).map(|location| format!("{}:{}", location.file, location.line)).unwrap_or_else(|| "no source".into());
         let frame = session.call_frames().into_iter().filter(|(frame, _)| frame.first <= index && index <= frame.last).max_by_key(|(frame, _)| frame.depth).map(|(_, text)| text.split(" → ").next().unwrap_or_default().to_string()).unwrap_or_default();
-        format!("step {}  {source}  pc {} {}  in {frame}", index + 1, step.pc, step.op)
+        let address = if step.address.is_empty() { "unknown" } else { &step.address };
+        format!("step {}  {source}  pc {} {}  address {address} depth {}  in {frame}", index + 1, step.pc, step.op, step.depth)
     };
-    let same = this.steps.iter().zip(&other.steps).position(|(a, b)| a.address != b.address || a.pc != b.pc || a.depth != b.depth);
-    match same {
+    let divergence = this.steps.iter().zip(&other.steps).position(|(a, b)| {
+        (!a.address.is_empty() && !b.address.is_empty() && a.address != b.address)
+            || a.pc != b.pc || a.op != b.op || a.depth != b.depth
+    });
+    let compared = divergence.unwrap_or_else(|| this.steps.len().min(other.steps.len()));
+    let unknown_address = this.steps.iter().zip(&other.steps).take(compared + usize::from(divergence.is_some()))
+        .any(|(a, b)| a.address.is_empty() || b.address.is_empty());
+    let qualification = if unknown_address { " on known fields" } else { "" };
+    match divergence {
         Some(index) => {
-            lines.push(format!("First divergence at step {}:", index + 1));
+            lines.push(format!("First observed tuple difference at step {}:", index + 1));
             lines.push(format!("  this:  {}", place(this, index)));
             lines.push(format!("  {other_name}: {}", place(other, index)));
             if index > 0 {
-                lines.push(format!("  both ran {} identical steps before it, ending at {}", index, place(this, index - 1)));
+                lines.push(format!("  {index} preceding observed tuples match{qualification}."));
             }
         }
-        None if this.steps.len() == other.steps.len() => lines.push(format!("Same path: all {} steps match.", this.steps.len())),
-        None => {
-            let shorter = this.steps.len().min(other.steps.len());
-            lines.push(format!("Same path for {shorter} steps; then only {} goes on ({} vs {} steps).", if this.steps.len() > shorter { "this trace" } else { other_name }, this.steps.len(), other.steps.len()));
-        }
+        None if compared == 0 => lines.push(format!("No observed tuples to compare (trace lengths {} vs {}); no conclusion about execution ending.", this.steps.len(), other.steps.len())),
+        None if this.steps.len() == other.steps.len() => lines.push(format!("All {compared} observed tuples match{qualification}.")),
+        None => lines.push(format!("The first {compared} observed tuples match{qualification}; trace lengths are {} vs {}. The shorter trace does not establish that execution ended.", this.steps.len(), other.steps.len())),
     }
-    lines.push(format!("Outcome: this {}, {other_name} {}; gas used {} vs {}.", outcome(this), outcome(other), this.gas_used, other.gas_used));
+    if unknown_address {
+        lines.push("An empty address is unknown, not evidence that addresses match.".into());
+    }
+    if this.truncated || other.truncated {
+        lines.push(format!("Trace truncated: this {}, {other_name} {}. Unobserved steps cannot be compared.", this.truncated, other.truncated));
+    }
+    lines.push("Observed tuples are address, pc, opcode, and depth; matching them does not establish identical bytecode or state.".into());
+    lines.push(format!("Reported outcome: this {}, {other_name} {}; gas used {} vs {}.", outcome(this), outcome(other), this.gas_used, other.gas_used));
     // Net storage effects: slots one changed and the other did not, or to a different value.
     let ours = this.state_diff();
     let theirs = other.state_diff();
@@ -45,9 +56,9 @@ pub fn compare(this: &Session, other: &Session, other_name: &str) -> String {
         storage.push(format!("  {} {}: only {other_name} changes it (-> {})", short(&item.account), slot_name(other, &item.address, item.slot), word(item.after)));
     }
     if storage.is_empty() {
-        lines.push("Storage effects match.".into());
+        lines.push("Observed storage effects match.".into());
     } else {
-        lines.push("Storage effects differ:".into());
+        lines.push("Observed storage effects differ:".into());
         lines.extend(storage);
     }
     let balance = |session: &Session, account: &str| session.balances.iter().find(|(item, ..)| item == account).map(|(_, before, after)| (*after).saturating_sub(*before).as_u128() as i128 - (*before).saturating_sub(*after).as_u128() as i128);
@@ -110,12 +121,53 @@ mod tests {
     #[test]
     fn first_divergence_then_effects() {
         let same = compare(&run(7, false), &run(7, false), "old");
-        assert!(same.contains("Same path: all 4 steps match.") && same.contains("Storage effects match."), "{same}");
+        assert!(same.contains("All 4 observed tuples match.") && same.contains("Observed storage effects match."), "{same}");
         let text = compare(&run(7, false), &run(8, true), "old");
-        assert!(text.contains("First divergence at step 3:"), "{text}");
+        assert!(text.contains("First observed tuple difference at step 3:"), "{text}");
         assert!(text.contains("this:  step 3  no source  pc 4 SSTORE") && text.contains("old: step 3  no source  pc 9 JUMPDEST"), "{text}");
-        assert!(text.contains("both ran 2 identical steps"), "{text}");
+        assert!(text.contains("2 preceding observed tuples match"), "{text}");
         assert!(text.contains("slot 0x0: this -> 7, old -> 8"), "{text}");
         assert!(text.contains("gas used 21007 vs 21008"), "{text}");
+    }
+
+    #[test]
+    fn opcode_difference_is_observed_even_at_the_same_pc() {
+        let original = run(7, false);
+        let mut changed = run(7, false);
+        changed.steps[1].op = "PUSH2".into();
+        let text = compare(&original, &changed, "old");
+        assert!(text.contains("First observed tuple difference at step 2:"), "{text}");
+        assert!(text.contains("pc 2 PUSH1") && text.contains("pc 2 PUSH2"), "{text}");
+    }
+
+    #[test]
+    fn prefixes_and_truncated_traces_do_not_imply_execution_ended() {
+        let full = run(7, false);
+        let mut prefix = run(7, false);
+        prefix.steps.truncate(2);
+        let text = compare(&prefix, &full, "old");
+        assert!(text.contains("first 2 observed tuples match"), "{text}");
+        assert!(text.contains("shorter trace does not establish that execution ended"), "{text}");
+        prefix.truncated = true;
+        let text = compare(&prefix, &full, "old");
+        assert!(text.contains("Trace truncated: this true, old false"), "{text}");
+        let text = compare(&prefix, &prefix, "old");
+        assert!(text.contains("All 2 observed tuples match."), "{text}");
+        assert!(text.contains("Unobserved steps cannot be compared"), "{text}");
+        prefix.steps.clear();
+        let text = compare(&prefix, &full, "old");
+        assert!(text.contains("No observed tuples to compare"), "{text}");
+        assert!(text.contains("no conclusion about execution ending"), "{text}");
+    }
+
+    #[test]
+    fn empty_address_is_unknown() {
+        let original = run(7, false);
+        let mut unknown = run(7, false);
+        unknown.steps[0].address.clear();
+        let text = compare(&original, &unknown, "old");
+        assert!(text.contains("observed tuples match on known fields"), "{text}");
+        assert!(text.contains("empty address is unknown"), "{text}");
+        assert!(!text.contains("First observed tuple difference"), "{text}");
     }
 }

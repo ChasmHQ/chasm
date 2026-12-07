@@ -2,7 +2,8 @@ use crate::fork::{ForkConfig, RemoteDb, transaction_from_json};
 use crate::protocol::{
     ChainConfig, CommandValue, DebugCommand, DebugEvent, Evaluation, Finished, FrameContext,
     FrameKind, HostCall, LogEntry, OpcodeExecution, PauseReason, PrankConfig, SessionConfig,
-    SessionError, Snapshot, StateCommand, StorageSlot, TransactionKind, TransactionRequest,
+    SessionError, Snapshot, StateCommand, StorageSlot, TerminalHaltReason, TerminalOutOfGasReason,
+    TerminalOutcome, TransactionKind, TransactionRequest,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use revm::{
@@ -30,8 +31,8 @@ use revm::{
 use std::{
     collections::HashSet,
     sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -65,6 +66,39 @@ struct Command {
     reply: Sender<Result<CommandValue, SessionError>>,
 }
 
+#[derive(Clone, Copy)]
+enum Admission {
+    Transaction,
+    Idle,
+    IdleOrPaused,
+    Paused,
+    Breakpoints,
+}
+
+struct WorkerStopped {
+    state: Arc<AtomicU8>,
+    admission_gate: Arc<Mutex<()>>,
+}
+
+impl Drop for WorkerStopped {
+    fn drop(&mut self) {
+        let _guard = self.admission_gate.lock().unwrap_or_else(|error| error.into_inner());
+        self.state.store(STATE_STOPPED, Ordering::Release);
+    }
+}
+
+fn publish_terminal(
+    events: &Sender<DebugEvent>,
+    state: &AtomicU8,
+    admission_gate: &Mutex<()>,
+    event: DebugEvent,
+) -> Result<(), String> {
+    let _guard = admission_gate.lock().unwrap_or_else(|error| error.into_inner());
+    events.send(event).map_err(|_| "debug event receiver closed".to_owned())?;
+    state.store(STATE_IDLE, Ordering::Release);
+    Ok(())
+}
+
 #[derive(Clone)]
 struct StepBackup {
     pc: usize,
@@ -73,7 +107,31 @@ struct StepBackup {
     gas: Gas,
 }
 
+#[cfg(test)]
+struct TestBarrier {
+    reached: Sender<()>,
+    release: Receiver<()>,
+}
+
+#[cfg(test)]
+impl TestBarrier {
+    fn wait(self) {
+        let _ = self.reached.send(());
+        let _ = self.release.recv_timeout(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    step: Option<TestBarrier>,
+    before_commit: Option<TestBarrier>,
+    inside_commit: Option<TestBarrier>,
+}
+
 struct ChasmInspector {
+    #[cfg(test)]
+    step_barrier: Option<TestBarrier>,
     commands: Receiver<Command>,
     events: Sender<DebugEvent>,
     breakpoints: HashSet<(Address, usize)>,
@@ -86,6 +144,7 @@ struct ChasmInspector {
     prank: Option<PrankConfig>,
     origin_restore: Vec<Option<Address>>,
     state: Arc<AtomicU8>,
+    shutdown: Arc<AtomicBool>,
     abort_requested: bool,
     steps_until_pause: Option<usize>,
     strict: bool,
@@ -920,9 +979,14 @@ impl Inspector<ChasmContext> for ChasmInspector {
     }
 
     fn step(&mut self, interpreter: &mut Interpreter<EthInterpreter>, context: &mut ChasmContext) {
+        #[cfg(test)]
+        if let Some(barrier) = self.step_barrier.take() {
+            barrier.wait();
+        }
         // An abort halts only the frame it arrived in; the callers then resume and must
         // stop too, without pausing for commands nobody will send.
-        if self.abort_requested {
+        if self.abort_requested || self.shutdown.load(Ordering::Acquire) {
+            self.abort_requested = true;
             interpreter.halt(InstructionResult::Stop);
             return;
         }
@@ -1022,6 +1086,9 @@ pub struct DebugEngine {
     commands: Sender<Command>,
     events: Receiver<DebugEvent>,
     state: Arc<AtomicU8>,
+    shutdown: Arc<AtomicBool>,
+    commit_gate: Arc<Mutex<()>>,
+    admission_gate: Arc<Mutex<()>>,
     worker: Option<JoinHandle<()>>,
     backing: RemoteDb,
 }
@@ -1075,22 +1142,36 @@ impl DebugEngine {
                 "beacon root must contain 32 bytes".to_owned(),
             ));
         }
-        if self.state.load(Ordering::Acquire) != STATE_IDLE {
-            return Err(SessionError::InvalidCommand(
-                "beacon root requires idle engine".to_owned(),
-            ));
-        }
-        self.command(EngineCommand::BeaconRoot(root)).map(|_| ())
+        self.command(EngineCommand::BeaconRoot(root), Admission::Idle).map(|_| ())
     }
 
     fn spawn(config: ChainConfig, backing: RemoteDb, block: Option<BlockEnv>) -> Self {
+        Self::spawn_inner(config, backing, block, #[cfg(test)] TestHooks::default())
+    }
+
+    fn spawn_inner(
+        config: ChainConfig,
+        backing: RemoteDb,
+        block: Option<BlockEnv>,
+        #[cfg(test)] hooks: TestHooks,
+    ) -> Self {
         let (command_tx, command_rx) = unbounded();
         let (event_tx, event_rx) = unbounded();
         let state = Arc::new(AtomicU8::new(STATE_IDLE));
         let worker_state = Arc::clone(&state);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let commit_gate = Arc::new(Mutex::new(()));
+        let worker_commit_gate = Arc::clone(&commit_gate);
+        let admission_gate = Arc::new(Mutex::new(()));
+        let worker_admission_gate = Arc::clone(&admission_gate);
         let worker_events = event_tx.clone();
         let worker_backing = backing.clone();
         let worker = std::thread::spawn(move || {
+            let _stopped = WorkerStopped {
+                state: Arc::clone(&worker_state),
+                admission_gate: Arc::clone(&worker_admission_gate),
+            };
             if let Err(error) = run_worker(
                 config,
                 worker_backing,
@@ -1098,15 +1179,23 @@ impl DebugEngine {
                 command_rx,
                 event_tx,
                 &worker_state,
+                &worker_shutdown,
+                &worker_commit_gate,
+                &worker_admission_gate,
+                #[cfg(test)] hooks,
             ) {
+                let _guard = worker_admission_gate.lock().unwrap_or_else(|error| error.into_inner());
                 let _ = worker_events.send(DebugEvent::Failed(error));
+                worker_state.store(STATE_STOPPED, Ordering::Release);
             }
-            worker_state.store(STATE_STOPPED, Ordering::Release);
         });
         Self {
             commands: command_tx,
             events: event_rx,
             state,
+            shutdown,
+            commit_gate,
+            admission_gate,
             worker: Some(worker),
             backing,
         }
@@ -1117,42 +1206,14 @@ impl DebugEngine {
     }
 
     fn submit(&self, action: EngineCommand) -> Result<(), SessionError> {
-        self.state
-            .compare_exchange(
-                STATE_IDLE,
-                STATE_RUNNING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_err(|state| match state {
-                STATE_RUNNING | STATE_PAUSED => {
-                    SessionError::InvalidCommand("a transaction is already running".to_owned())
-                }
-                _ => SessionError::EngineStopped,
-            })?;
-        match self.command(action) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                self.state.store(STATE_IDLE, Ordering::Release);
-                Err(error)
-            }
-        }
+        self.command(action, Admission::Transaction).map(|_| ())
     }
 
     pub fn set_breakpoints(
         &self,
         breakpoints: Vec<crate::Breakpoint>,
     ) -> Result<usize, SessionError> {
-        match self.state.load(Ordering::Acquire) {
-            STATE_IDLE | STATE_PAUSED => {}
-            STATE_RUNNING => {
-                return Err(SessionError::InvalidCommand(
-                    "cannot change breakpoints while a transaction is running".to_owned(),
-                ));
-            }
-            _ => return Err(SessionError::EngineStopped),
-        }
-        match self.command(EngineCommand::SetBreakpoints(breakpoints))? {
+        match self.command(EngineCommand::SetBreakpoints(breakpoints), Admission::Breakpoints)? {
             CommandValue::Number(value) => Ok(value as usize),
             _ => unreachable!(),
         }
@@ -1216,11 +1277,10 @@ impl DebugEngine {
     }
 
     pub fn state(&self, command: StateCommand) -> Result<CommandValue, SessionError> {
-        if self.state.load(Ordering::Acquire) == STATE_IDLE {
-            self.command(EngineCommand::Debug(DebugCommand::State(command)))
-        } else {
-            self.execute(DebugCommand::State(command))
-        }
+        self.command(
+            EngineCommand::Debug(DebugCommand::State(command)),
+            Admission::IdleOrPaused,
+        )
     }
 
     pub fn set_prank(&self, prank: Option<PrankConfig>) -> Result<(), SessionError> {
@@ -1287,20 +1347,53 @@ impl DebugEngine {
     }
 
     pub fn execute(&self, command: DebugCommand) -> Result<CommandValue, SessionError> {
-        if self.state.load(Ordering::Acquire) != STATE_PAUSED {
-            return Err(SessionError::NotPaused);
-        }
-        self.command(EngineCommand::Debug(command))
+        self.command(EngineCommand::Debug(command), Admission::Paused)
     }
 
-    fn command(&self, action: EngineCommand) -> Result<CommandValue, SessionError> {
-        let (reply_tx, reply_rx) = bounded(1);
-        self.commands
-            .send(Command {
-                action,
-                reply: reply_tx,
-            })
-            .map_err(|_| SessionError::EngineStopped)?;
+    fn request_shutdown(&self) {
+        let _guard = self.commit_gate.lock().unwrap_or_else(|error| error.into_inner());
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    fn command(&self, action: EngineCommand, admission: Admission) -> Result<CommandValue, SessionError> {
+        let reply_rx = {
+            let _guard = self.admission_gate.lock().unwrap_or_else(|error| error.into_inner());
+            let state = self.state.load(Ordering::Acquire);
+            match admission {
+                Admission::Transaction if state == STATE_IDLE => {
+                    self.state.store(STATE_RUNNING, Ordering::Release);
+                }
+                Admission::Transaction if matches!(state, STATE_RUNNING | STATE_PAUSED) => {
+                    return Err(SessionError::InvalidCommand("a transaction is already running".to_owned()));
+                }
+                Admission::Transaction => return Err(SessionError::EngineStopped),
+                Admission::Idle if state != STATE_IDLE => {
+                    return Err(SessionError::InvalidCommand("beacon root requires idle engine".to_owned()));
+                }
+                Admission::Idle => {}
+                Admission::IdleOrPaused if !matches!(state, STATE_IDLE | STATE_PAUSED) => {
+                    return Err(SessionError::NotPaused);
+                }
+                Admission::IdleOrPaused => {}
+                Admission::Paused if state != STATE_PAUSED => return Err(SessionError::NotPaused),
+                Admission::Paused => {}
+                Admission::Breakpoints if state == STATE_RUNNING => {
+                    return Err(SessionError::InvalidCommand(
+                        "cannot change breakpoints while a transaction is running".to_owned(),
+                    ));
+                }
+                Admission::Breakpoints if !matches!(state, STATE_IDLE | STATE_PAUSED) => {
+                    return Err(SessionError::EngineStopped);
+                }
+                Admission::Breakpoints => {}
+            }
+            let (reply_tx, reply_rx) = bounded(1);
+            if self.commands.send(Command { action, reply: reply_tx }).is_err() {
+                self.state.store(STATE_STOPPED, Ordering::Release);
+                return Err(SessionError::EngineStopped);
+            }
+            reply_rx
+        };
         match reply_rx.recv_timeout(COMMAND_TIMEOUT) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(SessionError::Timeout(COMMAND_TIMEOUT)),
@@ -1312,6 +1405,7 @@ impl DebugEngine {
 impl Drop for DebugEngine {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
+            self.request_shutdown();
             let (reply, _) = bounded(1);
             let _ = self.commands.send(Command {
                 action: EngineCommand::Abort,
@@ -1331,6 +1425,10 @@ fn run_worker(
     commands: Receiver<Command>,
     events: Sender<DebugEvent>,
     state: &Arc<AtomicU8>,
+    shutdown: &Arc<AtomicBool>,
+    commit_gate: &Mutex<()>,
+    admission_gate: &Mutex<()>,
+    #[cfg(test)] mut hooks: TestHooks,
 ) -> Result<(), String> {
     let strict = backing.is_fork();
     let mut db = CacheDB::new(backing);
@@ -1350,6 +1448,8 @@ fn run_worker(
         }
     }
     let inspector = ChasmInspector {
+        #[cfg(test)]
+        step_barrier: hooks.step.take(),
         commands: commands.clone(),
         events: events.clone(),
         breakpoints: config
@@ -1366,6 +1466,7 @@ fn run_worker(
         prank: None,
         origin_restore: Vec::new(),
         state: Arc::clone(state),
+        shutdown: Arc::clone(shutdown),
         abort_requested: false,
         steps_until_pause: None,
         strict,
@@ -1387,7 +1488,10 @@ fn run_worker(
                 match transaction_env(transaction) {
                     Ok(tx) => EngineCommand::TransactEnv(tx, commit),
                     Err(error) => {
-                        state.store(STATE_IDLE, Ordering::Release);
+                        {
+                            let _guard = admission_gate.lock().unwrap_or_else(|error| error.into_inner());
+                            state.store(STATE_IDLE, Ordering::Release);
+                        }
                         let _ = command.reply.send(Err(SessionError::InvalidCommand(error)));
                         continue;
                     }
@@ -1402,27 +1506,34 @@ fn run_worker(
                 evm.inspector.abort_requested = false;
                 let _ = command.reply.send(Ok(CommandValue::None));
                 let outcome = evm.inspect_tx(tx).map_err(|error| format!("{error:?}"));
-                if evm.inspector.abort_requested {
+                if evm.inspector.abort_requested || shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                state.store(STATE_IDLE, Ordering::Release);
                 match outcome {
                     Ok(outcome) => {
                         let finished = finished_event(&outcome.result, &outcome.state);
                         if commit {
+                            #[cfg(test)]
+                            if let Some(barrier) = hooks.before_commit.take() {
+                                barrier.wait();
+                            }
+                            let _guard = commit_gate.lock().unwrap_or_else(|error| error.into_inner());
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            #[cfg(test)]
+                            if let Some(barrier) = hooks.inside_commit.take() {
+                                barrier.wait();
+                            }
                             evm.commit(outcome.state);
                         } else {
                             evm.ctx = original;
                         }
-                        events
-                            .send(DebugEvent::Finished(finished))
-                            .map_err(|_| "debug event receiver closed".to_owned())?;
+                        publish_terminal(&events, state, admission_gate, DebugEvent::Finished(finished))?;
                     }
                     Err(error) => {
                         evm.ctx = original;
-                        events
-                            .send(DebugEvent::Failed(error))
-                            .map_err(|_| "debug event receiver closed".to_owned())?;
+                        publish_terminal(&events, state, admission_gate, DebugEvent::Failed(error))?;
                     }
                 }
             }
@@ -1480,6 +1591,214 @@ fn run_worker(
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "terminal_outcome_tests.rs"]
+mod terminal_outcome_tests;
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn barrier() -> (TestBarrier, Receiver<()>, Sender<()>) {
+        let (reached_tx, reached_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(1);
+        (TestBarrier { reached: reached_tx, release: release_rx }, reached_rx, release_tx)
+    }
+
+    fn engine_with_hooks(hooks: TestHooks) -> DebugEngine {
+        let config = ChainConfig {
+            accounts: vec![crate::AccountSpec::new(
+                DEFAULT_TARGET,
+                Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x00]),
+            )],
+            breakpoints: Vec::new(),
+        };
+        DebugEngine::spawn_inner(config, RemoteDb::default(), None, hooks)
+    }
+
+    fn start_transaction(engine: &DebugEngine) {
+        engine.transact(TransactionRequest::call(DEFAULT_CALLER, DEFAULT_TARGET, Bytes::new())).unwrap();
+    }
+
+    #[test]
+    fn shutdown_is_seen_during_transaction_without_an_abort_command() {
+        let (step, reached, release) = barrier();
+        let engine = engine_with_hooks(TestHooks { step: Some(step), ..Default::default() });
+        start_transaction(&engine);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        engine.request_shutdown();
+        release.send(()).unwrap();
+        assert!(matches!(engine.wait(Duration::from_secs(5)), Err(SessionError::EngineStopped)));
+    }
+
+    #[test]
+    fn shutdown_winning_commit_gate_prevents_commit() {
+        let (before_commit, reached, release) = barrier();
+        let (inside_commit, committed, _release_commit) = barrier();
+        let engine = engine_with_hooks(TestHooks {
+            before_commit: Some(before_commit),
+            inside_commit: Some(inside_commit),
+            ..Default::default()
+        });
+        start_transaction(&engine);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        engine.request_shutdown();
+        release.send(()).unwrap();
+        assert!(matches!(engine.wait(Duration::from_secs(5)), Err(SessionError::EngineStopped)));
+        assert!(matches!(committed.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn commit_holding_gate_precedes_shutdown() {
+        let (inside_commit, reached, release) = barrier();
+        let engine = Arc::new(engine_with_hooks(TestHooks { inside_commit: Some(inside_commit), ..Default::default() }));
+        start_transaction(&engine);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(engine.commit_gate.try_lock().is_err());
+        let shutdown_engine = Arc::clone(&engine);
+        let shutdown_thread = std::thread::spawn(move || shutdown_engine.request_shutdown());
+        release.send(()).unwrap();
+        assert!(matches!(engine.wait(Duration::from_secs(5)), Ok(DebugEvent::Finished(_))));
+        shutdown_thread.join().unwrap();
+        assert!(engine.shutdown.load(Ordering::Acquire));
+    }
+
+    fn fake_engine() -> (Arc<DebugEngine>, Receiver<Command>, Sender<DebugEvent>) {
+        let (commands, received) = unbounded();
+        let (events_tx, events) = unbounded();
+        (Arc::new(DebugEngine {
+            commands,
+            events,
+            state: Arc::new(AtomicU8::new(STATE_IDLE)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            commit_gate: Arc::new(Mutex::new(())),
+            admission_gate: Arc::new(Mutex::new(())),
+            worker: None,
+            backing: RemoteDb::default(),
+        }), received, events_tx)
+    }
+
+    #[test]
+    fn publication_can_complete_while_submit_waits_for_reply() {
+        let (engine, received, events) = fake_engine();
+        let submitting = Arc::clone(&engine);
+        let submitter = std::thread::spawn(move || submitting.submit(EngineCommand::BeaconRoot(Bytes::new())));
+        let command = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let publishing = Arc::clone(&engine);
+        let publisher = std::thread::spawn(move || {
+            publish_terminal(&events, &publishing.state, &publishing.admission_gate, DebugEvent::Failed("test".to_owned()))
+        });
+        let event = engine.wait(Duration::from_secs(5));
+        let _ = command.reply.send(Ok(CommandValue::None));
+        submitter.join().unwrap().unwrap();
+        publisher.join().unwrap().unwrap();
+        assert!(matches!(event, Ok(DebugEvent::Failed(_))));
+        assert_eq!(engine.state.load(Ordering::Acquire), STATE_IDLE);
+    }
+
+    #[test]
+    fn event_receiver_can_submit_after_publication() {
+        let (engine, received, events) = fake_engine();
+        engine.state.store(STATE_RUNNING, Ordering::Release);
+        let publishing = Arc::clone(&engine);
+        let publisher = std::thread::spawn(move || {
+            publish_terminal(&events, &publishing.state, &publishing.admission_gate, DebugEvent::Failed("test".to_owned()))
+        });
+        assert!(matches!(engine.wait(Duration::from_secs(5)), Ok(DebugEvent::Failed(_))));
+        let submitting = Arc::clone(&engine);
+        let submitter = std::thread::spawn(move || submitting.submit(EngineCommand::BeaconRoot(Bytes::new())));
+        let command = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(engine.state.load(Ordering::Acquire), STATE_RUNNING);
+        command.reply.send(Ok(CommandValue::None)).unwrap();
+        submitter.join().unwrap().unwrap();
+        publisher.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn idle_state_command_is_enqueued_before_transaction_reservation() {
+        let (engine, received, _events) = fake_engine();
+        let reading = Arc::clone(&engine);
+        let reader = std::thread::spawn(move || reading.state(StateCommand::ReadBlockNumber));
+        let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first.action, EngineCommand::Debug(DebugCommand::State(_))));
+        let submitting = Arc::clone(&engine);
+        let submitter = std::thread::spawn(move || submitting.submit(EngineCommand::BeaconRoot(Bytes::new())));
+        let second = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(second.action, EngineCommand::BeaconRoot(_)));
+        first.reply.send(Ok(CommandValue::None)).unwrap();
+        second.reply.send(Ok(CommandValue::None)).unwrap();
+        reader.join().unwrap().unwrap();
+        submitter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn idle_beacon_is_enqueued_before_transaction_reservation() {
+        let (engine, received, _events) = fake_engine();
+        let applying = Arc::clone(&engine);
+        let beacon = std::thread::spawn(move || applying.apply_beacon_root(Bytes::from(vec![0; 32])));
+        let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first.action, EngineCommand::BeaconRoot(_)));
+        let submitting = Arc::clone(&engine);
+        let submitter = std::thread::spawn(move || submitting.submit(EngineCommand::TransactEnv(TxEnv::default(), false)));
+        let second = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(second.action, EngineCommand::TransactEnv(_, _)));
+        first.reply.send(Ok(CommandValue::None)).unwrap();
+        second.reply.send(Ok(CommandValue::None)).unwrap();
+        beacon.join().unwrap().unwrap();
+        submitter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn disconnected_worker_closes_admission() {
+        let (engine, received, _events) = fake_engine();
+        drop(received);
+        assert!(matches!(engine.submit(EngineCommand::BeaconRoot(Bytes::new())), Err(SessionError::EngineStopped)));
+        assert_eq!(engine.state.load(Ordering::Acquire), STATE_STOPPED);
+        assert!(matches!(engine.submit(EngineCommand::BeaconRoot(Bytes::new())), Err(SessionError::EngineStopped)));
+    }
+
+    #[test]
+    fn failed_publication_does_not_reopen_admission() {
+        let (events, receiver) = unbounded();
+        drop(receiver);
+        let state = Arc::new(AtomicU8::new(STATE_RUNNING));
+        let gate = Arc::new(Mutex::new(()));
+        let stopped = WorkerStopped { state: Arc::clone(&state), admission_gate: Arc::clone(&gate) };
+        assert!(publish_terminal(&events, &state, &gate, DebugEvent::Failed("test".to_owned())).is_err());
+        assert_eq!(state.load(Ordering::Acquire), STATE_RUNNING);
+        drop(stopped);
+        assert_eq!(state.load(Ordering::Acquire), STATE_STOPPED);
+    }
+
+    #[test]
+    fn failed_submission_does_not_overwrite_worker_state() {
+        for next_state in [STATE_PAUSED, STATE_STOPPED] {
+            let (commands, received) = unbounded::<Command>();
+            let (_event_sender, events) = unbounded();
+            let state = Arc::new(AtomicU8::new(STATE_IDLE));
+            let worker_state = Arc::clone(&state);
+            let worker = std::thread::spawn(move || {
+                let command = received.recv().unwrap();
+                worker_state.store(next_state, Ordering::Release);
+                command.reply.send(Err(SessionError::EngineStopped)).unwrap();
+            });
+            let engine = DebugEngine {
+                commands,
+                events,
+                state,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                commit_gate: Arc::new(Mutex::new(())),
+                admission_gate: Arc::new(Mutex::new(())),
+                worker: None,
+                backing: RemoteDb::default(),
+            };
+            assert!(engine.submit(EngineCommand::BeaconRoot(Bytes::new())).is_err());
+            assert_eq!(engine.state.load(Ordering::Acquire), next_state);
+            worker.join().unwrap();
+        }
+    }
+}
+
 fn transaction_env(request: TransactionRequest) -> Result<TxEnv, String> {
     let kind = match request.kind {
         TransactionKind::Call(address) => TxKind::Call(address),
@@ -1493,6 +1812,47 @@ fn transaction_env(request: TransactionRequest) -> Result<TxEnv, String> {
         .data(request.data)
         .build()
         .map_err(|error| format!("{error:?}"))
+}
+
+fn terminal_outcome(result: &revm::context::result::ExecutionResult) -> TerminalOutcome {
+    use revm::context::result::{ExecutionResult, HaltReason, OutOfGasError};
+
+    match result {
+        ExecutionResult::Success { .. } => TerminalOutcome::Success,
+        ExecutionResult::Revert { .. } => TerminalOutcome::Revert,
+        ExecutionResult::Halt { reason, .. } => TerminalOutcome::Halt(match reason {
+            HaltReason::OutOfGas(kind) => TerminalHaltReason::OutOfGas(match kind {
+                OutOfGasError::Basic => TerminalOutOfGasReason::Basic,
+                OutOfGasError::MemoryLimit => TerminalOutOfGasReason::MemoryLimit,
+                OutOfGasError::Memory => TerminalOutOfGasReason::MemoryExpansion,
+                OutOfGasError::Precompile => TerminalOutOfGasReason::Precompile,
+                OutOfGasError::InvalidOperand => TerminalOutOfGasReason::InvalidOperand,
+                OutOfGasError::ReentrancySentry => TerminalOutOfGasReason::ReentrancySentry,
+                #[allow(unreachable_patterns)]
+                _ => TerminalOutOfGasReason::Other,
+            }),
+            HaltReason::OpcodeNotFound => TerminalHaltReason::OpcodeNotFound,
+            HaltReason::InvalidFEOpcode => TerminalHaltReason::InvalidOpcode,
+            HaltReason::InvalidJump => TerminalHaltReason::InvalidJump,
+            HaltReason::NotActivated => TerminalHaltReason::NotActivated,
+            HaltReason::StackUnderflow => TerminalHaltReason::StackUnderflow,
+            HaltReason::StackOverflow => TerminalHaltReason::StackOverflow,
+            HaltReason::OutOfOffset => TerminalHaltReason::OutOfOffset,
+            HaltReason::CreateCollision => TerminalHaltReason::CreateCollision,
+            HaltReason::PrecompileError | HaltReason::PrecompileErrorWithContext(_) => TerminalHaltReason::PrecompileError,
+            HaltReason::NonceOverflow => TerminalHaltReason::NonceOverflow,
+            HaltReason::CreateContractSizeLimit => TerminalHaltReason::CreateContractSizeLimit,
+            HaltReason::CreateContractStartingWithEF => TerminalHaltReason::CreateContractStartingWithEf,
+            HaltReason::CreateInitCodeSizeLimit => TerminalHaltReason::CreateInitCodeSizeLimit,
+            HaltReason::OverflowPayment => TerminalHaltReason::OverflowPayment,
+            HaltReason::StateChangeDuringStaticCall => TerminalHaltReason::StateChangeDuringStaticCall,
+            HaltReason::CallNotAllowedInsideStatic => TerminalHaltReason::CallNotAllowedInsideStatic,
+            HaltReason::OutOfFunds => TerminalHaltReason::OutOfFunds,
+            HaltReason::CallTooDeep => TerminalHaltReason::CallTooDeep,
+            #[allow(unreachable_patterns)]
+            _ => TerminalHaltReason::Other,
+        }),
+    }
 }
 
 fn finished_event(
@@ -1512,6 +1872,7 @@ fn finished_event(
         .collect();
     storage.sort_by(|left, right| (left.address, left.key).cmp(&(right.address, right.key)));
     Finished {
+        outcome: terminal_outcome(result),
         success: result.is_success(),
         gas_used: result.tx_gas_used(),
         output: result.output().cloned().unwrap_or_default(),

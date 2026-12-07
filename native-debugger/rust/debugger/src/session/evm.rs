@@ -7,6 +7,7 @@
 //! attribution, backtrace, locals) is what this module adds.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chasm_revm_core::{
@@ -85,6 +86,8 @@ pub enum SessionEvent {
     Finished(CoreFinished),
 }
 
+pub const FORK_SESSION_INVALID: &str = "fork execution failed; restart required (provider details redacted)";
+
 /// What a host call (a CALL into the cheatcode or console address) answers with.
 pub enum HostReply {
     Return(Vec<u8>),
@@ -94,6 +97,11 @@ pub enum HostReply {
 /// The cheatcode seam: Python's `apply_cheat` lives behind this, so the session core
 /// does not depend on the cheatcode table. Console and unknown addresses never reach it.
 pub trait CheatHandler: Send {
+    fn set_environment(&mut self, _environment: crate::cheatcodes::host::SessionEnvironment) {}
+    /// Reconstruct the handler for a new test, or reject isolation if unsupported.
+    fn fresh_for_test(&self) -> Result<Box<dyn CheatHandler>, String> {
+        Err("cheat handler cannot be reconstructed for a fresh test".to_string())
+    }
     fn apply(&mut self, engine: &DebugEngine, caller: Address, data: &[u8]) -> HostReply;
 }
 
@@ -185,6 +193,9 @@ pub struct LiveSession {
     /// Code of each live frame, outermost first, for opcode/watch breakpoints.
     frame_codes: Vec<Vec<u8>>,
     cheats: Option<Box<dyn CheatHandler>>,
+    cheat_environment: crate::cheatcodes::host::SessionEnvironment,
+    test_generation: u64,
+    identity: Arc<()>,
     condition_hook: Option<Box<ConditionHook>>,
     driver: Option<Box<dyn TransactionDriver>>,
     /// Python's `exit_error`: the target raised instead of finishing.
@@ -237,6 +248,9 @@ impl LiveSession {
             raw_snapshot: None,
             frame_codes: Vec::new(),
             cheats: None,
+            cheat_environment: crate::cheatcodes::host::SessionEnvironment::default(),
+            test_generation: 0,
+            identity: Arc::new(()),
             condition_hook: None,
             driver: None,
             exit_error: None,
@@ -278,8 +292,21 @@ impl LiveSession {
     }
 
     /// Install the cheatcode table behind `VM_ADDRESS`.
-    pub fn set_cheats(&mut self, cheats: Box<dyn CheatHandler>) {
+    pub fn set_cheats(&mut self, mut cheats: Box<dyn CheatHandler>) {
+        cheats.set_environment(self.cheat_environment.clone());
         self.cheats = Some(cheats);
+    }
+
+    pub fn cheat_environment(&self) -> &crate::cheatcodes::host::SessionEnvironment {
+        &self.cheat_environment
+    }
+
+    pub fn test_generation(&self) -> u64 {
+        self.test_generation
+    }
+
+    pub(crate) fn identity(&self) -> &Arc<()> {
+        &self.identity
     }
 
     pub fn project(&self) -> &Project {
@@ -320,10 +347,17 @@ impl LiveSession {
     /// Python's `deploy`: the transaction runs on whatever breakpoints the engine already
     /// has, which right after `reset_chain` is none, so a test's deployment never pauses.
     pub fn transact_as_is(&mut self, transaction: chasm_revm_core::TransactionRequest) -> Result<(), String> {
+        // A rejected submission must not invalidate the current paused session.
+        self.engine.transact(transaction).map_err(|error| error.to_string())?;
         self.policy.raw_entry_pending = false;
         self.paused = false;
         self.armed = true;
         self.policy.armed = true;
+        self.finished = None;
+        self.exit_error = None;
+        self.last_revert = None;
+        self.last_snapshot = None;
+        self.last_core = None;
         // REVM starts a fresh call stack for every transaction; a prior call's internal
         // frames must not be reused for this transaction's pc (`_drive_transaction`).
         self.frames.clear();
@@ -334,7 +368,7 @@ impl LiveSession {
         // start; the `provenance` flag itself survives.
         self.provenance.clear();
         self.provenance_last = None;
-        self.engine.transact(transaction).map_err(|error| error.to_string())
+        Ok(())
     }
 
     pub fn file_id_for(&self, source_key: &str) -> Option<i64> {
@@ -491,6 +525,27 @@ impl LiveSession {
 
     /// Continue in `mode` until a pause should be shown, or the transaction ends.
     pub fn run(&mut self, mode: StepMode, count: i64, target_pc: Option<usize>) -> Result<SessionEvent, String> {
+        if self.fork.is_some() && self.exit_error.is_some() {
+            return Err(FORK_SESSION_INVALID.to_string());
+        }
+        let result = self.run_inner(mode, count, target_pc);
+        if result.is_err() && self.fork.is_some() {
+            let error = FORK_SESSION_INVALID.to_string();
+            self.exit_error = Some(error.clone());
+            self.last_snapshot = None;
+            self.last_raw = None;
+            self.raw_snapshot = None;
+            self.last_core = None;
+            self.frames.clear();
+            self.frame_codes.clear();
+            self.armed = false;
+            self.policy.armed = false;
+            return Err(error);
+        }
+        result
+    }
+
+    fn run_inner(&mut self, mode: StepMode, count: i64, target_pc: Option<usize>) -> Result<SessionEvent, String> {
         match &self.last_snapshot {
             Some(last) => self.policy.set_mode(mode, last.depth, last.internal_len, last.has_source(), last.file_id, last.line, target_pc, count),
             None => {

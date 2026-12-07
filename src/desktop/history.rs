@@ -24,7 +24,7 @@ pub struct Entry {
     /// Wei.
     pub value: String,
     pub from: String,
-    /// "ok", "reverted", "failed" or "unknown".
+    /// "ok", "reverted", "failed", "pending" or "unknown".
     pub status: String,
     /// One line: return value, revert reason or error.
     pub summary: String,

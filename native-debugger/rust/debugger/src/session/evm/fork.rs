@@ -117,15 +117,20 @@ impl LiveSession {
 
     /// The fork side of `restart`: a fresh chain from the plan, then the target again.
     pub fn restart_fork(&mut self, stop_at_start: bool) -> Result<(), String> {
-        let plan = self.fork.as_ref().map(|fork| fork.plan.clone()).ok_or("not a fork session")?;
-        self.detach();
+        let fork = self.fork.as_ref().ok_or("not a fork session")?;
+        let engine = fork.plan.new_chain(None, false, true).map_err(|error| error.message())?;
+        // Stage the entry stop and request before discarding the old paused engine.
+        engine.set_breakpoints(vec![chasm_revm_core::Breakpoint::at_any_address(0)]).map_err(|error| error.to_string())?;
+        engine.transact_json(&fork.request.dumps_spaced()).map_err(|error| error.to_string())?;
+        self.engine = engine;
         self.restart_state(stop_at_start);
-        self.engine = plan.new_chain(None, false, true).map_err(|error| error.message())?;
+        self.policy.raw_entry_pending = true;
+        self.policy.mode = crate::session::policy::StepMode::Stepi;
+        self.policy.pending_count = 1;
         self.deployed.clear();
-        self.diverged = false;
         if let Some(fork) = self.fork.as_mut() {
             fork.experiment_result = None;
         }
-        self.start_fork_target()
+        Ok(())
     }
 }

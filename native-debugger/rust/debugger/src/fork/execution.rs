@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chasm_revm_core::{DebugEngine, DebugEvent, Finished};
 
-use super::validation::{ForkError, ForkResult, address, fail, logs, native_request};
+use super::validation::{ForkError, ForkResult, address, fail, logs, native_request, obj, required, sequence};
 use crate::artifact::hex_lower;
 use crate::web::json::Json;
 
@@ -59,9 +59,10 @@ pub fn drain_transaction(chain: &DebugEngine, request: &Json) -> ForkResult<Json
 pub fn execution_receipt(event: &Json) -> ForkResult<Json> {
     let Some(Json::Bool(success)) = event.get("success") else { return fail("native receipt has no boolean success") };
     let mut normalized = Vec::new();
-    for item in event.get("logs").and_then(Json::items).unwrap_or(&[]) {
+    for item in sequence(required(event, "logs")?, "native logs")? {
+        let item = obj(item, "native log")?;
         let mut topics = Vec::new();
-        for topic in item.get("topics").and_then(Json::items).unwrap_or(&[]) {
+        for topic in sequence(required(item, "topics")?, "native log topics")? {
             // The bridge emits quantity-form topics, unlike RPC DATA32.
             let Some(digits) = topic.as_str().and_then(|text| text.strip_prefix("0x")) else { return fail("invalid native log topic") };
             if !(1..=64).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
@@ -71,14 +72,18 @@ pub fn execution_receipt(event: &Json) -> ForkResult<Json> {
         }
         normalized.push(Json::obj([("address", item.get("address").cloned().unwrap_or(Json::Null)), ("topics", Json::Arr(topics)), ("data", item.get("data").cloned().unwrap_or(Json::Null))]));
     }
-    let created = event.get("created_address").cloned().unwrap_or(Json::Null);
+    let created = required(event, "created_address")?.clone();
     if created != Json::Null {
         address(&created, "native created_address")?;
+        if !*success { return fail("failed native transaction cannot create a contract"); }
     }
+    // REVM may expose diagnostic logs from a failed execution; a receipt contains
+    // only committed logs. Still validate the original entries before discarding them.
+    let validated_logs = logs(&Json::Arr(normalized))?;
     Ok(Json::obj([
         ("status", Json::from(u64::from(*success))),
         ("gas_used", Json::from(event.get("gas_used").and_then(Json::as_u64).ok_or_else(|| ForkError("invalid native gas_used: expected unsigned integer".to_string()))?)),
-        ("logs", logs(&Json::Arr(normalized))?),
+        ("logs", if *success { validated_logs } else { Json::Arr(Vec::new()) }),
         ("contract_address", created),
     ]))
 }

@@ -1,5 +1,7 @@
 """Windows close/reopen regression. Both nodes and all state are disposable.
 
+Disabled until control and node endpoint ownership can be verified.
+
 Run after the debug build, with ports 3000 and 8545 free. Does not contact
 Sepolia, sign a transaction, or inspect a dump or pairing token.
 """
@@ -52,6 +54,7 @@ def close(app):
 
 
 def run(root):
+    raise SystemExit("Lifecycle runner disabled: owned control and node endpoints are not yet verified.")
     work = root / "project"
     work.mkdir()
     (work / "Counter.sol").write_text("// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20; contract Counter { uint public value; }\n", encoding="utf-8")

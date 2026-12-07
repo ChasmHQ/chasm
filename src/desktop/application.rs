@@ -465,23 +465,21 @@ pub fn document_id(state: &DesktopState, index: usize) -> Option<String> {
 }
 
 pub fn contract_id(state: &DesktopState, index: usize) -> Option<String> {
-    state.visible_contracts().get(index).map(|item| {
-        entity_id(
-            state,
-            "artifact",
-            &format!("{}:{}", item.name, item.bytecode),
-        )
+    state.visible_contracts().get(index).and_then(|item| {
+        item.artifact_id.as_ref().map(|id| entity_id(state, "artifact", &id.0))
     })
 }
 
 pub fn function_id(state: &DesktopState, index: usize) -> Option<String> {
+    let doc = state.documents.get(state.active_document as usize)?;
+    let artifact = state.document_artifact(doc)?.artifact_id.as_ref()?;
     state.selected_contract_functions().get(index).map(|item| {
         entity_id(
             state,
             "function",
             &format!(
                 "{}:{}({})",
-                state.selected_contract.as_deref().unwrap_or_default(),
+                artifact.0,
                 item.name,
                 item.params
                     .iter()
@@ -993,12 +991,13 @@ pub fn apply(state: &mut DesktopState, command: &Command) -> Result<Value, AppEr
                         "The approved folder is no longer available.",
                     )
                 })?;
-            state.next_workspace = Some(target);
-            state.workspace_busy = true;
-            state.active = false;
-            state.wallet_generation = state.wallet_generation.wrapping_add(1);
-            state.status_left = "Closing the current project…".into();
-            return Ok(json!({"status":"accepted", "effect":"workspace_switch"}));
+            if state.profile_state_held {
+                return Err(AppError::new(
+                    "checkpoint_held",
+                    "The saved checkpoint is held and cannot be updated safely, so switching here would drop unsaved changes. Close from the window instead, where the warning can be confirmed.",
+                ));
+            }
+            return Ok(json!({"status":"accepted", "effect":"workspace_switch", "path": target.to_string_lossy()}));
         }
         _ => unreachable!("native effects return before this match"),
     }
@@ -1031,7 +1030,7 @@ pub fn query(state: &DesktopState, query: &Query) -> Value {
             "id":contract_id(state,i),"name":item.name,"kind":item.kind,
             "selected":state.selected_contract.as_deref()==Some(item.name.as_str()),
             "functions":item.functions.iter().enumerate().map(|(j,f)|json!({"id":if state.selected_contract.as_deref()==Some(item.name.as_str()){function_id(state,j)}else{None},"name":f.name,"mutability":f.mutability,"inputs":f.params})).collect::<Vec<_>>()
-        })).collect::<Vec<_>>(),"identityLimit":"Artifact IDs are workspace-scoped name/bytecode identities; ambiguous legacy artifacts are rejected, not resolved by row index."})
+        })).collect::<Vec<_>>(),"identityLimit":"Artifact IDs include provenance and ABI revision; ambiguous names and legacy targets without identity remain blocked."})
         }
         Query::Jobs => {
             json!({"context":context(state),"jobs":state.jobs.iter().map(|job|{
@@ -1386,6 +1385,7 @@ mod tests {
         let mut state = DesktopState::new(root.path().into(), 1.0);
         for code in ["0x01", "0x02"] {
             state.contracts.push(super::super::session::ContractItem {
+                artifact_id: Some(super::super::contract_state::ArtifactId(code.into())),
                 abi:Default::default(),
                 name: "Duplicate".into(),
                 kind: "src".into(),

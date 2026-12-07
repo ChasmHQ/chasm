@@ -1,0 +1,18 @@
+usage: chasm replay [-h] [--offline BUNDLE] [--capture PATH] [--rpc-env RPC_ENV] [-c CONTRACTS]
+                    [--console] [--no-mouse] [-x CMD] [--timeout TIMEOUT]
+                    [tx_hash]
+
+positional arguments:
+  tx_hash               mined transaction hash
+
+options:
+  -h, --help            show this help message and exit
+  --offline BUNDLE      replay a saved capture without RPC
+  --capture PATH        save the validated baseline and witness
+  --rpc-env RPC_ENV     environment variable containing the read-only RPC URL
+  -c CONTRACTS, --contracts CONTRACTS
+                        exact compiler build-info file or directory
+  --console             use the standard plain text frontend
+  --no-mouse            disable TUI mouse reporting
+  -x CMD, --exec CMD    startup debugger command; repeatable
+  --timeout TIMEOUT     seconds to wait for the first stop

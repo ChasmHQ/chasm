@@ -1,5 +1,7 @@
 """Run the live flows against a fresh Chasm, in order, and print a summary.
 
+Disabled until control and node endpoint ownership can be verified.
+
 Usage:
   python tests/live/run.py                  # builds nothing; uses target/debug/chasm.exe
   python tests/live/run.py bank revert      # only these flows (bank always runs first)
@@ -23,7 +25,19 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 EXE = os.path.join(ROOT, "target", "debug", "chasm.exe" if os.name == "nt" else "chasm")
 
 
+def stop_owned_process(process):
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=15)
+
+
 def main():
+    raise SystemExit("Live runner disabled: owned control and node endpoints are not yet verified.")
     if not os.path.exists(EXE):
         raise SystemExit(f"{EXE} not found; run cargo build first.")
     work = tempfile.mkdtemp(prefix="chasm-live-")
@@ -66,13 +80,11 @@ def main():
                 sys.stderr.flush()
                 results.append((flow.__name__, "FAIL", time.time() - started))
     finally:
-        process.terminate()
         try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/IM", "anvil.exe"], capture_output=True)
+            stop_owned_process(process)
+        except (OSError, subprocess.TimeoutExpired):
+            print("Chasm cleanup failed; workspace retained:", work, file=sys.stderr)
+            raise
         shutil.rmtree(work, ignore_errors=True)
     print("\nflow           result  seconds")
     for name, result, seconds in results:

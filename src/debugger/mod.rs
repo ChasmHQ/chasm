@@ -95,6 +95,7 @@ impl GatewayError {
             "unsupported",
             "start_failed",
             "operation_failed",
+            "session_invalid",
         ]
         .contains(&code)
         {
@@ -102,7 +103,9 @@ impl GatewayError {
         } else {
             "operation_failed"
         };
-        Self::new(StatusCode::BAD_REQUEST, code, message)
+        let mut error = Self::new(StatusCode::BAD_REQUEST, code, message);
+        error.fatal = code == "session_invalid";
+        error
     }
 }
 impl std::fmt::Display for GatewayError {
@@ -188,7 +191,9 @@ async fn probe(config: &Config, limit: std::time::Duration) -> (Option<String>, 
     match Worker::spawn(config, None) {
         Ok(worker) => {
             let answer = tokio::time::timeout(config.timeout.min(limit), worker.hello()).await;
-            worker.killer.kill().await;
+            if let Err(error) = worker.killer.kill().await {
+                return (Some(error.message), false);
+            }
             match answer {
                 Ok(Ok(_)) => (None, false),
                 Ok(Err(error)) => (Some(error.message), false),
@@ -345,16 +350,26 @@ impl Manager {
         let worker = {
             let mut registry = self.registry.lock().unwrap();
             registry.session.as_mut().and_then(|session| {
-                session.active = false;
-                session.envelope.state = "cancelled".into();
-                session.envelope.busy = false;
-                session.envelope.revision += 1;
+                begin_cancellation(session);
                 self.publish(session);
-                session.worker.take()
+                session.worker.clone()
             })
         };
-        if let Some(worker) = worker {
-            worker.killer.kill().await;
+        let result = match worker {
+            Some(worker) => worker.killer.kill().await,
+            None => Ok(()),
+        };
+        let mut registry = self.registry.lock().unwrap();
+        if let Some(session) = registry.session.as_mut() {
+            session.active = result.is_err();
+            session.envelope.state = if result.is_ok() { "cancelled" } else { "failed" }.into();
+            session.envelope.busy = false;
+            session.envelope.error = result.err();
+            if !session.active {
+                session.worker = None;
+            }
+            session.envelope.revision += 1;
+            self.publish(session);
         }
     }
 
@@ -403,14 +418,18 @@ impl Manager {
                 })
         };
         if let Some((id, worker)) = expired {
-            if let Some(worker) = worker {
-                worker.killer.kill().await;
-            }
+            let result = match worker {
+                Some(worker) => worker.killer.kill().await,
+                None => Ok(()),
+            };
             let mut registry = self.registry.lock().unwrap();
             if let Some(s) = registry.session.as_mut().filter(|s| s.envelope.id == id) {
-                s.active = false;
-                s.worker = None;
-                s.envelope.state = "cancelled".into();
+                s.active = result.is_err();
+                if !s.active {
+                    s.worker = None;
+                }
+                s.envelope.state = if result.is_ok() { "cancelled" } else { "failed" }.into();
+                s.envelope.error = result.err();
                 s.envelope.busy = false;
                 s.envelope.revision += 1;
                 self.publish(s);
@@ -902,28 +921,94 @@ where
     F: std::future::Future<Output = Result<Value, GatewayError>>,
 {
     tokio::time::timeout(manager.config.timeout, operation).await.unwrap_or_else(|_| {
-        let mut error = GatewayError::worker("Debugger operation timed out. Its outcome is unknown; the worker was terminated. Dispose this session before restarting; do not retry mutations.");
+        let mut error = GatewayError::worker("Debugger operation timed out. Its outcome is unknown; worker termination is being attempted. Dispose this session before restarting; do not retry mutations.");
         error.code = "timeout_unknown".into(); Err(error)
     })
+}
+
+fn clear_session_snapshot(session: &mut Session) {
+    session.envelope.snapshot = None;
+    session.envelope.result = None;
+    session.envelope.revision += 1;
+    session.events.clear();
+    session.event_bytes = 0;
+}
+
+fn begin_cancellation(session: &mut Session) {
+    if session.envelope.busy && session.envelope.state != "cancelling" {
+        clear_session_snapshot(session);
+    }
+    session.envelope.state = "cancelling".into();
+    session.envelope.busy = true;
+}
+
+fn operation_is_current(session: &Session, id: &str) -> bool {
+    session.envelope.id == id
+        && session.active
+        && session.envelope.busy
+        && matches!(session.envelope.state.as_str(), "preparing" | "running")
+}
+
+fn invalidate_session(session: &mut Session, id: &str, error: &GatewayError) -> bool {
+    if !operation_is_current(session, id) {
+        return false;
+    }
+    clear_session_snapshot(session);
+    session.envelope.error = Some(error.clone());
+    true
+}
+
+fn apply_failure(envelope: &mut Envelope, error: GatewayError, fatal: bool) {
+    envelope.state = if fatal {
+        "failed"
+    } else {
+        envelope.snapshot.as_ref().map(snapshot_state).unwrap_or("paused")
+    }.into();
+    envelope.error = Some(error);
+    envelope.result = None;
 }
 
 async fn finish(
     manager: &Manager,
     id: &str,
     method: &str,
-    result: Result<Value, GatewayError>,
+    mut result: Result<Value, GatewayError>,
     worker: Arc<Worker>,
 ) {
+    let invalid = result.as_ref().err().is_some_and(|e| e.code == "session_invalid");
+    if invalid {
+        let mut registry = manager.registry.lock().unwrap();
+        if let Some(session) = registry.session.as_mut() {
+            if invalidate_session(session, id, result.as_ref().unwrap_err()) {
+                manager.publish(session);
+            }
+        }
+    }
     let fatal =
         result.as_ref().err().is_some_and(|e| e.fatal) || (method == "start" && result.is_err());
-    if fatal {
-        worker.killer.kill().await;
-    }
+    let cleanup_failed = if fatal {
+        match worker.killer.kill().await {
+            Ok(()) => false,
+            Err(error) => {
+                if invalid {
+                    if let Err(original) = &mut result {
+                        original.message = format!("Worker cleanup unconfirmed. {}", original.message)
+                            .chars().take(2048).collect();
+                    }
+                } else {
+                    result = Err(error);
+                }
+                true
+            }
+        }
+    } else {
+        false
+    };
     let mut registry = manager.registry.lock().unwrap();
     let Some(session) = registry
         .session
         .as_mut()
-        .filter(|s| s.envelope.id == id && s.active && s.envelope.state != "cancelling")
+        .filter(|s| operation_is_current(s, id))
     else {
         return;
     };
@@ -953,23 +1038,9 @@ async fn finish(
             };
             session.envelope.error = None;
         }
-        Err(error) => {
-            session.envelope.state = if fatal {
-                "failed"
-            } else {
-                session
-                    .envelope
-                    .snapshot
-                    .as_ref()
-                    .map(snapshot_state)
-                    .unwrap_or("paused")
-            }
-            .into();
-            session.envelope.error = Some(error);
-            session.envelope.result = None;
-        }
+        Err(error) => apply_failure(&mut session.envelope, error, fatal),
     }
-    if fatal {
+    if fatal && !cleanup_failed {
         session.worker = None;
     }
     manager.publish(session);
@@ -1174,31 +1245,34 @@ async fn dispose(
         if !session.active {
             return Ok(Json(session.envelope.clone()));
         }
-        session.envelope.state = "cancelling".into();
-        session.envelope.busy = true;
+        begin_cancellation(session);
         manager.publish(session);
         session.worker.clone()
     };
     // Run cancellation in its own task so disconnecting the DELETE cannot leave a half-disposed session.
     let cleanup = manager.clone();
     tokio::spawn(async move {
-        if let Some(worker) = worker {
-            worker.killer.kill().await;
-        }
+        let result = match worker {
+            Some(worker) => worker.killer.kill().await,
+            None => Ok(()),
+        };
         let mut registry = cleanup.registry.lock().unwrap();
         let session = registry
             .session
             .as_mut()
             .filter(|s| s.envelope.id == id)
             .ok_or_else(GatewayError::missing)?;
-        session.active = false;
-        session.worker = None;
+        session.active = result.is_err();
+        if !session.active {
+            session.worker = None;
+        }
         session.envelope.busy = false;
-        session.envelope.state = "cancelled".into();
-        session.envelope.error = None;
+        session.envelope.state = if result.is_ok() { "cancelled" } else { "failed" }.into();
+        session.envelope.error = result.as_ref().err().cloned();
         session.envelope.result = None;
         session.envelope.revision += 1;
         cleanup.publish(session);
+        result?;
         Ok::<_, GatewayError>(Json(session.envelope.clone()))
     })
     .await
@@ -1306,6 +1380,164 @@ async fn send_event(socket: &mut WebSocket, envelope: &Envelope) -> bool {
         .await,
         Ok(Ok(()))
     )
+}
+
+#[cfg(test)]
+mod invalid_session_tests {
+    use super::*;
+
+    fn synthetic_session() -> Session {
+        let envelope = Envelope {
+            id: "synthetic".into(), generation: 1, revision: 1, sequence: 1,
+            state: "running".into(), busy: true,
+            snapshot: Some(json!({"status": {"state": "paused"}, "pc": 42})),
+            error: None, result: Some(json!({"old": true})),
+        };
+        Session {
+            owner: "owner".into(), events: VecDeque::from([envelope.clone()]),
+            event_bytes: envelope_bytes(&envelope), envelope, active: true, worker: None,
+            requests: HashMap::new(), last_activity: Instant::now(),
+        }
+    }
+
+    fn synthetic_manager(session: Session) -> Arc<Manager> {
+        let (events, _) = broadcast::channel(8);
+        Arc::new(Manager {
+            config: Config {
+                workspace: PathBuf::new(), python: PathBuf::new(), native_worker: None,
+                service_dir: PathBuf::new(), example: PathBuf::new(), port: 0,
+                dev_origin: None, providers: Default::default(), timeout: Duration::from_secs(1),
+                build_info: None, reason: None, worker_script: None, worker_path: None,
+            },
+            registry: Mutex::new(Registry {
+                owners: HashMap::new(), owner_activity: HashMap::new(), resources: HashMap::new(),
+                session: Some(session), generation: 1,
+            }),
+            resources_dir: None,
+            availability: Mutex::new(None),
+            probe_timed_out: std::sync::atomic::AtomicBool::new(false),
+            events,
+            build_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[tokio::test]
+    async fn dispose_and_shutdown_publish_no_pending_snapshot() {
+        for shutdown in [false, true] {
+            let manager = synthetic_manager(synthetic_session());
+            if shutdown {
+                manager.shutdown().await;
+            } else {
+                let Json(envelope) = dispose(
+                    State(manager.clone()), Extension(Owner("owner".into())),
+                    Path("synthetic".into()),
+                ).await.unwrap();
+                assert_eq!(envelope.state, "cancelled");
+                assert!(envelope.snapshot.is_none());
+                assert!(envelope.result.is_none());
+            }
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            assert_eq!(session.envelope.state, "cancelled");
+            assert!(!session.active);
+            assert!(session.envelope.snapshot.is_none());
+            assert!(session.events.iter().all(|event| event.snapshot.is_none() && event.result.is_none()));
+            let before = serde_json::to_value(&session.envelope).unwrap();
+            let error = GatewayError::service("session_invalid", "late");
+            assert!(!invalidate_session(session, "synthetic", &error));
+            assert_eq!(serde_json::to_value(&session.envelope).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn invalid_session_drops_snapshot_result_and_replay_history() {
+        let mut session = synthetic_session();
+        let error = GatewayError::service("session_invalid", "restart required");
+        assert!(error.fatal);
+        assert!(invalidate_session(&mut session, "synthetic", &error));
+        assert!(session.envelope.snapshot.is_none());
+        assert!(session.envelope.result.is_none());
+        assert!(session.events.is_empty());
+        assert_eq!(session.event_bytes, 0);
+        assert_eq!(session.envelope.error.as_ref().unwrap().code, "session_invalid");
+        apply_failure(&mut session.envelope, error, true);
+        assert_eq!(session.envelope.state, "failed");
+        assert!(session.envelope.snapshot.is_none());
+    }
+
+    #[test]
+    fn cancelling_a_pending_operation_discards_snapshot_and_replay_before_publish() {
+        for state in ["preparing", "running"] {
+            let mut session = synthetic_session();
+            session.envelope.state = state.into();
+            begin_cancellation(&mut session);
+            assert_eq!(session.envelope.state, "cancelling");
+            assert!(session.envelope.busy);
+            assert!(session.envelope.snapshot.is_none());
+            assert!(session.envelope.result.is_none());
+            assert!(session.events.is_empty());
+            assert_eq!(session.event_bytes, 0);
+            assert_eq!(session.envelope.revision, 2);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_settled_session_keeps_snapshot_for_inspection() {
+        let mut session = synthetic_session();
+        session.envelope.state = "paused".into();
+        session.envelope.busy = false;
+        begin_cancellation(&mut session);
+        assert_eq!(session.envelope.state, "cancelling");
+        assert_eq!(session.envelope.snapshot.as_ref().unwrap()["pc"], 42);
+        assert_eq!(session.events.len(), 1);
+        assert_eq!(session.envelope.revision, 1);
+        begin_cancellation(&mut session);
+        assert!(session.envelope.snapshot.is_some());
+        assert_eq!(session.events.len(), 1);
+    }
+
+    #[test]
+    fn late_invalid_completion_cannot_modify_cancelled_or_replaced_session() {
+        let error = GatewayError::service("session_invalid", "restart required");
+        let mut session = synthetic_session();
+        begin_cancellation(&mut session);
+        for (state, active, busy) in [
+            ("cancelling", true, true),
+            ("cancelled", false, false),
+            ("failed", true, false),
+        ] {
+            session.envelope.state = state.into();
+            session.active = active;
+            session.envelope.busy = busy;
+            let before = serde_json::to_value(&session.envelope).unwrap();
+            let revision = session.envelope.revision;
+            assert!(!operation_is_current(&session, "synthetic"));
+            assert!(!invalidate_session(&mut session, "synthetic", &error));
+            assert_eq!(serde_json::to_value(&session.envelope).unwrap(), before);
+            assert_eq!(session.envelope.revision, revision);
+        }
+        let mut replacement = synthetic_session();
+        replacement.envelope.id = "replacement".into();
+        let before = serde_json::to_value(&replacement.envelope).unwrap();
+        assert!(!operation_is_current(&replacement, "synthetic"));
+        assert!(!invalidate_session(&mut replacement, "synthetic", &error));
+        assert_eq!(serde_json::to_value(&replacement.envelope).unwrap(), before);
+        assert_eq!(replacement.events.len(), 1);
+    }
+
+    #[test]
+    fn ordinary_service_errors_keep_snapshot_and_unknown_codes_keep_old_contract() {
+        let mut session = synthetic_session();
+        let error = GatewayError::service("operation_failed", "rejected");
+        assert!(!error.fatal);
+        apply_failure(&mut session.envelope, error, false);
+        assert_eq!(session.envelope.state, "paused");
+        assert_eq!(session.envelope.snapshot.as_ref().unwrap()["pc"], 42);
+        let unknown = GatewayError::service("future_error", "rejected");
+        assert_eq!(unknown.code, "operation_failed");
+        assert!(!unknown.fatal);
+    }
 }
 
 #[cfg(test)]

@@ -82,7 +82,7 @@ pub fn parent_block(rpc: &mut dyn Rpc, block: &Json) -> ForkResult<Json> {
     let parent = obj(&parent, "parent block")?.clone();
     let parent_id = block_identity(&parent)?;
     let child_number = block_identity(block)?.get("number").and_then(Json::as_u64).unwrap_or(0);
-    if parent_id.get("hash").and_then(Json::as_str) != Some(expected_hash.as_str()) || parent_id.get("number").and_then(Json::as_u64).unwrap_or(0) + 1 != child_number {
+    if parent_id.get("hash").and_then(Json::as_str) != Some(expected_hash.as_str()) || parent_id.get("number").and_then(Json::as_u64).and_then(|number| number.checked_add(1)) != Some(child_number) {
         return fail("target block ancestry mismatch");
     }
     if quantity_word(required(&parent, "timestamp")?, "parent timestamp")? >= quantity_word(required(block, "timestamp")?, "timestamp")? {
@@ -224,7 +224,8 @@ pub fn receipt(value: &Json, identity: &Json, request: &Json, prior_gas: u64, pr
         if *required(log, "removed")? != Json::Bool(false) {
             return fail("receipt contains removed log");
         }
-        if quantity_word(required(log, "logIndex")?, "logIndex")? != U256::from(prior_logs + offset as u64) {
+        let expected_index = u64::try_from(offset).ok().and_then(|offset| prior_logs.checked_add(offset)).ok_or_else(|| ForkError("receipt logIndex exceeds supported range".to_string()))?;
+        if quantity_word(required(log, "logIndex")?, "logIndex")? != U256::from(expected_index) {
             return fail("receipt logIndex order mismatch");
         }
     }
@@ -282,7 +283,8 @@ pub fn replay_metadata(rpc: &mut dyn Rpc, tx_hash: &str) -> ForkResult<Json> {
         let raw = rpc.call("eth_getTransactionReceipt", Json::Arr(vec![Json::from(tx_hash)]))?;
         let expected = receipt(&raw, &identity, &request, cumulative, log_count)?;
         cumulative = expected.get("cumulative_gas_used").and_then(Json::as_u64).unwrap_or(0);
-        log_count += expected.get("logs").and_then(Json::items).map_or(0, <[Json]>::len) as u64;
+        let added_logs = u64::try_from(expected.get("logs").and_then(Json::items).map_or(0, <[Json]>::len)).map_err(|_| ForkError("receipt log count exceeds supported range".to_string()))?;
+        log_count = log_count.checked_add(added_logs).ok_or_else(|| ForkError("receipt log count exceeds supported range".to_string()))?;
         records.push(Json::obj([("identity", identity), ("request", request), ("receipt", expected)]));
     }
     let last = records.last().cloned().expect("index is inside the block");
@@ -339,7 +341,8 @@ pub fn fork_metadata(rpc: &mut dyn Rpc, block_number: u64) -> ForkResult<Json> {
 
 pub fn synthetic_context(context: &Json, used: u64, blob_used: u64) -> ForkResult<Json> {
     let field = |key: &str| context.get(key).and_then(Json::as_u64).unwrap_or(0);
-    let timestamp = field("timestamp") + 12;
+    let timestamp = field("timestamp").checked_add(12).ok_or_else(|| ForkError("synthetic timestamp exceeds supported range".to_string()))?;
+    let number = field("number").checked_add(1).ok_or_else(|| ForkError("synthetic block number exceeds supported range".to_string()))?;
     cancun(timestamp)?;
     let gas_target = field("gas_limit") / 2;
     if gas_target == 0 {
@@ -347,11 +350,13 @@ pub fn synthetic_context(context: &Json, used: u64, blob_used: u64) -> ForkResul
     }
     let base_fee = U256::from_str_radix(context.get("base_fee").and_then(Json::as_str).unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(U256::ZERO);
     let difference = U256::from(used.abs_diff(gas_target));
-    let delta = base_fee * difference / U256::from(gas_target) / U256::from(8u8);
-    let next_fee = if used > gas_target { base_fee + delta.max(U256::from(1u8)) } else { base_fee - delta };
-    let excess = (i128::from(field("excess_blob_gas")) + i128::from(blob_used) - 393_216).max(0) as u64;
+    let delta = base_fee.checked_mul(difference).ok_or_else(|| ForkError("synthetic base fee exceeds supported range".to_string()))? / U256::from(gas_target) / U256::from(8u8);
+    let next_fee = if used > gas_target { base_fee.checked_add(delta.max(U256::from(1u8))) } else { base_fee.checked_sub(delta) }
+        .ok_or_else(|| ForkError("synthetic base fee exceeds supported range".to_string()))?;
+    let excess = (u128::from(field("excess_blob_gas")) + u128::from(blob_used)).saturating_sub(393_216);
+    let excess = u64::try_from(excess).map_err(|_| ForkError("synthetic excess blob gas exceeds supported range".to_string()))?;
     let mut next = context.clone();
-    next.set("number", Json::from(field("number") + 1));
+    next.set("number", Json::from(number));
     next.set("timestamp", Json::from(timestamp));
     next.set("base_fee", Json::from(hex(next_fee)));
     next.set("excess_blob_gas", Json::from(excess));

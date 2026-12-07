@@ -3,12 +3,23 @@
 //! Five allowlisted methods, no redirects, no proxy from the environment, and every
 //! provider failure reported without the endpoint (which can carry credentials).
 
+use std::io::Read;
 use std::time::Duration;
 
 use super::validation::{ForkResult, fail, obj};
 use crate::web::json::Json;
 
 const METHODS: [&str; 5] = ["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionByHash", "eth_getTransactionReceipt"];
+pub(super) const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(super) fn read_response(reader: impl Read) -> ForkResult<Vec<u8>> {
+    let mut body = Vec::new();
+    reader.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut body).map_err(|_| super::validation::ForkError("metadata RPC response read failed (endpoint details redacted)".to_string()))?;
+    if body.len() as u64 > MAX_RESPONSE_BYTES {
+        return fail("metadata RPC response exceeds size limit");
+    }
+    Ok(body)
+}
 
 /// Something that answers metadata calls: the HTTP reader, or a fixture in a test.
 pub trait Rpc {
@@ -51,8 +62,9 @@ impl Rpc for MetadataRpc {
         if status != 200 {
             return fail(format!("metadata RPC {method} returned HTTP {status}"));
         }
-        let text = response.text().map_err(|_| redacted())?;
-        let payload = Json::parse(&text).map_err(|_| redacted())?;
+        let body = read_response(response)?;
+        let text = std::str::from_utf8(&body).map_err(|_| redacted())?;
+        let payload = Json::parse(text).map_err(|_| redacted())?;
         let payload = obj(&payload, "RPC response").map_err(|_| redacted())?.clone();
         let identity_ok = payload.get("jsonrpc") == Some(&Json::from("2.0")) && payload.get("id").and_then(Json::as_u64) == Some(self.counter);
         if !identity_ok {

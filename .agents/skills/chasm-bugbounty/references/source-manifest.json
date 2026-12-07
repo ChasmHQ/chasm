@@ -1,0 +1,63 @@
+{
+  "snapshotDate": "2026-11-13",
+  "gitHeadAtCapture": "6e69106870edf011a4a498c532290a9a52cd3ca1",
+  "workingTreeHasUncommittedSnapshotFiles": true,
+  "identityNote": "Git HEAD alone does not identify this uncommitted implementation. Per-file SHA256 digests identify the documented source snapshot; verify runtime schemas on every new connection.",
+  "files": [
+    {
+      "path": "AI_CONTROL.md",
+      "sha256": "a626ad4dabda5269c1d2e5481ede22f00441e90848f3b64cb7ff02011cc46c70"
+    },
+    {
+      "path": "Cargo.toml",
+      "sha256": "2672757564e08026abf089c4cd239a9cedbc9b37a7463ac754f68daa5d86bfe7"
+    },
+    {
+      "path": "Cargo.lock",
+      "sha256": "ca9c47f2c4b278702b7fc0f28bec6aa30a73321e5d137ae559f292e26bda49a5"
+    },
+    {
+      "path": "WEB_DEBUGGER.md",
+      "sha256": "11a93423214d2dc07e37bf0baa37bfd99a65167739f49d5f9c1b2677c4809ceb"
+    },
+    {
+      "path": "src/desktop/application.rs",
+      "sha256": "e5a2ab7c71fedccede1ddd72187d68f4dd73d6cd63f66f98bd54327c18211b4c"
+    },
+    {
+      "path": "src/desktop/control.rs",
+      "sha256": "d81eef4b784ce84cea31a351dcd315c47c38c35b03d17a08f9130fbd94ff4d54"
+    },
+    {
+      "path": "src/desktop/control_http.rs",
+      "sha256": "4845d76c909fbed46ff0c5a80b935ef15a23e5745688000547c78cb214a50bd5"
+    },
+    {
+      "path": "src/desktop/investigation.rs",
+      "sha256": "6ce9190ab49f699ad1d1119663aaf9df2b320dd83e177b5155d321d1712285cc"
+    },
+    {
+      "path": "src/desktop/chain_read.rs",
+      "sha256": "32a4b0b8525d4c7023e279783cfd63e0ee20062585208d75336d85d5a858c44f"
+    },
+    {
+      "path": "src/desktop/cases.rs",
+      "sha256": "5b2e747e78352cb60dc7e47c159828152182a66d560a97510a5e615817239dca"
+    },
+    {
+      "path": "src/desktop/native_control.rs",
+      "sha256": "bcfc2f8159078440bc66feec493fbec08ff69b5c53bcc15c67a4308274754af7"
+    },
+    {
+      "path": "src/desktop/native_investigation.rs",
+      "sha256": "c234aeb4bdcf8aa364cf893b5fcca9fb339efbde27d41cae2855425519f3d033"
+    }
+  ],
+  "bundledDocumentation": {
+    "source": "AI_CONTROL.md",
+    "destination": "references/AI_CONTROL.md",
+    "sha256": "a626ad4dabda5269c1d2e5481ede22f00441e90848f3b64cb7ff02011cc46c70"
+  },
+  "schemaExtraction": "Schema factories only; compiled offline against existing local serde_json build artifacts. No application source was changed.",
+  "checkpointEvidence": "The preceding app task recorded158/158 passing tests and a successful default build on2026-11-13. This skill-install task does not rerun app tests or establish live tool discovery."
+}

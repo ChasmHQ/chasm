@@ -1,0 +1,15 @@
+usage: chasm [-h] {run,compile,doctor,mcp,replay,fork} ...
+
+A gdb-style interactive Solidity/EVM debugger.
+
+positional arguments:
+  {run,compile,doctor,mcp,replay,fork}
+    run                 debug a Python script that drives web3
+    compile             compile contracts and report what chasm sees
+    doctor              report the compiler, runtimes and caches chasm found here
+    mcp                 run the MCP server for AI clients (stdio transport)
+    replay              debug a local mainnet replay
+    fork                debug a local mainnet fork
+
+options:
+  -h, --help            show this help message and exit

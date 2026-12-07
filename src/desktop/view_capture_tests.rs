@@ -17,7 +17,8 @@ fn bank_state(root: &std::path::Path) -> DesktopState {
     }}]});
     let mut state = DesktopState::new(root.into(), 1.0);
     state.contracts = session::contracts_from_compile(&raw.to_string()).unwrap();
-    state.compile_label = "1 contracts".into();
+    state.build_state = session::BuildState::Ready;
+    state.compile_label = "1 contract".into();
     // A paused session so the debugger views show the execution card and code.
     let start = state.debug.begin_start().unwrap();
     let envelope = json!({"id":"capture-fixture","generation":1,"revision":1,"sequence":1,"state":"paused","busy":false,"snapshot":{

@@ -55,11 +55,11 @@ pub fn cmd_until(proc: &mut CommandProcessor, args: &[String], _rest: &str) -> C
 
 /// `reset` — re-run the target script unchanged: fresh chain, same breakpoints.
 pub fn cmd_reset(proc: &mut CommandProcessor, _args: &[String], _rest: &str) -> CmdResult {
-    proc.prev_snap = None;
     let event = match proc.restart.as_mut() {
         Some(factory) => factory.restart(&mut proc.session, None).map_err(CmdError::Session)?,
         None => return Err(CmdError::Session("no restart target; the session was not started by `chasm run`".to_string())),
     };
+    proc.prev_snap = None;
     Ok(proc.render_event(event))
 }
 
@@ -73,12 +73,12 @@ pub fn cmd_run(proc: &mut CommandProcessor, args: &[String], rest: &str) -> CmdR
         Ok(expanded) => expanded,
         Err(error) => return Ok(CommandResult { error: Some(error), ..CommandResult::new() }),
     };
-    proc.prev_snap = None;
     let argv = if expanded.is_empty() { None } else { Some(expanded) };
     let event = match proc.restart.as_mut() {
         Some(factory) => factory.restart(&mut proc.session, argv).map_err(CmdError::Session)?,
         None => return Err(CmdError::Session("no restart target; the session was not started by `chasm run`".to_string())),
     };
+    proc.prev_snap = None;
     Ok(proc.render_event(event))
 }
 

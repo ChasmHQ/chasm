@@ -23,7 +23,7 @@ pub fn validate_headers(metadata: &Json) -> ForkResult<Json> {
         hash32(&field(header, "parent_hash"), "header parent hash")?;
     }
     let number = |header: &Json, key: &str| header.get(key).and_then(Json::as_u64).unwrap_or(0);
-    if target.get("parent_hash") != parent.get("hash") || number(&target, "number") != number(&parent, "number") + 1 || number(&target, "timestamp") <= number(&parent, "timestamp") {
+    if target.get("parent_hash") != parent.get("hash") || number(&parent, "number").checked_add(1) != Some(number(&target, "number")) || number(&target, "timestamp") <= number(&parent, "timestamp") {
         return fail("retained target/parent header ancestry mismatch");
     }
     let root = hash32(&field(&target, "beacon_root"), "retained beacon root")?.to_string();

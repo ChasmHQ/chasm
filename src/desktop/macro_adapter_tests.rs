@@ -254,6 +254,62 @@ fn automatic_snapshot_policy_is_explicitly_unsupported() {
 }
 
 #[test]
+fn automatic_controls_are_rejected_in_dry_runs_too() {
+    let mut item = definition(vec![step("read", raw_call())]);
+    item.snapshot_before_run = true;
+    assert_eq!(
+        adapt_without_artifacts(&item, &addresses(), token(), true).err(),
+        Some(AdapterError::AutomaticSnapshotUnsupported)
+    );
+    item.revert_on_failure = true;
+    item.rollback_probes.push(model::StorageProbe { address: ADDRESS.into(), slot: "0".into() });
+    assert_eq!(
+        adapt_without_artifacts(&item, &addresses(), token(), true).err(),
+        Some(AdapterError::AutomaticRollbackUnsupported)
+    );
+}
+
+#[test]
+fn explicit_snapshot_and_bundle_remain_separate_from_automatic_controls() {
+    let snapshot = definition(vec![step("snap", model::StepKind::Snapshot { probes: vec![] })]);
+    assert!(adapt_without_artifacts(&snapshot, &addresses(), token(), false).is_ok());
+    let mut bundle = definition(vec![step("send", model::StepKind::RawSend {
+        target: ADDRESS.into(), data: "0x".into(), signer: model::Signer::AnvilAccount0,
+        value: "0".into(), gas_limit: "100000".into(),
+    })]);
+    bundle.bundle = true;
+    let plan = adapt_without_artifacts(&bundle, &addresses(), token(), false).unwrap();
+    assert!(plan.plan.bundle);
+}
+
+#[test]
+fn bundle_requires_an_enabled_send_but_normal_reads_remain_available() {
+    let mut send = step("send", model::StepKind::RawSend {
+        target: ADDRESS.into(), data: "0x".into(), signer: model::Signer::AnvilAccount0,
+        value: "0".into(), gas_limit: "100000".into(),
+    });
+    send.enabled = false;
+    let mut item = definition(vec![step("read", raw_call()), send]);
+    assert!(adapt_without_artifacts(&item, &addresses(), token(), false).is_ok());
+    item.bundle = true;
+    for dry_run in [false, true] {
+        assert_eq!(adapt_without_artifacts(&item, &addresses(), token(), dry_run).err(), Some(AdapterError::BundleRequiresSend));
+    }
+    item.steps[1].enabled = true;
+    assert!(adapt_without_artifacts(&item, &addresses(), token(), false).is_ok());
+    item.steps[1].kind = model::StepKind::AbiCall {
+        artifact_id: "artifact".into(), signature: "f()".into(), mode: model::AbiCallMode::Read,
+        target: ADDRESS.into(), args: vec![], signer: model::Signer::AnvilAccount0,
+        value: "0".into(), gas_limit: "100000".into(),
+    };
+    assert!(bundle_requires_send(&item));
+    if let model::StepKind::AbiCall { mode, .. } = &mut item.steps[1].kind {
+        *mode = model::AbiCallMode::Send;
+    }
+    assert!(!bundle_requires_send(&item));
+}
+
+#[test]
 fn constructor_does_not_coerce_typed_arguments() {
     let mut item = artifact();
     item.abi = json!([{"type":"constructor","inputs":[{"name":"text","type":"string"}],"stateMutability":"nonpayable"}]);

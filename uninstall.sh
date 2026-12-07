@@ -28,6 +28,18 @@ printf 'Managed worker: %s\n' "$worker"
 printf 'Managed native debugger: %s\n' "$native_worker"
 $dry_run && exit 0
 
+# Checking only the leaf is insufficient: a linked parent can redirect removal.
+refuse_linked_ancestors() {
+    local path=$1
+    while [[ $path != / && $path != . ]]; do
+        [[ ! -L $path ]] || die "Refusing to uninstall through a symbolic link: $path"
+        path=$(dirname -- "$path")
+    done
+}
+refuse_linked_ancestors "$worker"
+refuse_linked_ancestors "$native_worker"
+if ! $worker_only; then refuse_linked_ancestors "$bin"; fi
+
 if [[ -e $worker || -L $worker ]]; then
     marker=$worker/.chasm-installed
     if [[ ! -L $worker && -d $worker && ! -L $marker && -f $marker && $(<"$marker") == chasm-desktop-worker-v1 ]]; then

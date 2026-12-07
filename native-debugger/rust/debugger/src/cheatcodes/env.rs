@@ -3,8 +3,8 @@
 //! Ported from `src/chasm_debugger/cheatcodes/env.py`. Each type has a scalar form and
 //! a `(name, delimiter)` array form; `envOr` returns a caller-supplied default instead
 //! of reverting when the key is absent. The environment lives on the `CheatHost`, so
-//! the live engine reads the real process environment and the parity fake reads a
-//! fixed map.
+//! the live engine reads session writes first, then the current process environment;
+//! the parity fake reads a fixed map.
 
 use num_bigint::{BigInt, Sign};
 

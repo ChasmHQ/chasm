@@ -9,6 +9,43 @@ use std::sync::{Arc, Mutex};
 
 type State = Arc<Mutex<DesktopState>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallOutcome {
+    Simulation,
+    Confirmed,
+    Reverted,
+    Pending,
+    Unknown,
+    RpcError,
+}
+
+fn call_outcome(result: &super::call_result::CallResult) -> CallOutcome {
+    match result.context.request.get("submissionState").and_then(Value::as_str) {
+        Some("unknown") => CallOutcome::Unknown,
+        Some("pending") => if result.raw.is_null() { CallOutcome::Pending } else { CallOutcome::Unknown },
+        Some("confirmed") => match result.raw.pointer("/result/status").and_then(Value::as_str) {
+            Some("0x1") => CallOutcome::Confirmed,
+            Some("0x0") => CallOutcome::Reverted,
+            _ => CallOutcome::Unknown,
+        },
+        Some(_) => CallOutcome::Unknown,
+        None if result.raw.get("error").is_some_and(|error| !error.is_null()) => CallOutcome::RpcError,
+        None if result.context.request["method"] == "eth_call" && result.raw.get("result").and_then(Value::as_str).is_some() => CallOutcome::Simulation,
+        None => CallOutcome::Unknown,
+    }
+}
+
+fn call_status(outcome: CallOutcome) -> &'static str {
+    match outcome {
+        CallOutcome::Simulation => "Simulation completed. No transaction was submitted.",
+        CallOutcome::Confirmed => "Transaction confirmed. Inspect the receipt below.",
+        CallOutcome::Reverted => "Transaction reverted. Inspect the receipt below.",
+        CallOutcome::Pending => "Transaction submitted and pending. Check its receipt before retrying.",
+        CallOutcome::Unknown => "Outcome unknown. Check the chain and history before retrying.",
+        CallOutcome::RpcError => "The node returned an error. Inspect the result below.",
+    }
+}
+
 fn document_index(state: &DesktopState, owner: &str) -> Option<usize> {
     if owner.is_empty() {
         usize::try_from(state.active_document)
@@ -20,6 +57,32 @@ fn document_index(state: &DesktopState, owner: &str) -> Option<usize> {
             .iter()
             .position(|doc| doc.id == owner && doc.kind == 0)
     }
+}
+
+fn storage_identity_block_reason(state: &DesktopState, doc: &Document) -> Option<&'static str> {
+    if let Some(reason) = state.artifact_block_reason(doc.contract_name()) {
+        return Some(reason);
+    }
+    if state.document_artifact(doc).is_none() {
+        return Some("The document's artifact is missing or changed. Select the artifact and attach again.");
+    }
+    let Some(target) = doc.contract_view.target.as_ref() else {
+        return Some("Attach or deploy the contract to read its storage.");
+    };
+    if target.artifact_id.as_ref() != doc.artifact_id.as_ref() || target.contract != doc.contract_name().unwrap_or_default() {
+        return Some("The attached target belongs to a different artifact. Attach it again.");
+    }
+    if target.network_epoch != state.network_epoch {
+        return Some("This deployment belongs to an earlier network context. Attach it again.");
+    }
+    None
+}
+
+fn variables_read_is_current(state: &DesktopState, doc: &Document, generation: u64, target: &Target, layout: &Value) -> bool {
+    storage_identity_block_reason(state, doc).is_none()
+        && doc.contract_view.variables_generation == generation
+        && doc.contract_view.target.as_ref() == Some(target)
+        && doc.contract_name().and_then(|name| state.storage_layouts.get(name)) == Some(layout)
 }
 
 fn edit_view(state: &mut DesktopState, owner: &str, edit: impl FnOnce(&mut ContractView)) -> bool {
@@ -260,8 +323,10 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                         .unwrap_or_default()
                         .to_string();
                     let network_epoch = state.network_epoch;
+                    let artifact_id = state.documents[index].artifact_id.clone();
                     let view = &mut state.documents[index].contract_view;
                     view.target = Some(Target {
+                        artifact_id,
                         contract,
                         address: format!("{address:#x}"),
                         deployment_id: None,
@@ -270,6 +335,10 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                     view.revision = view.revision.wrapping_add(1);
                     view.storage_generation = view.storage_generation.wrapping_add(1);
                     view.storage_busy = false;
+                    view.variables_generation = view.variables_generation.wrapping_add(1);
+                    view.variables_busy = false;
+                    view.variables.clear();
+                    view.variables_status.clear();
                     view.storage.clear();
                     view.storage_raw = None;
                     view.storage_status.clear();
@@ -393,6 +462,19 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
     let rt = runtime.clone();
     ui.global::<ContractLogic>()
         .on_trace(move |owner| trace(weak.clone(), held.clone(), rt.clone(), owner.to_string()));
+    for failed in [false, true] {
+        let weak = ui.as_weak();
+        let held = state.clone();
+        let rt = runtime.clone();
+        let callback = move |owner: slint::SharedString| {
+            super::native_trace::load_owned(weak.clone(), held.clone(), rt.clone(), owner.to_string(), failed);
+        };
+        if failed {
+            ui.global::<ContractLogic>().on_debug_call(callback);
+        } else {
+            ui.global::<ContractLogic>().on_debug_result(callback);
+        }
+    }
     let weak = ui.as_weak();
     let held = state.clone();
     let rt = runtime.clone();
@@ -419,24 +501,35 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
             let mut state = held.lock().unwrap();
             let Some(index) = document_index(&state, owner.as_str()) else { return };
             let doc = &state.documents[index];
+            if let Some(reason) = storage_identity_block_reason(&state, doc) {
+                state.documents[index].contract_view.storage_status = reason.into();
+                drop(state);
+                super::paint(&weak, &held);
+                return;
+            }
             let view = &doc.contract_view;
             let layout = doc.contract_name().and_then(|name| state.storage_layouts.get(name)).map(super::storage_layout::Layout::from_json);
-            match layout.map(|layout| layout.and_then(|layout| layout.mapping_slot(&view.mapping_variable, &view.mapping_key))) {
-                Some(Ok((slot, value_type))) => Some((format!("{slot:#x}"), value_type)),
+            let result = layout.map(|layout| layout.and_then(|layout| layout.mapping_slot(&view.mapping_variable, &view.mapping_key)));
+            match result {
+                Some(Ok((slot, _))) => {
+                    let view = &mut state.documents[index].contract_view;
+                    view.slot = format!("{slot:#x}");
+                    view.storage_generation = view.storage_generation.wrapping_add(1);
+                    view.storage_busy = false;
+                    view.target.clone().map(|target| (target, view.storage_generation))
+                }
                 Some(Err(error)) => {
                     state.documents[index].contract_view.storage_status = error;
                     None
                 }
-                None => None,
+                None => {
+                    state.documents[index].contract_view.storage_status = "No storage layout in this build.".into();
+                    None
+                }
             }
         };
-        if let Some((slot, _)) = slot {
-            edit_view(&mut held.lock().unwrap(), owner.as_str(), |view| {
-                view.slot = slot;
-                view.storage_generation = view.storage_generation.wrapping_add(1);
-                view.storage_busy = false;
-            });
-            read_storage(weak.clone(), held.clone(), rt.clone(), owner.to_string());
+        if let Some(expected) = slot {
+            read_storage_for(weak.clone(), held.clone(), rt.clone(), owner.to_string(), Some(expected));
         } else {
             super::paint(&weak, &held);
         }
@@ -491,6 +584,12 @@ fn call_is_current(view: &ContractView, stamp: &CallStamp) -> bool {
         && view.target.as_ref() == Some(&stamp.target)
 }
 
+fn import_is_current(state: &DesktopState, workspace_epoch: u64, network_epoch: u64, chain: u64) -> bool {
+    state.active && !state.transition_pending() && state.workspace_ready
+        && state.workspace_epoch == workspace_epoch && state.network_epoch == network_epoch
+        && state.fork_chain_id == Some(chain)
+}
+
 /// `contracts.import`: a verified contract by address, bound to a new tab.
 pub fn import(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle, address: String) {
     let prepared = {
@@ -505,18 +604,18 @@ pub fn import(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Hand
             }
             Some(chain) => {
                 state.notice = format!("Looking up {address} on Sourcify…");
-                Some((state.workspace.clone(), state.rpc.clone(), chain, state.workspace_epoch))
+                Some((state.workspace.clone(), state.rpc.clone(), chain, state.workspace_epoch, state.network_epoch))
             }
         }
     };
     super::paint(&weak, &held);
-    let Some((workspace, rpc, chain, epoch)) = prepared else { return };
+    let Some((workspace, rpc, chain, epoch, network_epoch)) = prepared else { return };
     runtime.spawn(async move {
         let result = super::contract_import::fetch(&workspace, &rpc, chain, &address).await;
         let _ = slint::invoke_from_event_loop(move || {
             {
                 let mut state = held.lock().unwrap();
-                if !state.active || state.workspace_epoch != epoch {
+                if !import_is_current(&state, epoch, network_epoch, chain) {
                     return;
                 }
                 match result {
@@ -561,26 +660,14 @@ fn functions_for<'a>(
     state: &'a DesktopState,
     doc: &Document,
 ) -> &'a [super::session::FunctionInfo] {
-    let Some(name) = doc.contract_name() else {
-        return &[];
-    };
-    let mut matches = state
-        .contracts
-        .iter()
-        .filter(|contract| contract.name == name);
-    match (matches.next(), matches.next()) {
-        (Some(contract), None) => &contract.functions,
-        _ => &[],
-    }
+    state.document_artifact(doc).map(|contract| contract.functions.as_slice()).unwrap_or(&[])
 }
 
 /// Full ABI entry of the tab's selected function, for typed request fields.
 fn abi_function(state: &DesktopState, doc: &Document) -> Option<ethers::abi::Function> {
     let selected = functions_for(state, doc).get(doc.contract_view.selected_function as usize)?;
     let signature = format!("{}({})", selected.name, selected.params.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>().join(","));
-    let name = doc.contract_name()?;
-    let mut contracts = state.contracts.iter().filter(|contract| contract.name == name);
-    let contract = contracts.next().filter(|_| contracts.next().is_none())?;
+    let contract = state.document_artifact(doc)?;
     use ethers::abi::FunctionExt;
     contract.abi.functions().find(|function| function.abi_signature() == signature).cloned()
 }
@@ -595,10 +682,19 @@ pub fn call_block_reason(state: &DesktopState, doc: &Document, send: bool) -> Op
     if state.send_busy || state.deploy_busy || state.wallet_busy {
         return Some("Wait for the current wallet, confirmation or transaction operation.");
     }
+    if let Some(reason) = state.artifact_block_reason(doc.contract_name()) {
+        return Some(reason);
+    }
+    if state.document_artifact(doc).is_none() {
+        return Some("The document's artifact is missing or changed. Select the artifact and attach again.");
+    }
     let view = &doc.contract_view;
     let Some(target) = view.target.as_ref() else {
         return Some("This tab has no deployment. Choose a deployment (deployments.select) or Attach an address in Details.");
     };
+    if target.artifact_id.as_ref() != doc.artifact_id.as_ref() || target.contract != doc.contract_name().unwrap_or_default() {
+        return Some("The attached target belongs to a different artifact. Attach it again.");
+    }
     if target.network_epoch != state.network_epoch {
         return Some("This deployment belongs to an earlier network context. Deploy or attach it again.");
     }
@@ -624,6 +720,9 @@ pub fn call_block_reason(state: &DesktopState, doc: &Document, send: bool) -> Op
         if !state.owned_node.as_ref().is_some_and(|node| node.valid()) {
             return Some("The owned local Anvil node is unavailable; signing is disabled.");
         }
+    }
+    if state.known_execution_chain_id().is_none() {
+        return Some("The node's chain id is not known yet. Wait for the workspace to finish loading before reading or sending.");
     }
     None
 }
@@ -655,14 +754,8 @@ fn execute(
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let mut contracts = state
-            .contracts
-            .iter()
-            .filter(|contract| contract.name == target.contract);
-        let abi = contracts
-            .next()
-            .filter(|_| contracts.next().is_none())
-            .ok_or("Compile output is missing or ambiguous.")?
+        let abi = state.document_artifact(doc)
+            .ok_or("The document's artifact is missing or changed.")?
             .abi
             .clone();
         let request = super::contract_service::prepare(
@@ -676,7 +769,7 @@ fn execute(
             state.workspace_epoch,
             state.network_epoch,
             state.rpc.clone(),
-            state.known_execution_chain_id().ok_or("The node's chain id is not known yet; wait for the workspace to finish loading, then send again.")?,
+            state.known_execution_chain_id().ok_or("The node's chain id is not known yet. Wait for the workspace to finish loading before reading or sending.")?,
         )?;
         let (key, owned, lease) = if send {
             let owned = state
@@ -782,8 +875,13 @@ fn execute(
             record.network = state.network_identity.as_ref().map(|identity| identity.key());
             match &result {
                 Ok(result) => {
-                    let reverted = result.raw["result"]["status"] == "0x0" || result.raw.get("error").is_some_and(|error| !error.is_null());
-                    record.status = if result.context.request["submissionState"] == "unknown" { "unknown" } else if reverted { "reverted" } else { "ok" }.into();
+                    record.status = match call_outcome(result) {
+                        CallOutcome::Unknown => "unknown",
+                        CallOutcome::Pending => "pending",
+                        CallOutcome::Reverted => "reverted",
+                        CallOutcome::RpcError => "failed",
+                        CallOutcome::Simulation | CallOutcome::Confirmed => "ok",
+                    }.into();
                     record.summary = history::summarize(&result.simple);
                 }
                 Err(error) => {
@@ -795,9 +893,12 @@ fn execute(
                 state.push_log(format!("Could not save history: {error}"));
             }
             if let Ok(result) = &result {
-                let status = if result.context.request["submissionState"] == "unknown" { Some("unknown") }
-                    else if result.raw["result"]["status"] == "0x0" || result.raw.get("error").is_some_and(|error| !error.is_null()) { Some("failed") }
-                    else { None };
+                let status = match call_outcome(result) {
+                    CallOutcome::Unknown => Some("unknown"),
+                    CallOutcome::Pending => Some("pending"),
+                    CallOutcome::Reverted | CallOutcome::RpcError => Some("failed"),
+                    CallOutcome::Simulation | CallOutcome::Confirmed => None,
+                };
                 if let Some(status) = status {
                     if let Some(job) = state.jobs.iter_mut().find(|job| job.id == token.id) { job.status = status.into(); }
                 }
@@ -810,11 +911,11 @@ fn execute(
                         if call_is_current(&doc.contract_view, &stamp) {
                             match result {
                                 Ok(result) => {
+                                    doc.contract_view.call_status = call_status(call_outcome(&result)).into();
                                     doc.contract_view.result = Some(result);
                                     doc.contract_view.result_generation = stamp.generation;
                                     doc.contract_view.result_view = 0;
                                     doc.contract_view.interact_view = 1;
-                                    doc.contract_view.call_status = "Call finished. Result context is captured below.".into();
                                 }
                                 Err(error) if error.starts_with(super::contract_service::REVERTED_BEFORE_SENDING) => {
                                     doc.contract_view.call_status = error;
@@ -845,6 +946,16 @@ fn read_storage(
     runtime: tokio::runtime::Handle,
     owner: String,
 ) {
+    read_storage_for(weak, held, runtime, owner, None);
+}
+
+fn read_storage_for(
+    weak: Weak<MainWindow>,
+    held: State,
+    runtime: tokio::runtime::Handle,
+    owner: String,
+    expected: Option<(Target, u64)>,
+) {
     let prepared = {
         let mut state = held.lock().unwrap();
         if state.transition_pending() || !state.workspace_ready {
@@ -853,6 +964,18 @@ fn read_storage(
         let Some(index) = document_index(&state, &owner) else {
             return;
         };
+        if let Some(reason) = storage_identity_block_reason(&state, &state.documents[index]) {
+            state.documents[index].contract_view.storage_status = reason.into();
+            drop(state);
+            super::paint(&weak, &held);
+            return;
+        }
+        if expected.as_ref().is_some_and(|(target, generation)| {
+            let view = &state.documents[index].contract_view;
+            view.target.as_ref() != Some(target) || view.storage_generation != *generation
+        }) {
+            return;
+        }
         let network = state.network_epoch;
         let epoch = state.workspace_epoch;
         let rpc = state.rpc.clone();
@@ -889,17 +1012,24 @@ fn read_storage(
             if !state.active || state.workspace_epoch != epoch || state.network_epoch != network {
                 return;
             }
-            if let Some(doc) = state.documents.iter_mut().find(|doc| doc.id == id) {
-                let view = &mut doc.contract_view;
+            if let Some(index) = state.documents.iter().position(|doc| doc.id == id) {
+                let reason = storage_identity_block_reason(&state, &state.documents[index]);
+                let view = &mut state.documents[index].contract_view;
                 if storage_is_current(view, generation, &target, &slot) {
                     view.storage_busy = false;
-                    match result {
-                        Ok((text, raw)) => {
-                            view.storage = text;
-                            view.storage_raw = Some(raw);
-                            view.storage_status = "Pinned slot read complete.".into();
+                    if let Some(reason) = reason {
+                        view.storage.clear();
+                        view.storage_raw = None;
+                        view.storage_status = reason.into();
+                    } else {
+                        match result {
+                            Ok((text, raw)) => {
+                                view.storage = text;
+                                view.storage_raw = Some(raw);
+                                view.storage_status = "Pinned slot read complete.".into();
+                            }
+                            Err(error) => view.storage_status = format!("Slot read failed: {error}"),
                         }
-                        Err(error) => view.storage_status = format!("Slot read failed: {error}"),
                     }
                 }
             }
@@ -920,11 +1050,22 @@ pub(super) fn read_variables(weak: Weak<MainWindow>, held: State, runtime: tokio
         }
         let Some(index) = document_index(&state, &owner) else { return };
         let network = state.network_epoch;
+        let epoch = state.workspace_epoch;
         let rpc = state.rpc.clone();
-        let layout = state.documents[index]
+        if let Some(reason) = storage_identity_block_reason(&state, &state.documents[index]) {
+            let view = &mut state.documents[index].contract_view;
+            view.variables_generation = view.variables_generation.wrapping_add(1);
+            view.variables_busy = false;
+            view.variables.clear();
+            view.variables_status = reason.into();
+            drop(state);
+            super::paint(&weak, &held);
+            return;
+        }
+        let raw_layout = state.documents[index]
             .contract_name()
-            .and_then(|name| state.storage_layouts.get(name))
-            .map(super::storage_layout::Layout::from_json);
+            .and_then(|name| state.storage_layouts.get(name)).cloned();
+        let layout = raw_layout.as_ref().map(super::storage_layout::Layout::from_json);
         let doc = &mut state.documents[index];
         let Some(target) = doc.contract_view.target.clone().filter(|target| target.network_epoch == network) else { return };
         let view = &mut doc.contract_view;
@@ -946,27 +1087,34 @@ pub(super) fn read_variables(weak: Weak<MainWindow>, held: State, runtime: tokio
         view.variables_generation = view.variables_generation.wrapping_add(1);
         view.variables_busy = true;
         view.variables_status = "Reading state variables…".into();
-        (doc.id.clone(), rpc, target, layout, view.variables_generation, network)
+        (doc.id.clone(), rpc, target, layout, raw_layout.expect("parsed layout"), view.variables_generation, epoch, network)
     };
-    let (id, rpc, target, layout, generation, network) = prepared;
+    let (id, rpc, target, layout, raw_layout, generation, epoch, network) = prepared;
     super::paint(&weak, &held);
     runtime.spawn(async move {
         let result = super::contract_service::storage_words(&rpc, &target.address, &layout).await;
         let _ = slint::invoke_from_event_loop(move || {
             let mut state = held.lock().unwrap();
-            if !state.active || state.network_epoch != network {
+            if !state.active || state.workspace_epoch != epoch || state.network_epoch != network {
                 return;
             }
-            if let Some(view) = state.documents.iter_mut().find(|doc| doc.id == id).map(|doc| &mut doc.contract_view) {
+            if let Some(index) = state.documents.iter().position(|doc| doc.id == id) {
+                let current = variables_read_is_current(&state, &state.documents[index], generation, &target, &raw_layout);
+                let view = &mut state.documents[index].contract_view;
                 if view.variables_generation == generation && view.target.as_ref() == Some(&target) {
                     view.variables_busy = false;
-                    match result {
-                        Ok((words, block)) => {
-                            let read = |slot: ethers::types::U256| words.get(&slot).copied();
-                            view.variables = layout.decode(&read);
-                            view.variables_status = format!("{} variable(s) at block {block}.", view.variables.len());
+                    if !current {
+                        view.variables.clear();
+                        view.variables_status = "The artifact or storage layout changed. Select the artifact and refresh again.".into();
+                    } else {
+                        match result {
+                            Ok((words, block)) => {
+                                let read = |slot: ethers::types::U256| words.get(&slot).copied();
+                                view.variables = layout.decode(&read);
+                                view.variables_status = format!("{} variable(s) at block {block}.", view.variables.len());
+                            }
+                            Err(error) => view.variables_status = format!("Storage read failed: {error}"),
                         }
-                        Err(error) => view.variables_status = format!("Storage read failed: {error}"),
                     }
                 }
             }
@@ -1040,6 +1188,7 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
     let view = &doc.contract_view;
     let functions = functions_for(state, doc);
     let function = functions.get(view.selected_function as usize);
+    let storage_reason = storage_identity_block_reason(state, doc);
     let ready = state.workspace_ready
         && !state.transition_pending()
         && !state.send_busy
@@ -1069,13 +1218,11 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
         has_result: view.result.is_some(),
         can_debug_call: view.reverted_call.is_some(),
         storage_busy: view.storage_busy,
-        can_read_storage: ready
-            && view
-                .target
-                .as_ref()
-                .is_some_and(|target| target.network_epoch == state.network_epoch),
+        can_read_storage: ready && storage_reason.is_none(),
         call_status: view.call_status.clone().into(),
-        storage_status: view.storage_status.clone().into(),
+        read_reason: call_block_reason(state, doc, false).unwrap_or_default().into(),
+        send_reason: call_block_reason(state, doc, true).unwrap_or_default().into(),
+        storage_status: storage_reason.unwrap_or(&view.storage_status).into(),
         can_read: call_block_reason(state, doc, false).is_none(),
         send_enabled: call_block_reason(state, doc, true).is_none(),
         section: view.section,
@@ -1117,10 +1264,11 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
         ),
         slot: view.slot.clone().into(),
         attach_address: view.attach_address.clone().into(),
-        storage_output: view.storage.clone().into(),
+        storage_output: if storage_reason.is_none() { view.storage.clone() } else { String::new() }.into(),
         variables: super::model(
             view.variables
                 .iter()
+                .filter(|_| storage_reason.is_none())
                 .map(|variable| super::StorageVariable {
                     label: variable.label.clone().into(),
                     kind: variable.type_label.clone().into(),
@@ -1132,8 +1280,10 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
                 .collect(),
         ),
         variables_busy: view.variables_busy,
-        variables_status: if view.variables.is_empty() && view.variables_status.is_empty() {
-            if view.target.is_some() { "Open this tab to read every state variable.".into() } else { "Attach or deploy the contract to read its storage.".into() }
+        variables_status: if let Some(reason) = storage_reason {
+            reason.into()
+        } else if view.variables.is_empty() && view.variables_status.is_empty() {
+            "Open this tab to read every state variable.".into()
         } else {
             view.variables_status.clone()
         }
@@ -1211,13 +1361,23 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
     }
     let labels = super::address_book::labels(state);
     if let Some(result) = &view.result {
+        let block = &result.context.source["block"]["number"];
+        let block = block.as_str().map(str::to_string)
+            .unwrap_or_else(|| if block.is_null() { "unavailable".into() } else { block.to_string() });
+        data.result_context = format!(
+            "Last result (inputs may have changed) · {} · {}\nTarget: {} · Pinned block: {}",
+            result.context.contract,
+            result.context.signature,
+            result.context.address,
+            block,
+        ).into();
         data.simple_output = super::address_book::annotate(
             &format!(
                 "{}\n{}\nFunction: {}\nPinned block: {}\n\n{}",
                 result.context.contract,
                 result.context.address,
                 result.context.signature,
-                result.context.source["block"]["number"],
+                block,
                 result.simple
             ),
             &labels,
@@ -1293,8 +1453,80 @@ fn project_legacy(ui: &MainWindow, view: &ContractViewData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_completion_requires_the_original_network_and_workspace() {
+        let mut state = DesktopState::new(std::path::PathBuf::from("."), 1.0);
+        state.active = true;
+        state.workspace_ready = true;
+        state.fork_chain_id = Some(1);
+        let workspace_epoch = state.workspace_epoch;
+        let network_epoch = state.network_epoch;
+        assert!(import_is_current(&state, workspace_epoch, network_epoch, 1));
+        state.network_epoch += 1;
+        assert!(!import_is_current(&state, workspace_epoch, network_epoch, 1));
+        state.network_epoch = network_epoch;
+        state.fork_chain_id = Some(2);
+        assert!(!import_is_current(&state, workspace_epoch, network_epoch, 1));
+        state.fork_chain_id = Some(1);
+        state.workspace_epoch += 1;
+        assert!(!import_is_current(&state, workspace_epoch, network_epoch, 1));
+    }
+
+    #[test]
+    fn call_status_keeps_unknown_and_pending_distinct_from_success() {
+        use super::super::call_result::{CallResult, ResultContext, TraceState};
+        let result = |request: Value, raw: Value| CallResult {
+            context: ResultContext {
+                contract: "Fixture".into(), address: "fixture".into(), signature: "f()".into(),
+                request, workspace_epoch: 1, network_epoch: 1, source: Value::Null,
+            },
+            raw, abi: Default::default(), simple: String::new(), trace: TraceState::Empty,
+        };
+        let cases = [
+            (serde_json::json!({"method":"eth_call"}), serde_json::json!({"result":"0x"}), CallOutcome::Simulation),
+            (serde_json::json!({"submissionState":"confirmed"}), serde_json::json!({"result":{"status":"0x1"}}), CallOutcome::Confirmed),
+            (serde_json::json!({"submissionState":"confirmed"}), serde_json::json!({"result":{"status":"0x0"}}), CallOutcome::Reverted),
+            (serde_json::json!({"submissionState":"pending"}), Value::Null, CallOutcome::Pending),
+            (serde_json::json!({"submissionState":"unknown"}), Value::Null, CallOutcome::Unknown),
+            (serde_json::json!({"submissionState":"confirmed"}), serde_json::json!({"result":{}}), CallOutcome::Unknown),
+            (serde_json::json!({"method":"eth_call"}), serde_json::json!({"error":{"code":-1}}), CallOutcome::RpcError),
+        ];
+        for (request, raw, expected) in cases {
+            assert_eq!(call_outcome(&result(request, raw)), expected);
+        }
+        assert!(call_status(CallOutcome::Unknown).contains("before retrying"));
+        assert!(call_status(CallOutcome::Pending).contains("pending"));
+        assert!(call_status(CallOutcome::Simulation).contains("No transaction"));
+    }
+
+    #[test]
+    fn result_presentation_keeps_original_owner_context() {
+        use super::super::call_result::{CallResult, ResultContext, TraceState};
+        let state = DesktopState::new(std::path::PathBuf::new(), 1.0);
+        let mut doc = Document::new("Bank".into(), String::new(), 0);
+        doc.contract_view.result = Some(CallResult {
+            context: ResultContext {
+                contract: "OriginalBank".into(), address: "0x1111111111111111111111111111111111111111".into(),
+                signature: "balanceOf(address)".into(), request: serde_json::json!({"method":"eth_call"}),
+                workspace_epoch: 1, network_epoch: 1, source: serde_json::json!({"block":{"number":"0x2"}}),
+            },
+            raw: serde_json::json!({"result":"0x"}), abi: Default::default(), simple: "fixture".into(), trace: TraceState::Empty,
+        });
+        let view = presentation(&state, &doc);
+        let context = view.result_context.as_str();
+        assert!(context.contains("Last result"));
+        assert!(context.contains("OriginalBank"));
+        assert!(context.contains("balanceOf(address)"));
+        assert!(context.contains("0x1111111111111111111111111111111111111111"));
+        assert!(context.contains("0x2"));
+        assert!(view.simple_output.as_str().contains("Pinned block: 0x2"));
+        assert!(!view.simple_output.as_str().contains("Pinned block: \"0x2\""));
+    }
+
     fn target(address: &str) -> Target {
         Target {
+            artifact_id: Some(super::super::contract_state::ArtifactId("bank".into())),
             contract: "Bank".into(),
             address: address.into(),
             deployment_id: Some(address.into()),
@@ -1332,8 +1564,10 @@ mod tests {
         let mut state = DesktopState::new(std::path::PathBuf::from("."), 1.0);
         state.active = true;
         state.workspace_ready = true;
+        state.build_state = super::super::session::BuildState::Ready;
         state.network_epoch = 1;
         state.contracts = vec![super::super::session::ContractItem {
+            artifact_id: Some(super::super::contract_state::ArtifactId("bank".into())),
             abi: Default::default(),
             name: "Bank".into(),
             kind: "src".into(),
@@ -1347,6 +1581,7 @@ mod tests {
             constructor_error: None,
         }];
         let mut doc = Document::new("Bank".into(), "".into(), 0);
+        doc.artifact_id = state.contracts[0].artifact_id.clone();
         doc.contract_view.selected_function = 0;
         // An artifact tab with a writable function but no deployment.
         assert!(call_block_reason(&state, &doc, true).unwrap().contains("no deployment"));
@@ -1356,7 +1591,30 @@ mod tests {
         doc.contract_view.target = Some(old);
         assert!(call_block_reason(&state, &doc, true).unwrap().contains("earlier network"));
         doc.contract_view.target = Some(target("0x00000000000000000000000000000000000000aa"));
-        assert!(call_block_reason(&state, &doc, false).is_none(), "a bound tab can simulate");
+        assert!(call_block_reason(&state, &doc, false).unwrap().contains("chain id"));
+        state.network_identity = Some(super::super::network::NetworkIdentity {
+            profile_id: String::new(), source_chain_id: None, fork_block: None,
+            anchor_hash: None, execution_chain_id: 31337,
+        });
+        assert!(call_block_reason(&state, &doc, false).is_none(), "a bound tab can simulate when the node identity is known");
+        let layout = serde_json::json!({"storage":[],"types":{}});
+        state.storage_layouts.insert("Bank".into(), layout.clone());
+        let captured = doc.contract_view.target.clone().unwrap();
+        let generation = doc.contract_view.variables_generation;
+        assert!(variables_read_is_current(&state, &doc, generation, &captured, &layout));
+        state.storage_layouts.insert("Bank".into(), serde_json::json!({"storage":[{"label":"changed"}],"types":{}}));
+        assert!(!variables_read_is_current(&state, &doc, generation, &captured, &layout));
+        state.storage_layouts.insert("Bank".into(), layout.clone());
+        doc.contract_view.target.as_mut().unwrap().artifact_id = None;
+        assert!(storage_identity_block_reason(&state, &doc).is_some());
+        assert!(!variables_read_is_current(&state, &doc, generation, &captured, &layout));
+        assert!(call_block_reason(&state, &doc, false).unwrap().contains("different artifact"));
+        doc.contract_view.target.as_mut().unwrap().artifact_id = doc.artifact_id.clone();
+        state.contracts[0].artifact_id = Some(super::super::contract_state::ArtifactId("new-build".into()));
+        assert!(call_block_reason(&state, &doc, false).unwrap().contains("missing or changed"));
+        assert!(storage_identity_block_reason(&state, &doc).is_some());
+        assert!(!variables_read_is_current(&state, &doc, generation, &captured, &layout));
+        state.contracts[0].artifact_id = doc.artifact_id.clone();
         assert!(call_block_reason(&state, &doc, true).unwrap().contains("keystore"), "Send needs a signer");
         state.wallet_key = Some("not-a-real-key".into());
         assert!(call_block_reason(&state, &doc, true).unwrap().contains("owned local Anvil"));

@@ -1,0 +1,8 @@
+usage: chasm mcp [-h] [--timeout TIMEOUT]
+
+Run chasm as a Model Context Protocol server over stdio. An MCP client starts/steps debug sessions
+and reads structured, windowed state — see docs/mcp.md for the tool list and client configuration.
+
+options:
+  -h, --help         show this help message and exit
+  --timeout TIMEOUT  seconds to wait for the target to reach contract code (default: 120)

@@ -10,6 +10,19 @@ use walkdir::WalkDir;
 #[path = "compiler_tests.rs"]
 mod compiler_tests;
 
+pub(crate) struct WorkspaceCompile {
+    json: String,
+    provenance: Vec<Option<(String, String)>>,
+}
+
+impl WorkspaceCompile {
+    pub(crate) fn json(&self) -> &str { &self.json }
+    pub(crate) fn provenance(&self, index: usize) -> Option<(&str, &str)> {
+        let (source, unit) = self.provenance.get(index)?.as_ref()?;
+        Some((source, unit))
+    }
+}
+
 pub struct Compiler {
     project: Project,
     /// Explicit list of .sol files to compile — excludes lib/, node_modules/, etc.
@@ -143,6 +156,8 @@ impl Compiler {
             .no_artifacts()
             .build(Default::default())?;
 
+        project.build_info = true;
+
         if with_storage_layout {
             let mut outputs: Vec<String> = ContractOutputSelection::basic()
                 .iter()
@@ -220,11 +235,20 @@ impl Compiler {
     }
 
     /// Contracts with their source type ("src"/"lib") and source file path.
-    pub fn compile_with_paths(&self) -> Result<Vec<(String, String, String, ConfigurableContractArtifact)>> {
+    pub fn compile_with_paths(&self) -> Result<Vec<(String, String, String, ConfigurableContractArtifact, Option<String>, Option<String>)>> {
         let output = self.project.compile_files(self.src_files.clone())?;
         if output.has_compiler_errors() {
             return Err(anyhow::anyhow!("{}", strip_ansi(&output.to_string())));
         }
+        let infos = &output.output().build_infos;
+        let info = if infos.len() == 1 { serde_json::to_value(&infos[0]).ok() } else { None };
+        let unit = info.as_ref().and_then(|info| {
+            let version = info.get("solcLongVersion").and_then(serde_json::Value::as_str)
+                .or_else(|| info.get("solcVersion").and_then(serde_json::Value::as_str))?;
+            let input = info.get("input")?.as_object()?;
+            let encoded = serde_json::to_vec(&("chasm.compiler-unit.v1", version, input)).ok()?;
+            Some(ethers::utils::hex::encode(ethers::utils::keccak256(encoded)))
+        });
         let src_set: std::collections::HashSet<String> = self.src_files
             .iter()
             .map(|p| normalize_path(&p.to_string_lossy()))
@@ -233,12 +257,19 @@ impl Compiler {
             .map(|(id, artifact)| {
                 let path = normalize_path(&id.source.to_string_lossy());
                 let source_type = if src_set.contains(&path) { "src" } else { "lib" }.to_string();
-                (id.name, source_type, path, artifact)
+                let source = info.as_ref().and_then(|info| {
+                    let value = serde_json::to_value(&artifact).ok()?;
+                    let artifact_id = value.get("id")?.as_u64()?;
+                    let source = snapshot_for_artifact(info, &self.root, &id.source, artifact_id)?;
+                    artifact_matches_unit(info, &id.name, artifact_id, &value).then_some(source)
+                });
+                let source_unit = source.as_ref().and_then(|_| unit.clone());
+                (id.name, source_type, path, artifact, source, source_unit)
             })
             .collect())
     }
 
-    pub fn compile_to_json(&self) -> Result<String> {
+    pub(crate) fn compile_workspace(&self) -> Result<WorkspaceCompile> {
         let artifacts = self.compile_with_paths()?;
 
         #[derive(serde::Serialize)]
@@ -255,7 +286,9 @@ impl Compiler {
              artifact: ConfigurableContractArtifact,
         }
 
-        let contracts_data: Vec<ContractData> = artifacts.into_iter().map(|(name, source_type, source_path, artifact)| {
+        let mut provenance = Vec::with_capacity(artifacts.len());
+        let contracts_data: Vec<ContractData> = artifacts.into_iter().map(|(name, source_type, source_path, artifact, source_snapshot, source_unit)| {
+             provenance.push(source_snapshot.zip(source_unit));
              ContractData { name, source_type, source_path, artifact }
         }).collect();
 
@@ -264,7 +297,12 @@ impl Compiler {
              contracts: contracts_data,
         };
 
-        Ok(serde_json::to_string(&msg)?)
+        Ok(WorkspaceCompile { json: serde_json::to_string(&msg)?, provenance })
+    }
+
+    #[cfg(test)]
+    pub fn compile_to_json(&self) -> Result<String> {
+        Ok(self.compile_workspace()?.json)
     }
 }
 
@@ -284,6 +322,75 @@ pub fn debug_build_info(root: PathBuf, remappings: Vec<String>) -> Result<serde_
         "settings": effective.compiler.describe(),
     });
     Ok(info)
+}
+
+fn artifact_matches_unit(info: &serde_json::Value, name: &str, artifact_id: u64, artifact: &serde_json::Value) -> bool {
+    let Some(sources) = info.pointer("/output/sources").and_then(serde_json::Value::as_object) else { return false };
+    let mut matching = sources.iter().filter(|(_, source)| source.get("id").and_then(serde_json::Value::as_u64) == Some(artifact_id));
+    let Some((path, source)) = matching.next() else { return false };
+    if matching.next().is_some() { return false; }
+    let Some(contract) = info.pointer("/output/contracts").and_then(|contracts| contracts.get(path)).and_then(|file| file.get(name)) else { return false };
+    fn bytecode_matches(unit: &serde_json::Value, artifact: &serde_json::Value) -> bool {
+        let bytes = |value: &serde_json::Value| {
+            value.get("object").and_then(serde_json::Value::as_str)
+                .and_then(|object| ethers::utils::hex::decode(object.strip_prefix("0x").unwrap_or(object)).ok())
+        };
+        let Some(unit_bytes) = bytes(unit) else { return false };
+        if bytes(artifact).as_ref() != Some(&unit_bytes) { return false; }
+        let Some(map) = unit.get("sourceMap").and_then(serde_json::Value::as_str).filter(|map| !map.is_empty()) else { return false };
+        if artifact.get("sourceMap").and_then(serde_json::Value::as_str) != Some(map) { return false; }
+        let Some(references) = unit.get("linkReferences").and_then(serde_json::Value::as_object) else { return false };
+        artifact.get("linkReferences").and_then(serde_json::Value::as_object) == Some(references)
+    }
+    let Some(deployed) = contract.pointer("/evm/deployedBytecode") else { return false };
+    let Some(actual) = artifact.get("deployedBytecode") else { return false };
+    let Some(creation) = contract.pointer("/evm/bytecode") else { return false };
+    let Some(actual_creation) = artifact.get("bytecode") else { return false };
+    if !bytecode_matches(deployed, actual) || !bytecode_matches(creation, actual_creation)
+        || actual.get("immutableReferences") != deployed.get("immutableReferences") {
+        return false;
+    }
+    if let Some(abi) = artifact.get("abi").filter(|value| !value.is_null()) {
+        if contract.get("abi") != Some(abi) { return false; }
+    }
+    if let Some(layout) = artifact.get("storageLayout").filter(|value| !value.is_null()) {
+        // Foundry omits a storage layout only when both collections are empty.
+        let empty = serde_json::json!({"storage": [], "types": {}});
+        if contract.get("storageLayout").unwrap_or(&empty) != layout { return false; }
+    }
+    if let Some(ast) = artifact.get("ast").filter(|value| !value.is_null()) {
+        if source.get("ast") != Some(ast) { return false; }
+    }
+    true
+}
+
+fn snapshot_for_artifact(info: &serde_json::Value, root: &std::path::Path, artifact: &std::path::Path, artifact_id: u64) -> Option<String> {
+    fn resolved(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+        if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+            return None;
+        }
+        let path = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        Some(normalize_path(&path.to_string_lossy()))
+    }
+
+    let artifact = resolved(root, artifact)?;
+    let inputs = info.pointer("/input/sources")?.as_object()?;
+    let outputs = info.pointer("/output/sources")?.as_object()?;
+    if outputs.values().filter(|value| value.get("id").and_then(serde_json::Value::as_u64) == Some(artifact_id)).count() != 1 {
+        return None;
+    }
+    let mut matches = inputs.iter().filter_map(|(path, input)| {
+        if resolved(root, std::path::Path::new(path)).as_deref() != Some(artifact.as_str())
+            || outputs.get(path)?.get("id")?.as_u64()? != artifact_id {
+            return None;
+        }
+        input.get("content")?.as_str()
+    });
+    let source = matches.next()?;
+    if matches.next().is_some() || source.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    Some(source.to_owned())
 }
 
 /// Normalize a file path for cross-format comparison:

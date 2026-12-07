@@ -188,8 +188,104 @@ pub struct LogEntry {
     pub data: Bytes,
 }
 
+pub const EXECUTION_OUTCOME_SCHEMA: &str = "chasm-execution/1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalOutOfGasReason {
+    Basic,
+    MemoryLimit,
+    MemoryExpansion,
+    Precompile,
+    InvalidOperand,
+    ReentrancySentry,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalHaltReason {
+    OutOfGas(TerminalOutOfGasReason),
+    OpcodeNotFound,
+    InvalidOpcode,
+    InvalidJump,
+    NotActivated,
+    StackUnderflow,
+    StackOverflow,
+    OutOfOffset,
+    CreateCollision,
+    PrecompileError,
+    NonceOverflow,
+    CreateContractSizeLimit,
+    CreateContractStartingWithEf,
+    CreateInitCodeSizeLimit,
+    OverflowPayment,
+    StateChangeDuringStaticCall,
+    CallNotAllowedInsideStatic,
+    OutOfFunds,
+    CallTooDeep,
+    Other,
+}
+
+impl TerminalOutOfGasReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::MemoryLimit => "memory_limit",
+            Self::MemoryExpansion => "memory_expansion",
+            Self::Precompile => "precompile",
+            Self::InvalidOperand => "invalid_operand",
+            Self::ReentrancySentry => "reentrancy_sentry",
+            Self::Other => "unknown",
+        }
+    }
+}
+
+impl TerminalHaltReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::OutOfGas(_) => "out_of_gas",
+            Self::OpcodeNotFound => "opcode_not_found",
+            Self::InvalidOpcode => "invalid_opcode",
+            Self::InvalidJump => "invalid_jump",
+            Self::NotActivated => "not_activated",
+            Self::StackUnderflow => "stack_underflow",
+            Self::StackOverflow => "stack_overflow",
+            Self::OutOfOffset => "out_of_offset",
+            Self::CreateCollision => "create_collision",
+            Self::PrecompileError => "precompile_error",
+            Self::NonceOverflow => "nonce_overflow",
+            Self::CreateContractSizeLimit => "create_contract_size_limit",
+            Self::CreateContractStartingWithEf => "create_contract_starting_with_ef",
+            Self::CreateInitCodeSizeLimit => "create_init_code_size_limit",
+            Self::OverflowPayment => "overflow_payment",
+            Self::StateChangeDuringStaticCall => "state_change_during_static_call",
+            Self::CallNotAllowedInsideStatic => "call_not_allowed_inside_static",
+            Self::OutOfFunds => "out_of_funds",
+            Self::CallTooDeep => "call_too_deep",
+            Self::Other => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalOutcome {
+    Success,
+    Revert,
+    Halt(TerminalHaltReason),
+}
+
+impl TerminalOutcome {
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Revert => "revert",
+            Self::Halt(_) => "halt",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
+    pub outcome: TerminalOutcome,
     pub success: bool,
     pub gas_used: u64,
     pub output: Bytes,

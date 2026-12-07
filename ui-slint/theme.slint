@@ -49,6 +49,7 @@ export component ActionControl inherits Rectangle {
     in property <bool> primary;
     // Set when an enclosing row or tab draws the highlight for the whole area.
     in property <bool> transparent-background;
+    in property <bool> show-tooltip: false;
     out property <bool> has-focus: focus.has-focus;
     out property <bool> hovered: touch.has-hover;
     out property <bool> pressed: touch.pressed;
@@ -86,8 +87,10 @@ export component ActionControl inherits Rectangle {
             else { root.pointer-exited(); }
         }
         clicked => {
-            focus.focus();
-            root.clicked();
+            if root.enabled {
+                focus.focus();
+                root.clicked();
+            }
         }
     }
     focus := FocusScope {
@@ -95,11 +98,31 @@ export component ActionControl inherits Rectangle {
         width: 0px;
         enabled: root.enabled;
         key-pressed(event) => {
-            if event.text == Key.Return || event.text == Key.Space {
+            if root.enabled && (event.text == Key.Return || event.text == Key.Space) {
                 root.clicked();
                 return accept;
             }
             return reject;
+        }
+    }
+    if root.show-tooltip && root.enabled && root.label != "": Tooltip {
+        Rectangle {
+            width: tooltip-text.preferred-width + 1rem;
+            height: 1.75rem;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.edge;
+            border-radius: Theme.radius;
+            tooltip-text := Text {
+                x: 0.5rem;
+                width: parent.width - 1rem;
+                height: parent.height;
+                text: root.label;
+                color: Theme.text;
+                font-size: 0.75rem;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
         }
     }
     @children
@@ -157,19 +180,19 @@ export component IconButton inherits ActionControl {
 
 export component CloseButton inherits ActionControl {
     label: "Close";
+    show-tooltip: true;
     width: 1.5rem;
     height: 1.5rem;
     horizontal-stretch: 0;
     vertical-stretch: 0;
     border-radius: Theme.radius;
-    Text {
-        width: parent.width;
-        height: parent.height;
-        text: "×";
-        color: root.hovered ? Theme.text : Theme.muted;
-        font-size: 1rem;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    Image {
+        source: @image-url("icons/close.svg");
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 0.875rem;
+        height: 0.875rem;
+        colorize: root.hovered ? Theme.text : Theme.muted;
         accessible-role: none;
     }
 }

@@ -16,6 +16,9 @@ pub mod plans;
 pub mod rpc;
 pub mod validation;
 
+#[cfg(test)]
+mod p3_tests;
+
 pub use capture::{load_capture, save_capture};
 pub use plans::{BaselineResult, ForkPlan, PlanError, prepare_fork, prepare_replay};
 pub use validation::ForkError;

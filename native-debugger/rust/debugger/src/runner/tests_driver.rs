@@ -63,7 +63,7 @@ impl TestsDriver {
         let target = self.targets[self.index].clone();
         let artifact = self.project.artifact(&target.contract).ok_or_else(|| format!("ValueError: no artifact for test contract '{}'", target.contract))?;
         let bytecode = artifact.bytecode.clone();
-        session.reset_chain(chain_accounts())?;
+        session.reset_test_chain(chain_accounts())?;
         self.step = Step::Deploy;
         self.address = None;
         let mut transaction = TransactionRequest::create(DEFAULT_CALLER, bytecode);
@@ -85,10 +85,14 @@ impl TestsDriver {
 impl TransactionDriver for TestsDriver {
     fn on_finished(&mut self, session: &mut LiveSession, finished: &Finished) -> Result<bool, String> {
         if !finished.success {
-            // Python's `_require_success`: a reverted step ends the run with TestFailed.
-            let abi = self.project.artifact(&self.targets[self.index].contract).map(|artifact| artifact.abi.clone());
-            let reason = crate::decode::decode_revert(&finished.output, abi.as_deref());
-            return Err(format!("TestFailed: {} reverted: {reason}", self.describe()));
+            // Keep the runner failure text compatible; terminal outcome is reported separately.
+            let detail = if finished.output.is_empty() {
+                String::new()
+            } else {
+                let abi = self.project.artifact(&self.targets[self.index].contract).map(|artifact| artifact.abi.clone());
+                format!(": {}", crate::decode::decode_revert(&finished.output, abi.as_deref()))
+            };
+            return Err(format!("TestFailed: {} execution failed{detail}", self.describe()));
         }
         let target = self.targets[self.index].clone();
         match self.step {

@@ -20,35 +20,52 @@ struct ProcessTree {
 }
 
 impl ProcessTree {
-    fn terminate(&mut self) {
+    fn terminate(&mut self) -> Result<(), GatewayError> {
         #[cfg(windows)]
-        self.job.terminate();
+        let terminated = self.job.terminate();
         #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
+        let terminated = if let Some(pid) = self.child.id() {
             // The unreaped child owns this process-group id; never kill by name.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
+            let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        } else {
+            true
+        };
         let _ = self.child.start_kill();
+        if terminated {
+            Ok(())
+        } else {
+            Err(GatewayError::worker("Could not terminate the debugger process group; cleanup is unconfirmed."))
+        }
     }
 }
 
 impl Killer {
-    pub async fn kill(&self) {
-        let mut guard = self.0.lock().await;
-        if let Some(tree) = guard.as_mut() {
-            tree.terminate();
-            let _ = tree.child.wait().await;
-        }
-        guard.take();
+    pub async fn kill(&self) -> Result<(), GatewayError> {
+        self.kill_with_timeout(std::time::Duration::from_secs(5)).await
+    }
+
+    async fn kill_with_timeout(&self, limit: std::time::Duration) -> Result<(), GatewayError> {
+        tokio::time::timeout(limit, async {
+            let mut guard = self.0.lock().await;
+            if let Some(tree) = guard.as_mut() {
+                tree.terminate()?;
+                tree.child.wait().await.map_err(|_| GatewayError::worker(
+                    "Could not wait for the debugger worker; cleanup is unconfirmed.",
+                ))?;
+            }
+            guard.take();
+            Ok(())
+        }).await.map_err(|_| GatewayError::worker(
+            "Debugger cleanup timed out; process termination is unconfirmed.",
+        ))?
     }
 }
 
 impl Drop for Killer {
     fn drop(&mut self) {
         if let Some(mut tree) = self.0.get_mut().take() {
-            tree.terminate();
+            let _ = tree.terminate();
         }
     }
 }
@@ -97,10 +114,8 @@ impl WindowsJob {
         }
     }
 
-    fn terminate(&self) {
-        unsafe {
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1);
-        }
+    fn terminate(&self) -> bool {
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1) != 0 }
     }
 }
 
@@ -124,6 +139,7 @@ pub(super) struct Worker {
     pub killer: Arc<Killer>,
     stderr: tokio::task::JoinHandle<()>,
     secrets: Vec<String>,
+    native: bool,
 }
 
 impl Worker {
@@ -254,11 +270,28 @@ impl Worker {
             })))),
             stderr,
             secrets,
+            native: config.native_worker.is_some(),
         }))
     }
 
     pub async fn hello(&self) -> Result<Value, GatewayError> {
-        let hello = self.request("hello", json!({})).await?;
+        const OUTCOME_SCHEMA: &str = "chasm-execution/1";
+        let hello = if self.native {
+            match self.request("hello", json!({"execution_schema": OUTCOME_SCHEMA})).await {
+                Ok(hello) => {
+                    if hello.pointer("/capabilities/execution_schema").and_then(Value::as_str) != Some(OUTCOME_SCHEMA) {
+                        return Err(GatewayError::worker("Debugger service did not acknowledge the requested execution schema."));
+                    }
+                    hello
+                }
+                Err(error) if matches!(error.code.as_str(), "invalid_params" | "unsupported") => {
+                    self.request("hello", json!({})).await?
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            self.request("hello", json!({})).await?
+        };
         if hello.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
             return Err(GatewayError::worker(
                 "Debugger service protocol mismatch; update the local debugger installation.",
@@ -350,6 +383,22 @@ async fn bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<Vec<u8>, Ga
         if end.is_some() {
             return Ok(line);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Killer;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cleanup_lock_wait_is_bounded_and_retryable() {
+        let killer = Killer(tokio::sync::Mutex::new(None));
+        let guard = killer.0.lock().await;
+        let error = killer.kill_with_timeout(Duration::from_millis(10)).await.unwrap_err();
+        assert!(error.message.contains("unconfirmed"));
+        drop(guard);
+        assert!(killer.kill_with_timeout(Duration::from_secs(1)).await.is_ok());
     }
 }
 

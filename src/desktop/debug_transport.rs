@@ -1,8 +1,47 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const BASE: &str = "http://127.0.0.1:3000";
-const HOST: &str = "127.0.0.1:3000";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DebuggerAuthority {
+    port: u16,
+}
+
+impl Default for DebuggerAuthority {
+    fn default() -> Self {
+        Self { port: 3000 }
+    }
+}
+
+impl DebuggerAuthority {
+    pub(crate) fn from_listener(address: std::net::SocketAddr) -> Option<Self> {
+        match address {
+            std::net::SocketAddr::V4(address)
+                if *address.ip() == std::net::Ipv4Addr::LOCALHOST && address.port() != 0 =>
+            {
+                Some(Self { port: address.port() })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn port(self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn host(self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    pub(crate) fn base(self) -> String {
+        format!("http://{}", self.host())
+    }
+}
+
+fn authority_from_base(base: &str) -> Option<DebuggerAuthority> {
+    let port = base.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
+    let authority = DebuggerAuthority { port };
+    (port != 0 && authority.base() == base).then_some(authority)
+}
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_RESOURCE_REPLY: usize = 4096;
 
@@ -143,6 +182,7 @@ pub struct StartFailure {
 /// reports that this browser owner expired. `csrf` holds the token to keep.
 pub async fn start(
     http: &reqwest::Client,
+    authority: DebuggerAuthority,
     csrf: &mut String,
     request: &PreparedLaunch,
 ) -> Result<Value, StartFailure> {
@@ -151,16 +191,17 @@ pub async fn start(
         request: request.clone(),
         ambiguous,
     };
+    let base = authority.base();
     if !csrf.is_empty() {
-        match launch_at(http, csrf, request, BASE).await {
+        match launch_at(http, csrf, request, &base).await {
             Launch::Done(result) => return result.map_err(failure),
             Launch::OwnerExpired => {}
         }
     }
-    *csrf = super::session::establish_debugger(http)
+    *csrf = super::session::establish_debugger_at(http, authority)
         .await
         .map_err(|message| failure((message, false)))?;
-    match launch_at(http, csrf, request, BASE).await {
+    match launch_at(http, csrf, request, &base).await {
         Launch::Done(result) => result.map_err(failure),
         Launch::OwnerExpired => Err(failure((OWNER_LOST.into(), false))),
     }
@@ -177,10 +218,11 @@ enum Launch {
 
 pub async fn reconcile_cancel(
     http: &reqwest::Client,
+    authority: DebuggerAuthority,
     csrf: &str,
     request: &PreparedLaunch,
 ) -> Result<(), String> {
-    reconcile_at(http, csrf, request, BASE).await
+    reconcile_at(http, csrf, request, &authority.base()).await
 }
 
 async fn reconcile_at(
@@ -199,10 +241,12 @@ async fn reconcile_at(
     let session = value["id"]
         .as_str()
         .ok_or("Cannot identify the launch to dispose it.")?;
+    let authority = authority_from_base(base).ok_or("Invalid debugger loopback authority.")?;
     let url = format!("{base}/api/debugger/sessions/{session}");
     let response = http
         .delete(&url)
-        .header("host", HOST)
+        .header("host", authority.host())
+        .header("origin", base)
         .header("x-chasm-csrf", csrf)
         .timeout(Duration::from_secs(10))
         .send()
@@ -237,10 +281,14 @@ async fn launch_at(
     request: &PreparedLaunch,
     base: &str,
 ) -> Launch {
+    let Some(authority) = authority_from_base(base) else {
+        return Launch::Done(Err(("Invalid debugger loopback authority.".into(), false)));
+    };
     let url = format!("{base}/api/debugger/sessions");
     let response = match http
         .post(&url)
-        .header("host", HOST)
+        .header("host", authority.host())
+        .header("origin", base)
         .header("x-chasm-csrf", csrf)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .timeout(Duration::from_secs(10))
@@ -389,10 +437,12 @@ async fn upload_at(
         return Err("Debugger resource upload exceeds the 8 MiB request limit.".into());
     }
     result.map_err(|_| "Could not prepare debugger resource.".to_string())?;
+    let authority = authority_from_base(base).ok_or("Invalid debugger loopback authority.")?;
     let url = format!("{base}/api/debugger/resources");
     let response = http
         .post(&url)
-        .header("host", HOST)
+        .header("host", authority.host())
+        .header("origin", base)
         .header("x-chasm-csrf", csrf)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .timeout(Duration::from_secs(10))
@@ -469,6 +519,20 @@ mod tests {
 
     fn acknowledgement(id: &str) -> Value {
         json!({"id":id,"generation":1,"revision":0,"sequence":1,"state":"preparing","busy":true,"snapshot":null,"error":null,"result":null})
+    }
+
+    #[test]
+    fn authority_accepts_only_canonical_nonzero_ipv4_loopback() {
+        let authority = DebuggerAuthority::from_listener("127.0.0.1:12345".parse().unwrap()).unwrap();
+        assert_eq!(authority.host(), "127.0.0.1:12345");
+        assert_eq!(authority.base(), "http://127.0.0.1:12345");
+        assert_eq!(authority_from_base(&authority.base()), Some(authority));
+        for address in ["127.0.0.1:0", "0.0.0.0:12345", "127.0.0.2:12345", "[::1]:12345"] {
+            assert!(DebuggerAuthority::from_listener(address.parse().unwrap()).is_none());
+        }
+        for base in ["http://127.0.0.1:0", "http://127.0.0.1:0123", "http://localhost:12345", "http://127.0.0.1:12345/path", "https://127.0.0.1:12345"] {
+            assert!(authority_from_base(base).is_none());
+        }
     }
 
     fn launch_body(request: &PreparedLaunch) -> Value {

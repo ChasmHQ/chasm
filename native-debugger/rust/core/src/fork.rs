@@ -280,7 +280,8 @@ impl ForkWitness {
                 .parse::<u64>()
                 .map_err(|_| error("invalid witness block number"))?;
             let mut cursor = anchor.hash.clone();
-            for expected in (target + 1..=anchor.number).rev() {
+            let mut expected = anchor.number;
+            while expected > target {
                 let header = self
                     .headers
                     .get(&cursor)
@@ -289,6 +290,7 @@ impl ForkWitness {
                     return Err(error("witness ancestry number mismatch"));
                 }
                 cursor = header.parent_hash.clone();
+                expected -= 1;
             }
             if &cursor != value {
                 return Err(error("witness ancestry hash mismatch"));
@@ -575,7 +577,8 @@ impl DatabaseRef for RemoteDb {
         let started = Instant::now();
         let mut cursor = witness.anchor.hash.clone();
         let anchor_number = witness.anchor.number;
-        for expected in (number + 1..=anchor_number).rev() {
+        let mut expected = anchor_number;
+        while expected > number {
             if started.elapsed() >= ANCESTRY_BUDGET {
                 return Err(error("fork ancestry read budget exceeded"));
             }
@@ -613,6 +616,7 @@ impl DatabaseRef for RemoteDb {
             witness
                 .block_hashes
                 .insert((expected - 1).to_string(), cursor.clone());
+            expected -= 1;
         }
         hash(&cursor)
     }

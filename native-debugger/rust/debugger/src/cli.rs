@@ -622,7 +622,9 @@ mod tests {
         let check = |name: Option<&str>, file: &str| {
             let path = reference.join(file);
             let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-            assert_eq!(help_text(name), expected, "help screen {file}");
+            // Git may check out these text fixtures with CRLF on Windows; help_text
+            // itself always returns LF. CLI byte output is gated separately.
+            assert_eq!(help_text(name), expected.replace("\r\n", "\n"), "help screen {file}");
         };
         check(None, "main.txt");
         for command in COMMANDS {

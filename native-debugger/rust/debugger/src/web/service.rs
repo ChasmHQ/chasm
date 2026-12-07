@@ -32,6 +32,7 @@ pub struct WebService {
     pub closed: bool,
     rpc_env: Option<String>,
     storage_slots: Vec<U256>,
+    execution_outcome: bool,
 }
 
 impl Default for WebService {
@@ -41,8 +42,16 @@ impl Default for WebService {
 }
 
 fn failed(error: DriverError) -> WebError {
-    WebError::new("operation_failed", error.message)
+    if error.message == crate::session::evm::FORK_SESSION_INVALID {
+        WebError::new("session_invalid", crate::session::evm::FORK_SESSION_INVALID)
+    } else {
+        WebError::new("operation_failed", error.message)
+    }
 }
+
+#[cfg(test)]
+#[path = "p0_service_tests.rs"]
+mod p0_service_tests;
 
 /// `re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+", "[endpoint redacted]", message)`.
 fn redact_urls(message: &str) -> String {
@@ -85,7 +94,7 @@ fn is_word(character: char) -> bool {
 
 impl WebService {
     pub fn new() -> Self {
-        Self { driver: DebugDriver::new(), active: false, closed: false, rpc_env: None, storage_slots: vec![U256::ZERO] }
+        Self { driver: DebugDriver::new(), active: false, closed: false, rpc_env: None, storage_slots: vec![U256::ZERO], execution_outcome: false }
     }
 
     /// `message`: redact the RPC endpoint and any URL, bounded to 2048 characters.
@@ -138,12 +147,20 @@ impl WebService {
     }
 
     fn hello(&mut self, params: &Map<String, Value>) -> Result<Json, WebError> {
-        fields(params, &[], &[])?;
+        fields(params, &["execution_schema"], &[])?;
+        let mut capabilities = Json::obj([("modes", Json::from(MODES.to_vec())), ("pause", Json::Bool(false))]);
+        if let Some(schema) = params.get("execution_schema") {
+            if schema.as_str() != Some(crate::driver::EXECUTION_OUTCOME_SCHEMA) {
+                return Err(WebError::new("invalid_params", "unsupported execution outcome schema"));
+            }
+            self.execution_outcome = true;
+            capabilities.set("execution_schema", Json::from(crate::driver::EXECUTION_OUTCOME_SCHEMA));
+        }
         Ok(Json::obj([
             ("protocol", Json::from(PROTOCOL)),
             ("engine_version", Json::from(ENGINE_VERSION)),
             ("package_version", Json::from(env!("CARGO_PKG_VERSION"))),
-            ("capabilities", Json::obj([("modes", Json::from(MODES.to_vec())), ("pause", Json::Bool(false))])),
+            ("capabilities", capabilities),
         ]))
     }
 
@@ -217,6 +234,9 @@ impl WebService {
                 return Err(WebError::new("invalid_params", format!("breakpoints must be at most {MAX_LAUNCH_BREAKPOINTS} locations (File.sol:LINE, *PC or a function name)")));
             }
         };
+        if mode == "foundry" && self.driver.has_active_session() {
+            return Err(WebError::new("start_failed", crate::driver::FOUNDRY_ACTIVE_SESSION));
+        }
         self.active = false;
         self.rpc_env = params.get("rpc_env").and_then(Value::as_str).map(str::to_string);
         self.storage_slots = vec![U256::ZERO];
@@ -351,7 +371,10 @@ impl WebService {
             ("diff", diff),
             ("output", self.output()),
         ]);
-        let status = self.driver.status().map_err(failed)?;
+        let mut status = self.driver.status().map_err(failed)?;
+        if self.execution_outcome {
+            status.set("terminal_outcome", self.driver.terminal_outcome().map_err(failed)?.unwrap_or(Json::Null));
+        }
         let fork = status.get("fork").cloned().unwrap_or(Json::Null);
         let breakpoints = self.driver.list_breakpoints(true).map_err(failed)?;
         Ok(Json::obj([("status", status), ("capabilities", capabilities), ("panes", panes), ("breakpoints", breakpoints), ("fork", fork)]))

@@ -1,8 +1,29 @@
 use super::call_result::CallResult;
 use serde_json::Value;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ArtifactId(pub String);
+
+impl ArtifactId {
+    pub fn from_parts(parts: &serde_json::Value) -> Self {
+        fn canonical(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Array(items) => serde_json::Value::Array(items.iter().map(canonical).collect()),
+                serde_json::Value::Object(map) => {
+                    let sorted: std::collections::BTreeMap<_, _> = map.iter().map(|(key, value)| (key.clone(), canonical(value))).collect();
+                    serde_json::Value::Object(sorted.into_iter().collect())
+                }
+                other => other.clone(),
+            }
+        }
+        let bytes = serde_json::to_vec(&canonical(parts)).expect("JSON values serialize");
+        Self(ethers::utils::hex::encode(ethers::utils::keccak256(bytes)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
+    pub artifact_id: Option<ArtifactId>,
     pub contract: String,
     pub address: String,
     pub deployment_id: Option<String>,
@@ -73,4 +94,19 @@ pub fn new_document_id() -> String {
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     format!("document-{}", ethers::utils::hex::encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ArtifactId;
+    use serde_json::json;
+
+    #[test]
+    fn artifact_identity_changes_with_provenance_or_abi() {
+        let first = json!({"origin":"workspace", "source":"src/A.sol", "abi":[{"name":"f"}]});
+        let reordered = json!({"abi":[{"name":"f"}], "source":"src/A.sol", "origin":"workspace"});
+        let changed = json!({"origin":"workspace", "source":"src/B.sol", "abi":[{"name":"f"}]});
+        assert_eq!(ArtifactId::from_parts(&first), ArtifactId::from_parts(&reordered));
+        assert_ne!(ArtifactId::from_parts(&first), ArtifactId::from_parts(&changed));
+    }
 }

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::commands::processor::CommandProcessor;
+use crate::commands::processor::{CommandEventRecord, CommandProcessor};
 use crate::session::evm::SnapshotView;
 use crate::ui::app::{BreakpointView, CommandExecutor, CommandResult, GatheredPaneData};
 use crate::ui::layout::{BacktraceRow, DisassemblyRow, FrameView, FunctionView, LocalView, StackEntry, StorageRow};
@@ -104,8 +104,17 @@ impl LiveExecutor {
 impl CommandExecutor for LiveExecutor {
     fn execute(&mut self, line: &str) -> CommandResult {
         let result = self.processor.execute(line);
+        let detail = if result.event.as_ref().and_then(|event| event.downcast_ref::<CommandEventRecord>())
+            .is_some_and(|event| matches!(event, CommandEventRecord::Finished { .. }))
+        {
+            self.processor.session.finished.as_ref().and_then(|finished| crate::driver::terminal_outcome_text(finished.outcome))
+        } else {
+            None
+        };
         self.refresh();
-        CommandResult { lines: result.lines, notice: result.notice, error: result.error, quit: result.quit }
+        let mut lines = result.lines;
+        if let Some(detail) = detail { lines.push(detail); }
+        CommandResult { lines, notice: result.notice, error: result.error, quit: result.quit }
     }
 
     fn snapshot(&self) -> Option<&FrameView> {

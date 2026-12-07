@@ -247,6 +247,7 @@ fn side_response_follows_the_bound_contract_tab_only() {
     // An unbound contract tab has nothing to show on the side.
     assert!(!displayed(&state, &generic));
     state.documents[1].contract_view.target = Some(super::super::contract_state::Target {
+        artifact_id: None,
         contract: "Bank".into(),
         address: "0x0000000000000000000000000000000000000001".into(),
         deployment_id: None,

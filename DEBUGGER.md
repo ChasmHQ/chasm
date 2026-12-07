@@ -5,10 +5,11 @@ In the **Debugger** sidebar, choose **Last transaction or call** or **Choose a t
 ## Open something to debug
 
 - **After a Send or Simulate:** in the contract's Response pane, press
-  **Debug steps**.
+  **Debug steps**. It uses the result belonging to that pane's document, even
+  when another tab is active; a changed or closed result is refused.
 - **After a Send that reverted before broadcast:** under the request, press
-  **Debug this call**. The call is replayed as the same sender, and the
-  debugger opens on the failing `require`.
+  **Debug this call**. The captured call is replayed as the same sender; a
+  failing source line is shown only when the recorded code matches a source map.
 - **A mined transaction:** paste its hash in the Debug bar and press **Debug**,
   or pick it from *Recent transactions on this node*.
 - **The newest action:** leave the Debug bar empty and press **Debug**.
@@ -35,9 +36,9 @@ Every transaction or call you debug is saved in the project:
 
 `<network>` is the profile slug (`local`, `mainnet-21000000`); a local chain adds a short session tag, so two recordings never overwrite each other even when Anvil repeats a hash after a restart. An existing file is never clobbered: a collision gets a numbered suffix. A trace records the network it was made on, reopens with that chain's Sourcify cache, and says so in the status line when the network that runs now is a different one. `compare` accepts a saved file name, or a bare transaction hash when exactly one recording matches it.
 
-The status line names the file after each recording. The file holds the node's opcode trace and the code at each address it entered, so it reopens later without the node, after a restart, or after the chain was reset. Source lines are read again from the workspace, so edit nothing between recording and review if you want the lines to match.
+The status line names the file after each recording. The file holds the node's opcode trace and the code at each address it entered, so it reopens later without the node, after a restart, or after the chain was reset. New traces carry an artifact provenance stamp when one can be established. Workspace source mapping requires a matching compiler-input snapshot and stamp; when provenance is missing or has changed, including older traces without a compatible stamp, inspect the recorded opcodes instead. Builds without one unambiguous build-info unit or with unresolved library placeholders may lack source mapping even when compilation succeeds. The stamp is metadata, not authentication of the trace file.
 
-The Debugger start screen lists them under **Saved traces**, newest first, with **Show in folder** and **Delete**. `.chasm/` is ignored by git. A `contracts.attach` ABI is used to name a frame on the network the trace came from; on another network it is used only when the code the frame ran matches the contract's own runtime.
+The Debugger start screen lists them under **Saved traces**, newest first, with **Show in folder** and **Delete**. `.chasm/` is ignored by git. A `contracts.attach` ABI is used only when the document and target artifact identities still match; on another network the code the frame ran must also match the contract's runtime. When any bound address cannot be trusted, name-based ABI fallback is disabled for the trace, so other frames can lose decoded names too.
 
 The **offline engine** (*Captures and Foundry tests*) understands Ethereum mainnet only. On another chain use the native trace, or export a capture and inspect it here with that limitation in mind.
 
@@ -46,6 +47,11 @@ The offline engine (*Captures and Foundry tests*) saves a paused replay with **S
 The source pane matches running code against workspace builds, added Foundry builds and available Sourcify programs. If there is no matching program or source location for a recorded step, inspect the opcodes instead.
 
 ## Transactions from a forked chain
+
+**Temporarily unavailable:** the separate Anvil replay-node path is disabled until
+endpoint ownership can be guaranteed throughout each request. The historical flow below
+describes its intended behavior, not a currently available feature. Offline capture
+replay in the Rust debugger is a separate path.
 
 With the project forked (Workspace > Compiler and libraries > Network), paste a hash from the real chain.
 
@@ -108,7 +114,7 @@ trace ends there.
 - Drag the bars between Source, Opcodes and State, and above the Console, to resize them. With a bar focused, the arrow keys move it in 20 px steps.
 - **Panes** in the second toolbar row hides or shows Opcodes, State and Console.
 - **Compact** uses smaller rows and fonts for small windows.
-- **Float** and **Dock** on the Opcodes, State and Console headers move a pane out of the view: into its own window, or into a dock zone next to the source. It then moves, stacks and maximizes like any other pane, and the place is saved with the layout. Hiding it (or Panels > Reset layout) puts it back in the view.
+- **Float** and **Dock** on the Opcodes, State and Console headers move a pane out of the view: into its own window, or into a dock zone next to the source. It then moves, stacks and maximizes like any other pane, and the place is saved with the layout. Closing a floating panel window returns it to the previous dock; **Hide panel** hides it instead. Use Panels or Reset layout to show it again. Native window minimize is a separate OS action.
 - **Panels > Trace debugger layout (sevm)** arranges them like the sevm TUI: opcodes left, source in the middle, machine state right, console below.
 
 ## Console
@@ -230,11 +236,35 @@ The node's recorded-trace debugger remains separate and read-only: its backward 
 is not presented as REVM reverse execution. GUI and terminal debugger sessions are also
 separate sessions, even when both use the same native backend. Python `.py` drivers still
 need an interpreter and are not supported as native MCP targets. The native debugger is
-not yet proven 1:1 in every edge case: in particular, reset without a re-runnable script
-does not promise a fresh chain, transaction failure details can differ, terminal detach
-may wait for a running command, and SVG exports are semantically rather than byte-for-byte
-compared. Offline/fork/replay capability depends on the supported network, hardfork and
-available state/witness; a synthetic replay is not evidence of historical-chain fidelity.
+not yet proven 1:1 in every edge case. In the native CLI, local/Foundry reset is rejected
+when a fresh chain cannot be reconstructed safely; it does not replay on the old state.
+A fork execution failure invalidates its session and requires a restart or a new session;
+the GUI discards stale snapshots on `session_invalid`. A finished native Foundry status
+reports transaction success separately from the runner's `ok`; this extends the older
+Python worker's status shape. Native clients can opt into `chasm-execution/1` to receive
+terminal success, revert or halt with a known halt/out-of-gas reason. This comes from the
+terminal REVM result, not the last observed internal revert. Older workers and clients
+can lack this detail; in that case a failure is not guessed to be a revert or out-of-gas.
+Native built-in `vm.setEnv` writes are scoped to the debugger session;
+keys not written there still read the process environment dynamically, rather than from
+an isolated snapshot. Between Foundry tests the runner reconstructs the built-in cheat
+handler and starts a new overlay; handlers and command executors that cannot be reset
+are rejected for the new test. A synthetic two-test fixture checks prank, label, RNG,
+environment overlay and storage isolation; this is not proof that arbitrary external
+host effects can be rolled back. A synthetic offline GUI test checks the projected Slint
+outcome labels for revert, invalid opcode, out-of-gas and a caught internal revert; it is
+not a pixel-level check or a GUI-to-Anvil lifecycle test. Terminal detach can wait for a
+running command, and SVG exports are compared
+semantically rather than byte-for-byte. Offline/fork/replay capability depends on the
+supported network, hardfork and available state/witness; a synthetic replay is not evidence
+of historical-chain fidelity. Metadata RPC responses are limited to 8 MiB.
+
+Cancelling is not the same as detaching: detach can run a paused execution to completion.
+Cleanup failures are reported as unconfirmed rather than as successful termination; Windows
+worker job assignment still occurs after spawn. The old `tests/live/run.py` and
+`profile_lifecycle.py` GUI runners are disabled until isolated endpoint and process ownership
+can be proven end-to-end. Synthetic tests and staged-bundle checks are not a real system
+installation or a full GUI-plus-Anvil lifecycle test.
 
 In the offline/Foundry view the stepping keys match the terminal TUI: `F5` continue,
 `F6` finish, `F7` step line, `F8` next line, `F9` breakpoint here and `F10` step
