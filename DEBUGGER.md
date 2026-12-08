@@ -114,7 +114,10 @@ trace ends there.
 - Drag the bars between Source, Opcodes and State, and above the Console, to resize them. With a bar focused, the arrow keys move it in 20 px steps.
 - **Panes** in the second toolbar row hides or shows Opcodes, State and Console.
 - **Compact** uses smaller rows and fonts for small windows.
-- **Float** and **Dock** on the Opcodes, State and Console headers move a pane out of the view: into its own window, or into a dock zone next to the source. It then moves, stacks and maximizes like any other pane, and the place is saved with the layout. Closing a floating panel window returns it to the previous dock; **Hide panel** hides it instead. Use Panels or Reset layout to show it again. Native window minimize is a separate OS action.
+- **Float** and **Dock** on the Opcodes, State and Console headers move a pane out of the view: into its own window, or into a dock zone next to the source. It then moves, stacks and maximizes like any other pane, and the place is saved with the layout. Closing a floating panel window returns it to the previous dock; **Hide panel** hides it instead. If a pending operation blocks docking, the floating panel remains open and a notice explains why. Use Panels or Reset layout to show a hidden panel again. Native window minimize is a separate OS action.
+- Splitters expose an accessible slider name and value and support arrow keys along their resizing axis. Blocked splitters ignore pointer, keyboard and accessibility actions. Slint's native tooltip is hover-triggered; keyboard-focus tooltip visibility and screen-reader behavior have not yet been verified in a native Windows session. An ignored Windows UI Automation fixture is available to check the production controls in a contained test child, but the native UIA fixture has not been run. It requires explicit opt-in and a dedicated interactive test session, not the user's active desktop. Compiling it does not establish that Windows UIA or a screen reader exposed the controls correctly. The separate synthetic accessibility metadata test `accessible_panel_controls_expose_state_and_guard_actions` requires `SLINT_EMIT_DEBUG_INFO=1` at build time and a rebuilt test binary; setting it only when running the test does not supply Slint element metadata. Neither fixture's result was verified for this documentation update.
+
+  In a **dedicated interactive Windows test session**, from the Chasm directory, set `CHASM_UIA_ISOLATED_SESSION=I_ACCEPT_NATIVE_UI_WINDOW` for the test process and run `powershell -NoProfile -ExecutionPolicy Bypass -File ../.review-scripts/cargo-limited.ps1 test --features staging --bin chasm-desktop-stage native_uia_in_contained_child --offline -j 8 -- --ignored`. This checks the fixture's UIA subtree; it does not test a screen reader, native keyboard navigation, minimize/restore, or application flows. Use the appropriate wrapper path if your checkout is elsewhere.
 - **Panels > Trace debugger layout (sevm)** arranges them like the sevm TUI: opcodes left, source in the middle, machine state right, console below.
 
 ## Console
@@ -237,9 +240,18 @@ is not presented as REVM reverse execution. GUI and terminal debugger sessions a
 separate sessions, even when both use the same native backend. Python `.py` drivers still
 need an interpreter and are not supported as native MCP targets. The native debugger is
 not yet proven 1:1 in every edge case. In the native CLI, local/Foundry reset is rejected
-when a fresh chain cannot be reconstructed safely; it does not replay on the old state.
-A fork execution failure invalidates its session and requires a restart or a new session;
-the GUI discards stale snapshots on `session_invalid`. A finished native Foundry status
+when a fresh chain cannot be reconstructed safely; an active transaction or a finished
+run outside the Foundry driver boundary cannot reset into its old state. Replay reset
+is disabled, not a way to reconstruct a prior fork run. The separate Anvil replay-node
+path stays disabled (fail-closed) until endpoint ownership is established; the broker
+prototype was rolled back, not shipped as an ownership guarantee. Offline capture
+replay is distinct and depends on a usable witness. An internal, experimental fork RPC
+callback accepts only read-only methods and checks a deadline after the call returns;
+it cannot interrupt a blocked callback. It holds the witness lock across remote reads,
+rejects callback reentry, and fails closed if another thread cannot acquire that lock.
+This path has not been verified end-to-end. A fork execution failure invalidates its session and
+requires a restart or a new session; the GUI discards stale snapshots on
+`session_invalid`. A finished native Foundry status
 reports transaction success separately from the runner's `ok`; this extends the older
 Python worker's status shape. Native clients can opt into `chasm-execution/1` to receive
 terminal success, revert or halt with a known halt/out-of-gas reason. This comes from the
@@ -249,19 +261,49 @@ Native built-in `vm.setEnv` writes are scoped to the debugger session;
 keys not written there still read the process environment dynamically, rather than from
 an isolated snapshot. Between Foundry tests the runner reconstructs the built-in cheat
 handler and starts a new overlay; handlers and command executors that cannot be reset
-are rejected for the new test. A synthetic two-test fixture checks prank, label, RNG,
+are rejected for the new test. A synthetic two-test fixture asserts prank, label, RNG,
 environment overlay and storage isolation; this is not proof that arbitrary external
-host effects can be rolled back. A synthetic offline GUI test checks the projected Slint
+host effects can be rolled back. A synthetic offline GUI fixture asserts projected Slint
 outcome labels for revert, invalid opcode, out-of-gas and a caught internal revert; it is
 not a pixel-level check or a GUI-to-Anvil lifecycle test. Terminal detach can wait for a
-running command, and SVG exports are compared
-semantically rather than byte-for-byte. Offline/fork/replay capability depends on the
+running command, and SVG exports
+are compared semantically rather than byte-for-byte. Offline/fork/replay capability depends on the
 supported network, hardfork and available state/witness; a synthetic replay is not evidence
 of historical-chain fidelity. Metadata RPC responses are limited to 8 MiB.
 
 Cancelling is not the same as detaching: detach can run a paused execution to completion.
-Cleanup failures are reported as unconfirmed rather than as successful termination; Windows
-worker job assignment still occurs after spawn. The old `tests/live/run.py` and
+Cancelling an active Foundry build waits for worker cleanup with an asynchronous timeout,
+not a hard wall-clock bound: synchronous session or controller mutex waits cannot be
+preempted by that timeout. A timeout reports cleanup as unconfirmed, not successful.
+Foundry exposes separate `Running`, `Returned`, `Clean` and `Unconfirmed` worker cleanup
+statuses. It makes bounded attempts to terminate/reap Forge (and terminate its Windows
+Job). Forge's cleanup owner is created immediately after spawn, before Job assignment
+or output collection. A panic caught in those build stages triggers cleanup. If cleanup
+fails or itself panics, the controller retains the child, Job, temporary directory and
+worker runtime for an explicit retry. An uncaught panic outside these boundaries can
+still leave cleanup unconfirmed. On Windows, Forge is still spawned before Job assignment,
+leaving a window in which descendants may escape containment; even a later child exit
+does not prove they stopped. After
+an ordinary close with unconfirmed cleanup, the UI stays open; on a subsequent normal
+close it retries only when `cleanup_retry_available` returns `Some(true)`. If the UI
+fails instead, the app keeps monitoring and requests one retry only after the native
+error dialog returns a successful acknowledgement for that prompt. Without a pending
+retryable owner it continues monitoring, and manual intervention may be needed. Status
+alone does not prove every descendant stopped, and dropping the desktop runtime has
+no global deadline.
+The separate debugger gateway waits for its worker child to exit and for its Windows Job
+or Unix process group to become empty; inspection failures and timeouts are reported as
+unconfirmed. On Windows, the bundled Rust worker starts suspended without inherited handles,
+is assigned to a Job before resume, and uses a private named pipe. The desktop and worker
+check their expected peer PIDs before exchanging JSONL. A same-user process may still
+prevent startup; the parent PID supplied by Chasm is not standalone authentication for
+other launchers. Build or install the desktop and bundled worker together: older workers
+lack the Windows pipe entry point. Explicit legacy Python selection on Windows still assigns
+its Job after spawn. On Unix, an empty process group does not prove escaped descendants are gone.
+The engine's bounded shutdown request retains its worker handle on timeout; it does not
+forcibly stop a blocked host call, and dropping the engine can still wait for it. Gateway
+session disposal uses one deadline for waiting and terminating its worker, but the whole
+desktop shutdown has multiple stages and no single end-to-end deadline. The old `tests/live/run.py` and
 `profile_lifecycle.py` GUI runners are disabled until isolated endpoint and process ownership
 can be proven end-to-end. Synthetic tests and staged-bundle checks are not a real system
 installation or a full GUI-plus-Anvil lifecycle test.

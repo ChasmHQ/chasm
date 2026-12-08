@@ -182,6 +182,7 @@ fn foundry_tests_execute_in_order_with_isolated_vm_and_chain_state() {
     session.set_cheats(Box::new(EngineCheats::new()));
     let mut driver = TestsDriver::new(project, targets);
     driver.start(&mut session).unwrap();
+    assert_eq!(session.test_generation(), 1);
     let finished = Arc::new(Mutex::new(Vec::new()));
     session.set_driver(Box::new(RecordingDriver { inner: driver, finished: finished.clone() }));
     let mut completed = false;
@@ -193,6 +194,7 @@ fn foundry_tests_execute_in_order_with_isolated_vm_and_chain_state() {
     }
     assert!(completed, "synthetic Foundry run did not finish");
     assert!(session.exit_error.is_none(), "{:?}", session.exit_error);
+    assert_eq!(session.test_generation(), 2);
     let transactions = finished.lock().unwrap();
     assert_eq!(transactions.len(), 4, "deploy, first test, deploy, second test");
     assert!(transactions.iter().all(|result| result.success));
@@ -253,6 +255,7 @@ fn foundry_setup_runs_for_each_isolated_test_and_preserves_breakpoints() {
     let breakpoint = session.breakpoints.add_pc(second_pc, false, None);
     let mut driver = TestsDriver::new(project, targets);
     driver.start(&mut session).unwrap();
+    assert_eq!(session.test_generation(), 1);
     let finished = Arc::new(Mutex::new(Vec::new()));
     session.set_driver(Box::new(RecordingDriver { inner: driver, finished: finished.clone() }));
     let mut hits = 0;
@@ -263,6 +266,9 @@ fn foundry_setup_runs_for_each_isolated_test_and_preserves_breakpoints() {
                 if snapshot.hit_breakpoints.contains(&breakpoint) {
                     assert_eq!(snapshot.pc, second_pc);
                     assert_eq!(snapshot.calldata, selector("testSecond()").to_vec());
+                    assert_eq!(session.reset_test_chain(chain_accounts()).unwrap_err(), "cannot reset the chain while a transaction is paused");
+                    assert_eq!(session.test_generation(), 2);
+                    assert!(session.breakpoints.breakpoints().contains_key(&breakpoint));
                     hits += 1;
                 }
             }
@@ -272,6 +278,7 @@ fn foundry_setup_runs_for_each_isolated_test_and_preserves_breakpoints() {
     assert!(completed, "synthetic Foundry run did not finish");
     assert_eq!(hits, 1, "second test breakpoint should survive the chain reset");
     assert!(session.exit_error.is_none(), "{:?}", session.exit_error);
+    assert_eq!(session.test_generation(), 2);
     let transactions = finished.lock().unwrap();
     assert_eq!(transactions.len(), 6, "deploy, setUp, test for each target");
     assert!(transactions.iter().all(|result| result.success));

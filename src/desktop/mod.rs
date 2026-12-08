@@ -11,6 +11,8 @@ mod layout;
 mod panels;
 #[cfg(test)]
 mod panel_interaction_tests;
+#[cfg(all(test, windows))]
+mod native_uia_fixture_tests;
 mod owned_node;
 mod cases;
 mod chain_read;
@@ -114,28 +116,69 @@ impl Services {
         // Release port 8545 first: the remaining steps can wait several
         // seconds, and a user who force-closes then must not orphan the node.
         let cleanup = self.anvil.stop();
-        self.manager.shutdown().await;
+        let debugger_cleanup = self.manager.shutdown().await;
         if let Some(shutdown) = self.gateway_shutdown.take() {
             let _ = shutdown.send(());
         }
-        let gateway = match tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.gateway).await {
-            Ok(result) => result.map_err(|error| anyhow::anyhow!("Debugger server shutdown failed: {error}")),
-            Err(_) => {
-                self.gateway.abort();
-                let _ = (&mut self.gateway).await;
-                Ok(())
-            }
-        };
-        match (cleanup, gateway) {
-            (Err(cleanup), Err(gateway)) => Err(anyhow::anyhow!("Anvil cleanup unconfirmed: {cleanup:#}; {gateway:#}")),
-            (Err(cleanup), Ok(())) => Err(cleanup),
-            (Ok(()), result) => result,
+        let gateway = stop_gateway(&mut self.gateway, std::time::Duration::from_secs(5)).await;
+        let mut errors = Vec::new();
+        if let Err(error) = cleanup {
+            errors.push(format!("Anvil cleanup unconfirmed: {error:#}"));
+        }
+        if let Err(error) = debugger_cleanup {
+            errors.push(format!("Debugger cleanup unconfirmed ({}): {}", error.code, error.message));
+        }
+        if let Err(error) = gateway {
+            errors.push(format!("Debugger server cleanup unconfirmed: {error:#}"));
+        }
+        if errors.is_empty() { Ok(()) } else { Err(anyhow::anyhow!(errors.join("; "))) }
+    }
+}
+
+async fn stop_gateway(gateway: &mut tokio::task::JoinHandle<()>, limit: std::time::Duration) -> anyhow::Result<()> {
+    match tokio::time::timeout(limit, &mut *gateway).await {
+        Ok(result) => result.map_err(|error| anyhow::anyhow!("Debugger server shutdown failed: {error}")),
+        Err(_) => {
+            gateway.abort();
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), &mut *gateway).await;
+            Err(anyhow::anyhow!("Graceful debugger server shutdown timed out; abort completion {}.",
+                if stopped.is_ok() { "observed" } else { "unconfirmed" }))
         }
     }
 }
 
 pub fn show_startup_error(message: &str) {
     platform::show_error("Chasm", message);
+}
+
+const MAX_RAW_MACRO_REPORT_BYTES: usize = 256 * 1024;
+
+pub(crate) fn convert_macro_report_bytes(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes.len() > MAX_RAW_MACRO_REPORT_BYTES {
+        return Err("Raw Macro report exceeds the 256 KiB limit.");
+    }
+    let raw = serde_json::from_slice(bytes).map_err(|_| "Raw Macro report is not valid JSON.")?;
+    let selected = macro_runner::convert_raw_bundle_projection(&raw)
+        .map_err(|_| "Raw Macro bundle report has an invalid or unsupported schema.")?;
+    serde_json::to_string(&selected).map_err(|_| "Raw Macro report could not be encoded.")
+}
+
+pub(crate) fn convert_macro_report_file(path: &std::path::Path) -> Result<String, &'static str> {
+    use std::io::Read;
+
+    if path == std::path::Path::new("-") {
+        return Err("Select a regular input file; stdin is not supported.");
+    }
+    let file = network::regular_open(path).map_err(|_| "Raw Macro report file could not be opened.")?;
+    let metadata = file.metadata().map_err(|_| "Raw Macro report file could not be opened.")?;
+    if metadata.len() > MAX_RAW_MACRO_REPORT_BYTES as u64 {
+        return Err("Raw Macro report exceeds the 256 KiB limit.");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RAW_MACRO_REPORT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Raw Macro report file could not be read.")?;
+    convert_macro_report_bytes(&bytes)
 }
 
 pub fn launch(cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
@@ -219,21 +262,79 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
         let control_timer = native_control::wire(&ui, &state, &control_hub, &control_host, control_runtime.handle().clone());
         native_investigation::wire(&ui, &state, &investigation, control_runtime.handle().clone());
         panels::bind(&ui, &state, runtime.handle().clone(), investigation.clone());
-        let ui_result = ui.show().and_then(|_| slint::run_event_loop_until_quit());
+        let foundry = native_foundry::FoundryController::for_session(&state, runtime.handle().clone());
+        let mut retry_foundry_cleanup = false;
+        let ui_result = loop {
+            let result = ui.show().and_then(|_| slint::run_event_loop_until_quit());
+            if result.is_ok() && retry_foundry_cleanup {
+                if matches!(foundry.cleanup_retry_available(), Ok(Some(true))) {
+                    let _ = runtime.block_on(foundry.retry_cleanup());
+                }
+            }
+            match runtime.block_on(foundry.cancel_and_wait()) {
+                Ok(()) => break result,
+                Err(error) if result.is_ok() => {
+                    retry_foundry_cleanup = true;
+                    let retry_available = matches!(foundry.cleanup_retry_available(), Ok(Some(true)));
+                    let mut state = state.lock().unwrap();
+                    restore_after_foundry_stop_failure(&mut state, &error, retry_available);
+                    render(&ui, &state);
+                }
+                Err(error) => {
+                    show_startup_error(&format!("The UI failed and Foundry cleanup is unconfirmed: {error} The process and its cleanup handles will remain owned; closing may require intervention."));
+                    // Keep ownership if the UI cannot offer an explicit retry.
+                    let mut reported_no_retry = false;
+                    loop {
+                        match foundry.cleanup_status() {
+                            Ok(native_foundry::FoundryCleanupStatus::Clean | native_foundry::FoundryCleanupStatus::Returned) => {
+                                if runtime.block_on(foundry.cancel_and_wait()).is_ok() { break; }
+                            }
+                            Ok(native_foundry::FoundryCleanupStatus::Unconfirmed(reason)) => {
+                                match foundry.cleanup_retry_available() {
+                                    Ok(Some(true)) => {
+                                        let message = format!("Foundry cleanup is still unconfirmed: {reason} Select OK to request one cleanup retry. The process and its handles remain owned while cleanup is pending.");
+                                        if platform::error_message("Chasm", &message).is_ok() {
+                                            if let Err(error) = runtime.block_on(foundry.retry_cleanup()) {
+                                                eprintln!("Foundry cleanup retry did not confirm termination: {error}");
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(false)) if !reported_no_retry => {
+                                        show_startup_error("Foundry cleanup is unconfirmed and no retained process is available to retry. The application will keep monitoring; manual intervention may be required.");
+                                        reported_no_retry = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    break result;
+                }
+            }
+        };
         control_timer.stop();
         panels::shutdown();
         native_macro::shutdown(&state);
-        let foundry = native_foundry::FoundryController::for_session(&state, runtime.handle().clone());
-        let foundry_stop = runtime.block_on(foundry.cancel_and_wait());
         foundry.shutdown();
         control_hub.unbind();
         investigation.bind_source(None);
         let generation=ui.global::<InvestigationData>().get_binding_generation().wrapping_add(1);
         ui.global::<InvestigationData>().set_binding_generation(generation);
         // Dump before shutdown; a switch may already have saved or archived this profile.
+        let mut close_save_error = None;
         if services.is_some() {
-            let held = state.lock().unwrap().profile_state_held;
-            if !held {
+            let (held, active) = {
+                let state = state.lock().unwrap();
+                (state.profile_state_held, state.active)
+            };
+            if held && active {
+                match runtime.block_on(network::save_held_candidate(&state)) {
+                    Ok(path) => eprintln!("Chasm: the held network's latest state was saved as a candidate at {} and will not be restored automatically.", path.display()),
+                    Err(error) => close_save_error = Some(format!("The held network's latest state could not be saved as a candidate: {error}")),
+                }
+            } else if !held {
                 if let Err(error) = runtime.block_on(network::save_running_profile(&state)) {
                     eprintln!("Chasm: this network's state was not saved on close: {error}");
                 }
@@ -255,11 +356,11 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
         };
         // Runtime drop also joins blocking compiler jobs before the next project boots.
         drop(runtime);
-        ui_result?;
-        if let Err(error) = foundry_stop {
-            show_startup_error(&format!("Could not stop the Foundry build: {error}"));
+        if let Some(error) = close_save_error {
+            show_startup_error(&error);
             return Err(anyhow::Error::msg(error));
         }
+        ui_result?;
         if let Err(error) = stopped {
             show_startup_error(&format!("Could not close the previous project: {error:#}"));
             return Err(error);
@@ -274,6 +375,20 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
     }
     ui.hide()?;
     Ok(())
+}
+
+fn restore_after_foundry_stop_failure(state: &mut DesktopState, error: &str, retry_available: bool) {
+    state.active = true;
+    state.workspace_busy = false;
+    state.next_workspace = None;
+    state.profile_state_saved = false;
+    let action = if retry_available {
+        "Close again to retry cleanup."
+    } else {
+        "Cleanup cannot be retried now; wait or seek manual assistance."
+    };
+    state.notice = format!("Could not confirm that the Foundry worker stopped: {error} The project remains open. {action}");
+    state.status_left = "Foundry cleanup unconfirmed".into();
 }
 
 fn clear_session_inputs(ui: &MainWindow) {
@@ -316,9 +431,6 @@ async fn recover_startup<T>(future: impl std::future::Future<Output = anyhow::Re
 }
 
 fn checkpoint_restore_incomplete(restored: usize, deployments: usize, tabs: usize, rebound: usize, signer_restored: bool, accounts_only: bool) -> bool {
-    // A modern checkpoint stores deployment and tab names/addresses only; saving
-    // again keeps exactly those fields. Artifact provenance is guarded separately
-    // when a call starts, so it does not by itself force the checkpoint to be held.
     restored != deployments || rebound != tabs || !signer_restored || accounts_only
 }
 
@@ -330,6 +442,7 @@ fn checkpoint_restore_incomplete(restored: usize, deployments: usize, tabs: usiz
 /// never deleted automatically. A notice already set (a failed switch) is
 /// kept; these notes go to the log then.
 async fn apply_saved_state(state: &mut DesktopState, root: &std::path::Path) {
+    state.checkpoint_revision = network::CheckpointRevision::Unknown;
     let Some(identity) = state.network_identity.clone() else { return };
     let fresh_label = if state.network.is_local() {
         "Fresh local chain".to_string()
@@ -344,13 +457,14 @@ async fn apply_saved_state(state: &mut DesktopState, root: &std::path::Path) {
         state.push_log(text);
     };
     match network::load_profile_state(root, &state.network.profile_id, &identity, is_fork) {
-        network::LoadOutcome::None => {}
+        network::LoadOutcome::None => state.checkpoint_revision = network::CheckpointRevision::Missing,
         network::LoadOutcome::Deferred { reason } => {
             state.profile_state_held = true;
             note(state, reason);
         }
         network::LoadOutcome::Rejected { reason } => note(state, reason),
         network::LoadOutcome::Restored { saved, moved_blocks } => {
+            state.checkpoint_revision = saved.revision.clone();
             let chain_changed = saved.identity.execution_chain_id != identity.execution_chain_id;
             let accounts_only = moved_blocks || chain_changed;
             let result = if moved_blocks {
@@ -390,17 +504,30 @@ async fn apply_saved_state(state: &mut DesktopState, root: &std::path::Path) {
             // signer choice. Impersonation needs no node call here: each
             // send starts and stops it itself.
             let mut restored = 0;
-            for (name, address) in &saved.deployments {
-                if state.restore_deployment(name.clone(), address.clone()) {
-                    restored += 1;
-                }
-            }
             let mut rebound = 0;
-            for (contract, address) in &saved.tabs {
-                let Some(index) = state.deployments.iter().position(|item| item.name == *contract && item.address.eq_ignore_ascii_case(address)) else { continue };
-                let Some(id) = state.deployment_id(index) else { continue };
-                if state.select_deployment_by_id(&id) {
-                    rebound += 1;
+            if let Some(bindings) = &saved.artifact_bindings {
+                for binding in &bindings.deployments {
+                    if state.restore_artifact_deployment(binding) {
+                        restored += 1;
+                    }
+                }
+                for binding in &bindings.tabs {
+                    if state.restore_artifact_tab(binding) {
+                        rebound += 1;
+                    }
+                }
+            } else {
+                for (name, address) in &saved.deployments {
+                    if state.restore_deployment(name.clone(), address.clone()) {
+                        restored += 1;
+                    }
+                }
+                for (contract, address) in &saved.tabs {
+                    let Some(index) = state.deployments.iter().position(|item| item.name == *contract && item.address.eq_ignore_ascii_case(address)) else { continue };
+                    let Some(id) = state.deployment_id(index) else { continue };
+                    if state.select_deployment_by_id(&id) {
+                        rebound += 1;
+                    }
                 }
             }
             match &saved.signer {
@@ -413,10 +540,10 @@ async fn apply_saved_state(state: &mut DesktopState, root: &std::path::Path) {
             if !notice_before.is_empty() {
                 state.notice = notice_before;
             }
-            if saved.legacy_format || checkpoint_restore_incomplete(restored, saved.deployments.len(), saved.tabs.len(), rebound, signer_restored, accounts_only) {
+            if saved.artifact_bindings.is_none() || checkpoint_restore_incomplete(restored, saved.deployments.len(), saved.tabs.len(), rebound, signer_restored, accounts_only) {
                 state.profile_state_held = true;
-                let message = if saved.legacy_format {
-                    "The legacy checkpoint is held unchanged until lossless migration is available; later session changes will not be saved to it."
+                let message = if saved.artifact_bindings.is_none() {
+                    "The checkpoint has no artifact provenance and is held unchanged until lossless migration is available; later session changes will not be saved to it."
                 } else {
                     "The saved session could not be fully restored. Its files are held and will not be overwritten; a checkpoint saved later in this session may not be."
                 };
@@ -2277,6 +2404,30 @@ fn keep_rows<T: Clone + PartialEq + 'static>(shown: ModelRc<T>, next: ModelRc<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_graceful_timeout_is_not_reported_as_success() {
+        let mut stopped = tokio::spawn(async {});
+        assert!(stop_gateway(&mut stopped, std::time::Duration::from_secs(1)).await.is_ok());
+        let mut stuck = tokio::spawn(std::future::pending());
+        let error = stop_gateway(&mut stuck, std::time::Duration::from_millis(10)).await.unwrap_err();
+        assert!(error.to_string().contains("shutdown timed out"));
+    }
+
+    #[test]
+    fn failed_foundry_stop_restores_workspace_without_switching() {
+        let mut state = DesktopState::new(std::path::PathBuf::new(), 1.0);
+        state.active = false;
+        state.workspace_busy = true;
+        state.next_workspace = Some(std::path::PathBuf::from("other-workspace"));
+        state.profile_state_saved = true;
+        restore_after_foundry_stop_failure(&mut state, "synthetic timeout", true);
+        assert!(state.active);
+        assert!(!state.workspace_busy);
+        assert!(state.next_workspace.is_none());
+        assert!(!state.profile_state_saved);
+        assert!(state.notice.contains("synthetic timeout"));
+    }
 
     #[test]
     fn incomplete_checkpoint_metadata_requires_a_hold() {

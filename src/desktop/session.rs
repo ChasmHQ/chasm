@@ -306,6 +306,8 @@ pub struct DesktopState {
     /// The identity pinned at boot: profile, source chain, fork block and
     /// what the node reports as its chain id.
     pub network_identity: Option<super::network::NetworkIdentity>,
+    /// The exact checkpoint seen at boot; Unknown cannot authorize a publish.
+    pub checkpoint_revision: super::network::CheckpointRevision,
     /// Boot could neither restore nor archive this checkpoint. Do not overwrite it on close or switch.
     pub profile_state_held: bool,
     /// Set once a switch has saved this session's state: the close that
@@ -485,6 +487,7 @@ impl DesktopState {
             fork_chain_id: None,
             fork_optimism: false,
             network_identity: None,
+            checkpoint_revision: super::network::CheckpointRevision::Unknown,
             profile_state_held: false,
             profile_state_saved: false,
             menu_open: -1,
@@ -1450,6 +1453,84 @@ impl DesktopState {
         self.deployment_epochs.insert((name.clone(), address.to_lowercase()), self.network_epoch);
         self.deployments.push(Deployment { name, address });
         true
+    }
+
+    pub fn restore_artifact_deployment(&mut self, binding: &super::network::ArtifactBinding) -> bool {
+        let Some(id) = binding.artifact_id.as_ref().filter(|id| id.is_valid()) else { return false };
+        if binding.address.parse::<ethers::types::Address>().is_err()
+            || self.artifact_block_reason(Some(&binding.name)).is_some()
+            || unique_contract(&self.contracts, &binding.name).and_then(|item| item.artifact_id.as_ref()) != Some(id) {
+            return false;
+        }
+        if !self.restore_deployment(binding.name.clone(), binding.address.clone()) { return false; }
+        self.deployment_artifacts.insert((binding.name.clone(), binding.address.to_lowercase(), self.network_epoch), id.clone());
+        true
+    }
+
+    pub fn restore_artifact_tab(&mut self, binding: &super::network::ArtifactBinding) -> bool {
+        let Some(artifact_id) = binding.artifact_id.as_ref().filter(|id| id.is_valid()) else { return false };
+        let Some(tab_id) = binding.tab_id.as_deref().filter(|id| !id.is_empty()) else { return false };
+        if binding.address.parse::<ethers::types::Address>().is_err()
+            || self.documents.iter().any(|doc| doc.id == tab_id)
+            || self.artifact_block_reason(Some(&binding.name)).is_some()
+            || unique_contract(&self.contracts, &binding.name).and_then(|item| item.artifact_id.as_ref()) != Some(artifact_id) {
+            return false;
+        }
+        let deployment_id = match binding.tab_source {
+            Some(super::network::TabSource::Deployment) => {
+                let matches: Vec<_> = self.deployments.iter().enumerate().filter(|(_, deployment)| {
+                    deployment.name == binding.name && deployment.address.eq_ignore_ascii_case(&binding.address)
+                        && self.deployment_epoch(deployment) == self.network_epoch
+                        && self.deployment_artifacts.get(&(deployment.name.clone(), deployment.address.to_lowercase(), self.network_epoch)) == Some(artifact_id)
+                }).collect();
+                let [(index, _)] = matches.as_slice() else { return false };
+                self.deployment_id(*index)
+            }
+            Some(super::network::TabSource::Attachment) => None,
+            None => return false,
+        };
+        if binding.tab_source == Some(super::network::TabSource::Deployment) && deployment_id.is_none() {
+            return false;
+        }
+        let title = self.next_contract_title(&binding.name);
+        let mut doc = Document::new(title, String::new(), 0);
+        doc.id = tab_id.to_string();
+        doc.contract_name = Some(binding.name.clone());
+        doc.artifact_id = Some(artifact_id.clone());
+        doc.contract_view.target = Some(super::contract_state::Target {
+            artifact_id: Some(artifact_id.clone()), contract: binding.name.clone(),
+            address: binding.address.clone(), deployment_id, network_epoch: self.network_epoch,
+        });
+        self.documents.push(doc);
+        self.select_document(self.documents.len() as i32 - 1);
+        true
+    }
+
+    pub fn current_artifact_bindings(&self) -> super::network::SavedArtifactBindings {
+        let deployments = self.deployments.iter()
+            .filter(|deployment| self.deployment_epoch(deployment) == self.network_epoch)
+            .map(|deployment| {
+                let (name, address) = deployment_key(deployment);
+                super::network::ArtifactBinding {
+                    name, address: deployment.address.clone(),
+                    artifact_id: self.deployment_artifacts.get(&(deployment.name.clone(), address, self.network_epoch)).cloned(),
+                    tab_id: None, tab_source: None,
+                }
+            }).collect();
+        let tabs = self.documents.iter().filter_map(|doc| {
+            let target = doc.contract_view.target.as_ref().filter(|target| target.network_epoch == self.network_epoch)?;
+            Some(super::network::ArtifactBinding {
+                name: target.contract.clone(), address: target.address.clone(),
+                artifact_id: if doc.artifact_id == target.artifact_id { target.artifact_id.clone() } else { None },
+                tab_id: Some(doc.id.clone()),
+                tab_source: Some(if target.deployment_id.is_some() {
+                    super::network::TabSource::Deployment
+                } else {
+                    super::network::TabSource::Attachment
+                }),
+            })
+        }).collect();
+        super::network::SavedArtifactBindings { deployments, tabs }
     }
 
     /// Deployments of the current network context, as timeline keys.
@@ -3291,6 +3372,38 @@ mod tests {
             })
             .collect();
         state
+    }
+
+    #[test]
+    fn restored_tabs_keep_distinct_document_ids_and_explicit_sources() {
+        let mut state = state_with_contracts();
+        state.build_state = BuildState::Ready;
+        let artifact_id = super::super::contract_state::ArtifactId("ab".repeat(32));
+        state.contracts.iter_mut().find(|contract| contract.name == "Bank").unwrap().artifact_id = Some(artifact_id.clone());
+        let address = format!("0x{}", "12".repeat(20));
+        let deployment = super::super::network::ArtifactBinding {
+            name: "Bank".into(), address: address.clone(), artifact_id: Some(artifact_id.clone()), tab_id: None, tab_source: None,
+        };
+        assert!(state.restore_artifact_deployment(&deployment));
+        for (tab_id, source) in [
+            ("document-first", super::super::network::TabSource::Deployment),
+            ("document-second", super::super::network::TabSource::Deployment),
+            ("document-manual", super::super::network::TabSource::Attachment),
+        ] {
+            let tab = super::super::network::ArtifactBinding { tab_id: Some(tab_id.into()), tab_source: Some(source.clone()), ..deployment.clone() };
+            assert!(state.restore_artifact_tab(&tab));
+            assert!(!state.restore_artifact_tab(&tab));
+            let doc = state.documents.iter().find(|doc| doc.id == tab_id).unwrap();
+            let target = doc.contract_view.target.as_ref().unwrap();
+            assert_eq!(target.artifact_id, Some(artifact_id.clone()));
+            assert_eq!(target.deployment_id.is_some(), source == super::super::network::TabSource::Deployment);
+        }
+        let bindings = state.current_artifact_bindings();
+        let tab_ids: Vec<_> = bindings.tabs.iter().filter_map(|tab| tab.tab_id.as_deref())
+            .filter(|id| id.starts_with("document-")).collect();
+        assert!(tab_ids.contains(&"document-first"));
+        assert!(tab_ids.contains(&"document-second"));
+        assert!(tab_ids.contains(&"document-manual"));
     }
 
     fn deployment_state() -> DesktopState {

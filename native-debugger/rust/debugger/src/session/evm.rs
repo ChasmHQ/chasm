@@ -186,6 +186,10 @@ pub struct LiveSession {
     pub gas_opcode_order: Vec<String>,
     /// The engine is paused and waiting for a resume command.
     paused: bool,
+    /// Only the driver callback at a transaction boundary may replace a used test chain.
+    driver_transition: bool,
+    /// Set after the first transaction submission, including after a chain replacement.
+    transaction_submitted: bool,
     /// Watchpoint number -> value before a pending write, as `_pending_watches`.
     pending_watches: BTreeMap<u64, Option<U256>>,
     /// The latest pause before the policy decided on it, as `_raw_snapshot`.
@@ -244,6 +248,8 @@ impl LiveSession {
             gas_line_order: Vec::new(),
             gas_opcode_order: Vec::new(),
             paused: false,
+            driver_transition: false,
+            transaction_submitted: false,
             pending_watches: BTreeMap::new(),
             raw_snapshot: None,
             frame_codes: Vec::new(),
@@ -349,6 +355,7 @@ impl LiveSession {
     pub fn transact_as_is(&mut self, transaction: chasm_revm_core::TransactionRequest) -> Result<(), String> {
         // A rejected submission must not invalidate the current paused session.
         self.engine.transact(transaction).map_err(|error| error.to_string())?;
+        self.transaction_submitted = true;
         self.policy.raw_entry_pending = false;
         self.paused = false;
         self.armed = true;
@@ -631,7 +638,9 @@ impl LiveSession {
                     self.finished = Some(finished.clone());
                     // A driven target queues its next transaction in the same resume.
                     if let Some(mut driver) = self.driver.take() {
+                        self.driver_transition = finished.success;
                         let outcome = driver.on_finished(self, &finished);
+                        self.driver_transition = false;
                         self.driver = Some(driver);
                         match outcome {
                             Ok(true) => continue,

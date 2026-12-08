@@ -1421,9 +1421,11 @@ async fn rpc_call(client: &reqwest::Client, url: &str, method: &str, params: Val
     Ok(value["result"].clone())
 }
 
-/// Refuse replay until requests can be bound to the owned node for their whole lifetime.
+/// Integration hook: only start replay after both local RPC and the downstream debugger
+/// worker use the same owned-child capability for their entire request lifetime.
+/// The verified local transport alone cannot secure the worker handoff.
 async fn start_replay_node(_fork: ReplayFork<'_>, _block: u64) -> Result<(crate::anvil::AnvilNode, VerifiedChildRpc), String> {
-    Err("Replay node unavailable: local endpoint ownership cannot yet be guaranteed. No replay node was started.".into())
+    Err("Replay node unavailable: downstream worker handoff is not yet ownership-verified. No replay node was started.".into())
 }
 
 fn recent_targets(state: &DesktopState) -> Vec<TraceTarget> {
@@ -2034,14 +2036,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_node_fails_closed_without_proven_endpoint_ownership() {
+    async fn replay_node_fails_closed_without_downstream_worker_handoff() {
         let settings = crate::config::NetworkSettings::default();
         let fork = ReplayFork { settings: &settings, chain: None, optimism: false };
         let error = match start_replay_node(fork, 1).await {
             Ok(_) => panic!("unverified replay node was started"),
             Err(error) => error,
         };
-        assert!(error.contains("endpoint ownership"));
+        assert!(error.contains("downstream worker handoff"));
         assert!(error.contains("No replay node was started"));
     }
 

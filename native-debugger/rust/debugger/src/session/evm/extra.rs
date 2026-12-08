@@ -9,11 +9,22 @@ use crate::session::policy::StepMode;
 use super::LiveSession;
 
 impl LiveSession {
-    /// Reconstruct test-local state before starting a Foundry test.
-    pub fn reset_test_chain(&mut self, accounts: Vec<chasm_revm_core::AccountSpec>) -> Result<(), String> {
+    fn require_test_reset_boundary(&self) -> Result<(), String> {
         if self.paused {
             return Err("cannot reset the chain while a transaction is paused".to_string());
         }
+        if !self.transaction_submitted && !self.armed && self.finished.is_none() {
+            return Ok(());
+        }
+        if self.driver_transition && self.finished.is_some() {
+            return Ok(());
+        }
+        Err("cannot reset the chain outside a Foundry transaction boundary".to_string())
+    }
+
+    /// Reconstruct test-local state before starting a Foundry test.
+    pub fn reset_test_chain(&mut self, accounts: Vec<chasm_revm_core::AccountSpec>) -> Result<(), String> {
+        self.require_test_reset_boundary()?;
         let generation = self.test_generation.checked_add(1).ok_or_else(|| "test generation exhausted".to_string())?;
         let mut cheats = self.cheats.as_ref().map(|handler| handler.fresh_for_test()).transpose()?;
         let environment = crate::cheatcodes::host::SessionEnvironment::default();
@@ -27,16 +38,18 @@ impl LiveSession {
         Ok(())
     }
 
-    /// Python's `reset_chain`: a fresh chain under the same session, so each Foundry test
-    /// deploys on clean state at the same addresses. Only valid when no transaction is
-    /// parked (between tests, inside `TransactionDriver::on_finished`). Breakpoints, the
-    /// cheat and condition hooks, the driver and the provenance flag are kept. Unlike
-    /// Python's reset, the cheat handler is not recreated here; the caller must replace it
-    /// to obtain fresh cheat state.
+    /// Replace an unused chain or advance at a successful Foundry transaction boundary.
+    /// Breakpoints and hooks survive; callers needing fresh cheat state use `reset_test_chain`.
+    /// A finished frontend run is not a safe reset boundary without worker ownership proof.
     pub fn reset_chain(&mut self, accounts: Vec<chasm_revm_core::AccountSpec>) -> Result<(), String> {
-        if self.paused {
-            return Err("cannot reset the chain while a transaction is paused".to_string());
-        }
+        self.require_test_reset_boundary()?;
+        let timeout = std::time::Duration::from_secs(5);
+        let stopped = if self.driver_transition {
+            self.engine.shutdown_timeout(timeout)
+        } else {
+            self.engine.shutdown_unused_timeout(timeout)
+        };
+        stopped.map_err(|error| format!("cannot reset the chain: {error}"))?;
         self.engine = chasm_revm_core::DebugEngine::new(chasm_revm_core::ChainConfig { accounts, breakpoints: Vec::new() });
         self.diverged = false;
         self.policy.raw_entry_pending = false;
@@ -148,5 +161,46 @@ mod tests {
         session.reset_test_chain(Vec::new()).unwrap();
         assert_eq!(session.test_generation(), 2);
         assert_eq!(session.breakpoints.breakpoints().len(), 1);
+    }
+
+    #[test]
+    fn direct_host_call_cannot_bypass_the_unused_chain_boundary() {
+        use chasm_revm_core::{AccountSpec, CHEATCODE_ADDRESS, DEFAULT_CALLER, DEFAULT_TARGET, DebugEvent, TransactionRequest};
+        use revm::primitives::Bytes;
+
+        let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+        code.extend_from_slice(CHEATCODE_ADDRESS.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1, 0x00]);
+        let project = Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        let mut session = LiveSession::new(project, vec![AccountSpec::new(DEFAULT_TARGET, Bytes::from(code))], false);
+        session.engine().transact(TransactionRequest::call(DEFAULT_CALLER, DEFAULT_TARGET, Bytes::new())).unwrap();
+        assert!(matches!(session.engine().wait(std::time::Duration::from_secs(5)).unwrap(), DebugEvent::HostCall(_)));
+
+        assert_eq!(session.reset_test_chain(Vec::new()).unwrap_err(),
+            "cannot reset the chain: engine has already admitted a command or stopped");
+        assert_eq!(session.test_generation(), 0);
+        session.engine().respond_host(Bytes::new(), false).unwrap();
+        assert!(matches!(session.engine().wait(std::time::Duration::from_secs(5)).unwrap(), DebugEvent::Finished(_)));
+    }
+
+    #[test]
+    fn running_and_finished_transactions_cannot_replace_the_chain() {
+        let mut session = session();
+        session.reset_chain(crate::runner::tests_driver::chain_accounts()).unwrap();
+        let breakpoint = session.break_at_pc(7, false, None);
+        let transaction = chasm_revm_core::TransactionRequest::call(chasm_revm_core::DEFAULT_CALLER, Address::ZERO, Vec::new());
+        session.transact_as_is(transaction).unwrap();
+        for _ in 0..2 {
+            assert_eq!(session.reset_test_chain(Vec::new()).unwrap_err(), "cannot reset the chain outside a Foundry transaction boundary");
+            assert_eq!(session.reset_chain(Vec::new()).unwrap_err(), "cannot reset the chain outside a Foundry transaction boundary");
+            assert_eq!(session.test_generation(), 0);
+            assert!(session.breakpoints.breakpoints().contains_key(&breakpoint));
+        }
+        assert!(matches!(session.run(StepMode::Run, 1, None).unwrap(), crate::session::evm::SessionEvent::Finished(_)));
+        assert!(session.finished.is_some());
+        assert_eq!(session.reset_test_chain(Vec::new()).unwrap_err(), "cannot reset the chain outside a Foundry transaction boundary");
+        assert_eq!(session.reset_chain(Vec::new()).unwrap_err(), "cannot reset the chain outside a Foundry transaction boundary");
+        assert_eq!(session.test_generation(), 0);
+        assert!(session.breakpoints.breakpoints().contains_key(&breakpoint));
     }
 }

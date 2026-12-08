@@ -119,11 +119,25 @@ pub enum SignerChoice {
     Impersonate { address: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointRevision {
+    Unknown,
+    Missing,
+    Present([u8; 32]),
+}
+
+impl CheckpointRevision {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        Self::Present(ethers::utils::keccak256(bytes))
+    }
+}
+
 /// The state saved for one profile while its node ran, under
 /// `.chasm/networks/<id>/`. Switching away writes it; switching back with
 /// `resume` restores what the saved identity matches.
 #[derive(Debug)]
 pub struct SavedProfile {
+    pub revision: CheckpointRevision,
     pub legacy_format: bool,
     pub identity: NetworkIdentity,
     pub state: String,
@@ -132,6 +146,8 @@ pub struct SavedProfile {
     /// Bound tabs at save time: (contract name, address).
     pub tabs: Vec<(String, String)>,
     pub signer: Option<SignerChoice>,
+    /// None for a v1/v2 checkpoint; its provenance cannot be inferred from names.
+    pub artifact_bindings: Option<SavedArtifactBindings>,
 }
 
 /// What boot does with a profile's saved state.
@@ -148,6 +164,7 @@ pub enum LoadOutcome {
 }
 
 const STATE_FORMAT: &str = "chasm-profile/2";
+const ARTIFACT_STATE_FORMAT: &str = "chasm-profile/3";
 const LEGACY_FORMAT: &str = "chasm-profile/1";
 
 fn profile_name(id: &str) -> Result<&str, String> {
@@ -158,6 +175,15 @@ fn profile_name(id: &str) -> Result<&str, String> {
         return Err("Invalid network profile folder name.".into());
     }
     Ok(id)
+}
+
+fn regular_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::MetadataExt::file_attributes(meta)
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    #[cfg(not(windows))]
+    let linked = meta.file_type().is_symlink();
+    meta.is_file() && !linked
 }
 
 fn checked_entry(path: &Path, directory: bool) -> Result<bool, String> {
@@ -171,10 +197,193 @@ fn checked_entry(path: &Path, directory: bool) -> Result<bool, String> {
         & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0;
     #[cfg(not(windows))]
     let linked = meta.file_type().is_symlink();
-    if linked || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+    if linked || (directory && !meta.is_dir()) || (!directory && !regular_file(&meta)) {
         return Err(format!("Unexpected file type or link at {}.", path.display()));
     }
     Ok(true)
+}
+
+// Open the final component without following a link even if it changes after
+// checked_entry. Ancestor replacement still needs handle-relative traversal to
+// defend against an adversarial process; these checks do not provide that.
+fn raw_regular_open(path: &Path, create: bool, write: bool) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(write).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path).map_err(|error| error.to_string())
+}
+
+fn open_checked_regular(path: &Path, create: bool, write: bool) -> Result<std::fs::File, String> {
+    let file = raw_regular_open(path, create, write)?;
+    verify_open_file(path, &file)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &std::fs::File) -> Result<(u32, u64), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(format!("Could not identify the opened file: {}", std::io::Error::last_os_error()));
+    }
+    Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+}
+
+/// Open an existing regular file read-only without following a final-component
+/// symlink/reparse point. Callers must bound reads of untrusted file contents.
+/// This does not pin ancestor directories against an adversarial process.
+pub(super) fn regular_open(path: &Path) -> Result<std::fs::File, String> {
+    if !checked_entry(path, false)? { return Err(format!("Missing file at {}.", path.display())); }
+    open_checked_regular(path, false, false)
+}
+
+fn verify_open_file(path: &Path, file: &std::fs::File) -> Result<(), String> {
+    let opened = file.metadata().map_err(|error| error.to_string())?;
+    let named = path.symlink_metadata().map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    };
+    #[cfg(windows)]
+    let same = {
+        let named_handle = raw_regular_open(path, false, false)?;
+        let named_opened = named_handle.metadata().map_err(|error| error.to_string())?;
+        regular_file(&named_opened) && windows_file_id(file)? == windows_file_id(&named_handle)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let same = true;
+    if !regular_file(&opened) || !regular_file(&named) || !same {
+        return Err(format!("Unexpected file type or changed file at {}.", path.display()));
+    }
+    Ok(())
+}
+
+fn read_regular(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut file = regular_open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    verify_open_file(path, &file)?;
+    Ok(bytes)
+}
+
+// No undocumented sidecar or candidate can be silently dropped or ignored by
+// an automatic restore or a new checkpoint. Archives still preserve every byte.
+fn check_checkpoint_contents(dir: &Path, legacy: bool, temp: Option<&Path>) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if temp == Some(entry.path().as_path()) { continue; }
+        let name = entry.file_name();
+        if name != "state.json" && name != "save.lock"
+            && !(legacy && (name == "deployments.json" || name == "signer.json")) {
+            return Err("The profile contains sidecars or candidate checkpoints that need explicit reconciliation.".into());
+        }
+        checked_entry(&entry.path(), false)?;
+    }
+    Ok(())
+}
+
+// Validate the JSON stream itself before decoding to Value: Value keeps only
+// the last occurrence of a key, including in nested identity/metadata objects.
+fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+    struct UniqueJson;
+    impl<'de> serde::Deserialize<'de> for UniqueJson {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::{MapAccess, SeqAccess, Visitor};
+            struct UniqueVisitor;
+            impl<'de> Visitor<'de> for UniqueVisitor {
+                type Value = UniqueJson;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("JSON without duplicate keys") }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(UniqueJson) }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(UniqueJson) }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(UniqueJson) }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(UniqueJson) }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(UniqueJson) }
+                fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> { Ok(UniqueJson) }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(UniqueJson) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<UniqueJson>()?.is_some() {}
+                    Ok(UniqueJson)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut keys = std::collections::HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !keys.insert(key) { return Err(serde::de::Error::custom("Duplicate JSON key.")); }
+                        map.next_value::<UniqueJson>()?;
+                    }
+                    Ok(UniqueJson)
+                }
+            }
+            deserializer.deserialize_any(UniqueVisitor)
+        }
+    }
+    serde_json::from_slice::<UniqueJson>(bytes).map(|_| ()).map_err(|_| "Invalid or ambiguous checkpoint JSON.".into())
+}
+
+fn parse_exact_checkpoint<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Result<T, String> {
+    reject_duplicate_keys(bytes)?;
+    let file: T = serde_json::from_slice(bytes).map_err(|_| "Invalid or ambiguous checkpoint JSON.")?;
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid checkpoint JSON.")?;
+    if serde_json::to_value(&file).map_err(|error| error.to_string())? != raw {
+        return Err("The checkpoint contains unrecognized data.".into());
+    }
+    Ok(file)
+}
+
+fn parse_modern_checkpoint(bytes: &[u8]) -> Result<SavedStateFile, String> {
+    let file: SavedStateFile = parse_exact_checkpoint(bytes)?;
+    if file.format != STATE_FORMAT { return Err("The checkpoint has another format.".into()); }
+    Ok(file)
+}
+
+fn validate_artifact_bindings(bindings: &SavedArtifactBindings) -> Result<(), String> {
+    let mut deployment_keys = std::collections::HashSet::new();
+    for deployment in &bindings.deployments {
+        if !deployment.artifact_id.as_ref().is_some_and(super::contract_state::ArtifactId::is_valid)
+            || deployment.name.is_empty()
+            || deployment.address.parse::<ethers::types::Address>().is_err()
+            || !deployment_keys.insert((deployment.name.clone(), deployment.address.to_ascii_lowercase()))
+            || deployment.tab_id.is_some() || deployment.tab_source.is_some() {
+            return Err("The deployment bindings are missing, invalid or ambiguous.".into());
+        }
+    }
+    let mut tab_ids = std::collections::HashSet::new();
+    for tab in &bindings.tabs {
+        if !tab.artifact_id.as_ref().is_some_and(super::contract_state::ArtifactId::is_valid)
+            || tab.name.is_empty() || tab.address.parse::<ethers::types::Address>().is_err()
+            || !tab.tab_id.as_deref().is_some_and(|id| !id.is_empty() && tab_ids.insert(id)) {
+            return Err("The tab bindings need unique, explicit document and artifact identities.".into());
+        }
+        match tab.tab_source {
+            Some(TabSource::Deployment) if bindings.deployments.iter().any(|deployment| {
+                deployment.name == tab.name && deployment.address.eq_ignore_ascii_case(&tab.address)
+                    && deployment.artifact_id == tab.artifact_id
+            }) => {}
+            Some(TabSource::Attachment) => {}
+            _ => return Err("A tab needs explicit attachment or deployment provenance.".into()),
+        }
+    }
+    Ok(())
+}
+
+fn parse_artifact_checkpoint(bytes: &[u8]) -> Result<ArtifactStateFile, String> {
+    let file: ArtifactStateFile = parse_exact_checkpoint(bytes)?;
+    if file.format != ARTIFACT_STATE_FORMAT { return Err("The checkpoint has another format.".into()); }
+    validate_artifact_bindings(&SavedArtifactBindings {
+        deployments: file.metadata.deployments.clone(), tabs: file.metadata.tabs.clone(),
+    })?;
+    Ok(file)
 }
 
 pub fn profile_dir(workspace: &Path, id: &str) -> Result<PathBuf, String> {
@@ -204,8 +413,11 @@ fn checked_profile_dir(workspace: &Path, id: &str, create: bool) -> Result<PathB
 pub fn has_saved_state(workspace: &Path, id: &str) -> bool {
     (|| -> Result<bool, String> {
         let dir = profile_dir(workspace, id)?;
-        for name in ["state.json", "deployments.json", "signer.json"] {
-            if checked_entry(&dir.join(name), false)? { return Ok(true); }
+        if !checked_entry(&dir, true)? { return Ok(false); }
+        for entry in std::fs::read_dir(&dir).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            checked_entry(&entry.path(), false)?;
+            if entry.file_name() != "save.lock" { return Ok(true); }
         }
         Ok(false)
     })().unwrap_or(true)
@@ -223,6 +435,45 @@ struct SavedStateFile {
 struct CheckpointMetadata {
     deployments: Vec<(String, String)>,
     tabs: Vec<(String, String)>,
+    signer: Option<SignerChoice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabSource {
+    Deployment,
+    Attachment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArtifactBinding {
+    pub name: String,
+    pub address: String,
+    pub artifact_id: Option<super::contract_state::ArtifactId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_source: Option<TabSource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedArtifactBindings {
+    pub deployments: Vec<ArtifactBinding>,
+    pub tabs: Vec<ArtifactBinding>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ArtifactStateFile {
+    format: String,
+    identity: NetworkIdentity,
+    state: String,
+    metadata: ArtifactMetadata,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ArtifactMetadata {
+    deployments: Vec<ArtifactBinding>,
+    tabs: Vec<ArtifactBinding>,
     signer: Option<SignerChoice>,
 }
 
@@ -319,16 +570,24 @@ fn rename_without_replacing(source: &Path, target: &Path) -> std::io::Result<()>
     }
 }
 
-/// Publish the dump and its metadata together. A failed write never truncates the previous checkpoint.
+/// Publish a v2 fixture for compatibility tests; production writes only v3.
+#[cfg(test)]
 fn save_profile_state(workspace: &Path, id: &str, identity: &NetworkIdentity, state_hex: String, deployments: Vec<(String, String)>, tabs: Vec<(String, String)>, signer: Option<SignerChoice>) -> Result<(), String> {
-    let (temp, target) = prepare_profile_state(workspace, id, identity, state_hex, deployments, tabs, signer)?;
-    publish_profile_state(temp, target, identity)
+    let dir = checked_profile_dir(workspace, id, true)?;
+    let _lock = lock_profile(&dir)?;
+    let is_fork = identity.source_chain_id.is_some() || identity.fork_block.is_some();
+    let (temp, target) = prepare_profile_state(workspace, id, identity, is_fork, state_hex, deployments, tabs, signer)?;
+    let expected = checkpoint_revision(&target)?;
+    publish_profile_state(temp, target, identity, expected).map(|_| ())
 }
 
-fn prepare_profile_state(workspace: &Path, id: &str, identity: &NetworkIdentity, state_hex: String, deployments: Vec<(String, String)>, tabs: Vec<(String, String)>, signer: Option<SignerChoice>) -> Result<(tempfile::NamedTempFile, PathBuf), String> {
+#[cfg(test)]
+fn prepare_profile_state(workspace: &Path, id: &str, identity: &NetworkIdentity, is_fork: bool, state_hex: String, deployments: Vec<(String, String)>, tabs: Vec<(String, String)>, signer: Option<SignerChoice>) -> Result<(tempfile::NamedTempFile, PathBuf), String> {
     if !valid_dump(&state_hex) { return Err("The node did not return a valid state dump.".into()); }
     if id != identity.profile_id { return Err("The running profile does not match the checkpoint folder.".into()); }
+    if !identity_complete(identity, is_fork) { return Err("The running network identity is incomplete; no checkpoint was written.".into()); }
     let dir = checked_profile_dir(workspace, id, true)?;
+    check_checkpoint_contents(&dir, false, None)?;
     let target = dir.join("state.json");
     let checkpoint = SavedStateFile {
         format: STATE_FORMAT.into(), identity: identity.clone(), state: state_hex,
@@ -340,23 +599,68 @@ fn prepare_profile_state(workspace: &Path, id: &str, identity: &NetworkIdentity,
     Ok((temp, target))
 }
 
-/// Replace only a checkpoint this version wrote for the same network. Legacy
-/// and unknown files keep their bytes and fail closed.
-fn publish_profile_state(temp: tempfile::NamedTempFile, target: PathBuf, identity: &NetworkIdentity) -> Result<(), String> {
-    if checked_entry(&target, false)? {
-        let bytes = std::fs::read(&target).map_err(|error| format!("Could not read the existing checkpoint: {error}"))?;
-        let existing: SavedStateFile = serde_json::from_slice(&bytes).map_err(|_| {
-            "An unrecognized checkpoint already exists; it was not overwritten and the latest state was not saved.".to_string()
-        })?;
-        if existing.format != STATE_FORMAT {
-            return Err("An older checkpoint already exists; it was not overwritten and the latest state was not saved.".into());
-        }
-        if existing.identity.profile_id != identity.profile_id || existing.identity.execution_chain_id != identity.execution_chain_id {
-            return Err("The existing checkpoint belongs to another network; it was not overwritten and the latest state was not saved.".into());
+fn prepare_artifact_profile_state(workspace: &Path, id: &str, identity: &NetworkIdentity, is_fork: bool, state_hex: String, bindings: SavedArtifactBindings, signer: Option<SignerChoice>) -> Result<(tempfile::NamedTempFile, PathBuf), String> {
+    if !valid_dump(&state_hex) { return Err("The node did not return a valid state dump.".into()); }
+    validate_artifact_bindings(&bindings)?;
+    if id != identity.profile_id || !identity_complete(identity, is_fork) {
+        return Err("The running network identity is incomplete or does not match the folder.".into());
+    }
+    let dir = checked_profile_dir(workspace, id, true)?;
+    check_checkpoint_contents(&dir, false, None)?;
+    let checkpoint = ArtifactStateFile {
+        format: ARTIFACT_STATE_FORMAT.into(), identity: identity.clone(), state: state_hex,
+        metadata: ArtifactMetadata { deployments: bindings.deployments, tabs: bindings.tabs, signer },
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| error.to_string())?;
+    serde_json::to_writer(temp.as_file_mut(), &checkpoint).map_err(|error| error.to_string())?;
+    temp.as_file().sync_all().map_err(|error| error.to_string())?;
+    Ok((temp, dir.join("state.json")))
+}
+
+fn checkpoint_revision(path: &Path) -> Result<CheckpointRevision, String> {
+    if checked_entry(path, false)? {
+        read_regular(path).map(|bytes| CheckpointRevision::from_bytes(&bytes))
+    } else {
+        Ok(CheckpointRevision::Missing)
+    }
+}
+
+/// A format change never replaces its source; v1/v2 remain until an explicit,
+/// non-destructive migration can reconcile their missing provenance.
+fn publish_profile_state(temp: tempfile::NamedTempFile, target: PathBuf, identity: &NetworkIdentity, expected: CheckpointRevision) -> Result<CheckpointRevision, String> {
+    if expected == CheckpointRevision::Unknown { return Err("The checkpoint revision was not observed at boot; no file was replaced.".into()); }
+    check_checkpoint_contents(target.parent().ok_or("Missing checkpoint directory.")?, false, Some(temp.path()))?;
+    let pending = read_regular(temp.path())?;
+    let next_revision = CheckpointRevision::from_bytes(&pending);
+    let present = checked_entry(&target, false)?;
+    let existing_bytes = if present { Some(read_regular(&target).map_err(|error| format!("Could not read the existing checkpoint: {error}"))?) } else { None };
+    let current = existing_bytes.as_ref().map_or(CheckpointRevision::Missing, |bytes| CheckpointRevision::from_bytes(bytes));
+    if current != expected { return Err("The checkpoint changed since boot; no file was replaced. Save the latest state as a candidate before leaving.".into()); }
+    let format = serde_json::from_slice::<Value>(&pending).ok()
+        .and_then(|value| value.get("format")?.as_str().map(str::to_owned));
+    if let Some(bytes) = existing_bytes {
+        let existing = match format.as_deref() {
+            Some(ARTIFACT_STATE_FORMAT) => {
+                let file = parse_artifact_checkpoint(&bytes).map_err(|error| format!("{error} It was not overwritten and the latest state was not saved."))?;
+                (file.identity, true)
+            }
+            Some(STATE_FORMAT) => {
+                let file = parse_modern_checkpoint(&bytes).map_err(|error| format!("{error} It was not overwritten and the latest state was not saved."))?;
+                (file.identity, file.metadata.is_some())
+            }
+            _ => return Err("Unknown checkpoint format; no file was replaced.".into()),
+        };
+        if !existing.1 || existing.0.profile_id != identity.profile_id
+            || existing.0.execution_chain_id != identity.execution_chain_id
+            || existing.0.source_chain_id != identity.source_chain_id
+            || existing.0.fork_block != identity.fork_block
+            || (identity.source_chain_id.is_some() && !existing.0.anchor_hash.as_deref().zip(identity.anchor_hash.as_deref())
+                .is_some_and(|(old, now)| valid_hash(old) && valid_hash(now) && old.eq_ignore_ascii_case(now))) {
+            return Err("The existing checkpoint has different provenance; it was not overwritten and the latest state was not saved.".into());
         }
     }
     temp.persist(target).map_err(|error| format!("Could not publish the checkpoint; the latest state was not saved: {error}"))?;
-    Ok(())
+    Ok(next_revision)
 }
 
 /// Serializes checkpoint writers across Chasm processes. The OS drops the lock
@@ -365,8 +669,19 @@ fn publish_profile_state(temp: tempfile::NamedTempFile, target: PathBuf, identit
 struct ProfileLock(std::fs::File);
 
 fn lock_profile(dir: &Path) -> Result<ProfileLock, String> {
+    lock_profile_mode(dir, false)
+}
+
+fn lock_profile_read(dir: &Path) -> Result<ProfileLock, String> {
+    lock_profile_mode(dir, true)
+}
+
+fn lock_profile_mode(dir: &Path, shared: bool) -> Result<ProfileLock, String> {
     let path = dir.join("save.lock");
-    let file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path)
+    let exists = checked_entry(&path, false)?;
+    // Existing locks need only read access for a shared reader. If none exists,
+    // bootstrap one when possible; an unwritable directory stays deferred.
+    let file = if shared && exists { regular_open(&path) } else { open_checked_regular(&path, true, true) }
         .map_err(|error| format!("Could not open the checkpoint lock: {error}"))?;
     #[cfg(windows)]
     {
@@ -375,8 +690,9 @@ fn lock_profile(dir: &Path) -> Result<ProfileLock, String> {
         use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY};
         use windows_sys::Win32::System::IO::OVERLAPPED;
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let flags = LOCKFILE_FAIL_IMMEDIATELY | if shared { 0 } else { LOCKFILE_EXCLUSIVE_LOCK };
         let locked = unsafe {
-            LockFileEx(file.as_raw_handle() as _, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, u32::MAX, u32::MAX, &mut overlapped)
+            LockFileEx(file.as_raw_handle() as _, flags, 0, u32::MAX, u32::MAX, &mut overlapped)
         };
         if locked == 0 {
             let error = std::io::Error::last_os_error();
@@ -390,10 +706,12 @@ fn lock_profile(dir: &Path) -> Result<ProfileLock, String> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let mode = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
             return Err("Another Chasm instance is saving this profile; the latest state was not saved.".into());
         }
     }
+    verify_open_file(&path, &file)?;
     Ok(ProfileLock(file))
 }
 
@@ -411,7 +729,7 @@ static PROFILE_SAVE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 async fn save_running_profile_with_dump<F, Fut>(held: &std::sync::Arc<std::sync::Mutex<super::session::DesktopState>>, dump: F) -> Result<bool, String>
 where F: FnOnce(String) -> Fut, Fut: std::future::Future<Output = Result<String, String>> {
     let _save_guard = PROFILE_SAVE_GATE.lock().await;
-    let (workspace, workspace_epoch, network_epoch, profile, identity, rpc, is_local, deployments, tabs, signer) = {
+    let (workspace, workspace_epoch, network_epoch, profile, identity, rpc, is_local, bindings, signer, expected) = {
         let state = held.lock().unwrap();
         if !state.workspace_ready {
             return Ok(false);
@@ -427,22 +745,44 @@ where F: FnOnce(String) -> Fut, Fut: std::future::Future<Output = Result<String,
             return Err("the running network identity is incomplete; the previous checkpoint was not changed".into());
         }
         profile_name(&state.network.profile_id)?;
-        (state.workspace.clone(), state.workspace_epoch, state.network_epoch, state.network.profile_id.clone(), identity, state.rpc.clone(), state.network.is_local(), state.current_network_deployments(), state.current_network_tabs(), state.saved_signer())
+        let expected = state.checkpoint_revision;
+        if expected == CheckpointRevision::Unknown {
+            return Err("The checkpoint revision was not observed at boot; no file was replaced.".into());
+        }
+        (state.workspace.clone(), state.workspace_epoch, state.network_epoch, state.network.profile_id.clone(), identity, state.rpc.clone(), state.network.is_local(), state.current_artifact_bindings(), state.saved_signer(), expected)
     };
     let dir = checked_profile_dir(&workspace, &profile, true)?;
-    let _lock = lock_profile(&dir)?;
+    let lock = lock_profile(&dir)?;
     let state_hex = dump(rpc.clone()).await?;
-    let (temp, target) = prepare_profile_state(&workspace, &profile, &identity, state_hex, deployments.clone(), tabs.clone(), signer.clone())?;
-    let state = held.lock().unwrap();
+    if !valid_dump(&state_hex) { return Err("The node did not return a valid state dump.".into()); }
+    let mut state = held.lock().unwrap();
     if !state.workspace_ready || state.workspace != workspace || state.workspace_epoch != workspace_epoch
         || state.network_epoch != network_epoch || state.network.profile_id != profile || state.network.is_local() != is_local
         || state.network_identity.as_ref() != Some(&identity) || state.rpc != rpc
-        || state.profile_state_saved || state.profile_state_held
-        || state.current_network_deployments() != deployments || state.current_network_tabs() != tabs || state.saved_signer() != signer {
+        || state.profile_state_saved || state.profile_state_held || state.checkpoint_revision != expected
+        || state.current_artifact_bindings() != bindings || state.saved_signer() != signer {
         return Err("the running profile changed during save; the previous checkpoint was not changed".into());
     }
-    // Keep the lock through rename so state cannot change after validation.
-    publish_profile_state(temp, target, &identity).map(|_| true)
+    // The lock serializes cooperating Chasm processes, not arbitrary writers.
+    verify_open_file(&dir.join("save.lock"), &lock.0)?;
+    if checked_profile_dir(&workspace, &profile, false)? != dir {
+        return Err("The profile folder changed during save; no checkpoint was written.".into());
+    }
+    let published = prepare_artifact_profile_state(&workspace, &profile, &identity, !is_local, state_hex.clone(), bindings.clone(), signer.clone())
+        .and_then(|(temp, target)| publish_profile_state(temp, target, &identity, expected));
+    match published {
+        Ok(revision) => {
+            state.checkpoint_revision = revision;
+            Ok(true)
+        }
+        Err(error) => {
+            state.profile_state_held = true;
+            match write_candidate(&dir, identity, state_hex, bindings, signer) {
+                Ok(path) => Err(format!("{error} The latest state was saved as a candidate at {} and will not be restored automatically.", path.display())),
+                Err(candidate_error) => Err(format!("{error} The latest state could not be saved as a candidate: {candidate_error}")),
+            }
+        }
+    }
 }
 
 const CANDIDATE_FORMAT: &str = "chasm-profile/candidate-1";
@@ -453,6 +793,33 @@ struct CandidateStateFile {
     identity: NetworkIdentity,
     state: String,
     metadata: CheckpointMetadata,
+    artifact_bindings: SavedArtifactBindings,
+}
+
+fn write_candidate(dir: &Path, identity: NetworkIdentity, state_hex: String, bindings: SavedArtifactBindings, signer: Option<SignerChoice>) -> Result<PathBuf, String> {
+    if !valid_dump(&state_hex) { return Err("The node did not return a valid state dump; no candidate was written.".into()); }
+    let deployments = bindings.deployments.iter().map(|item| (item.name.clone(), item.address.clone())).collect();
+    let tabs = bindings.tabs.iter().map(|item| (item.name.clone(), item.address.clone())).collect();
+    let candidate = CandidateStateFile {
+        format: CANDIDATE_FORMAT, identity, state: state_hex,
+        metadata: CheckpointMetadata { deployments, tabs, signer }, artifact_bindings: bindings,
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
+    serde_json::to_writer(temp.as_file_mut(), &candidate).map_err(|error| error.to_string())?;
+    temp.as_file().sync_all().map_err(|error| error.to_string())?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
+    let mut copy = 1u32;
+    loop {
+        let path = dir.join(format!("state.candidate-{stamp}-{copy}.json"));
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temp = error.file;
+                copy = copy.checked_add(1).ok_or("Too many candidate checkpoints; no file was replaced.")?;
+            }
+            Err(error) => return Err(format!("Could not write the candidate checkpoint: {}", error.error)),
+        }
+    }
 }
 
 /// Writes the running state beside a held checkpoint without touching it.
@@ -465,7 +832,7 @@ pub async fn save_held_candidate(held: &std::sync::Arc<std::sync::Mutex<super::s
 async fn save_held_candidate_with_dump<F, Fut>(held: &std::sync::Arc<std::sync::Mutex<super::session::DesktopState>>, dump: F) -> Result<PathBuf, String>
 where F: FnOnce(String) -> Fut, Fut: std::future::Future<Output = Result<String, String>> {
     let _save_guard = PROFILE_SAVE_GATE.lock().await;
-    let (workspace, workspace_epoch, network_epoch, profile, identity, rpc, deployments, tabs, signer) = {
+    let (workspace, workspace_epoch, network_epoch, profile, identity, rpc, bindings, signer) = {
         let state = held.lock().unwrap();
         if !state.workspace_ready { return Err("The workspace is not ready to save.".into()); }
         let Some(identity) = state.network_identity.clone() else { return Err("The network identity is unknown; no candidate was written.".into()) };
@@ -474,38 +841,25 @@ where F: FnOnce(String) -> Fut, Fut: std::future::Future<Output = Result<String,
             return Err("The running network identity is incomplete; no candidate was written.".into());
         }
         profile_name(&state.network.profile_id)?;
-        (state.workspace.clone(), state.workspace_epoch, state.network_epoch, state.network.profile_id.clone(), identity, state.rpc.clone(), state.current_network_deployments(), state.current_network_tabs(), state.saved_signer())
+        if identity.profile_id != state.network.profile_id { return Err("The running profile does not match the candidate folder.".into()); }
+        (state.workspace.clone(), state.workspace_epoch, state.network_epoch, state.network.profile_id.clone(), identity, state.rpc.clone(), state.current_artifact_bindings(), state.saved_signer())
     };
     let dir = checked_profile_dir(&workspace, &profile, true)?;
-    let _lock = lock_profile(&dir)?;
+    let lock = lock_profile(&dir)?;
     let state_hex = dump(rpc.clone()).await?;
     if !valid_dump(&state_hex) { return Err("The node did not return a valid state dump; no candidate was written.".into()); }
-    {
-        let state = held.lock().unwrap();
-        if !state.workspace_ready || state.workspace != workspace || state.workspace_epoch != workspace_epoch
-            || state.network_epoch != network_epoch || state.network.profile_id != profile
-            || state.network_identity.as_ref() != Some(&identity) || state.rpc != rpc
-            || state.current_network_deployments() != deployments || state.current_network_tabs() != tabs || state.saved_signer() != signer {
-            return Err("the running profile changed during save; no candidate was written".into());
-        }
+    let state = held.lock().unwrap();
+    if !state.workspace_ready || state.workspace != workspace || state.workspace_epoch != workspace_epoch
+        || state.network_epoch != network_epoch || state.network.profile_id != profile || !state.profile_state_held
+        || state.network_identity.as_ref() != Some(&identity) || state.rpc != rpc
+        || state.current_artifact_bindings() != bindings || state.saved_signer() != signer {
+        return Err("the running profile changed during save; no candidate was written".into());
     }
-    let candidate = CandidateStateFile {
-        format: CANDIDATE_FORMAT, identity, state: state_hex,
-        metadata: CheckpointMetadata { deployments, tabs, signer },
-    };
-    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| error.to_string())?;
-    serde_json::to_writer(temp.as_file_mut(), &candidate).map_err(|error| error.to_string())?;
-    temp.as_file().sync_all().map_err(|error| error.to_string())?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
-    let mut copy = 1u32;
-    loop {
-        let path = dir.join(format!("state.candidate-{stamp}-{copy}.json"));
-        match temp.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => { temp = error.file; copy += 1; }
-            Err(error) => return Err(format!("Could not write the candidate checkpoint: {}", error.error)),
-        }
+    if checked_profile_dir(&workspace, &profile, false)? != dir {
+        return Err("The profile folder changed during the candidate save.".into());
     }
+    verify_open_file(&dir.join("save.lock"), &lock.0)?;
+    write_candidate(&dir, identity, state_hex, bindings, signer)
 }
 
 /// Read a checkpoint and compare its source chain and anchor with the running node.
@@ -556,35 +910,161 @@ fn held(reason: String) -> LoadOutcome {
 }
 
 fn read_checkpoint(workspace: &Path, id: &str) -> Result<Option<(SavedProfile, bool)>, String> {
-    fn read<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<T, String> {
-        let path = dir.join(name);
-        if !checked_entry(&path, false)? { return Err(format!("The checkpoint is missing {name}.")); }
-        let bytes = std::fs::read(path).map_err(|error| format!("Could not read {name}: {error}"))?;
-        serde_json::from_slice(&bytes).map_err(|_| format!("Invalid checkpoint in {name}."))
+    read_checkpoint_with_policy(workspace, id, false, true)
+}
+
+fn read_checkpoint_with_policy(workspace: &Path, id: &str, allow_unowned: bool, take_lock: bool) -> Result<Option<(SavedProfile, bool)>, String> {
+    fn read<T: serde::de::DeserializeOwned + serde::Serialize>(dir: &Path, name: &str) -> Result<T, String> {
+        let bytes = read_regular(&dir.join(name)).map_err(|error| format!("Could not read {name}: {error}"))?;
+        parse_exact_checkpoint(&bytes).map_err(|_| format!("Invalid or ambiguous checkpoint in {name}."))
     }
     let dir = profile_dir(workspace, id)?;
+    if !checked_entry(&dir, true)? { return Ok(None); }
+    let lock = if take_lock { Some(lock_profile_read(&dir)?) } else { None };
     if !checked_entry(&dir.join("state.json"), false)? {
-        if checked_entry(&dir.join("deployments.json"), false)? || checked_entry(&dir.join("signer.json"), false)? {
-            return Err("The checkpoint has metadata but no node state.".into());
-        }
+        if !allow_unowned { check_checkpoint_contents(&dir, false, None)?; }
         return Ok(None);
     }
-    let file: SavedStateFile = read(&dir, "state.json")?;
-    if !valid_dump(&file.state) { return Err("The saved node dump is incomplete.".into()); }
-    let legacy = file.format == LEGACY_FORMAT;
-    let metadata = match file.format.as_str() {
-        STATE_FORMAT => file.metadata.ok_or("The checkpoint has no metadata.")?,
-        LEGACY_FORMAT => {
-            let deployments: SavedDeploymentsFile = read(&dir, "deployments.json")?;
-            let signer: SavedSignerFile = read(&dir, "signer.json")?;
-            if deployments.format != LEGACY_FORMAT || signer.format != LEGACY_FORMAT || deployments.identity != file.identity || signer.identity != file.identity {
-                return Err("The legacy checkpoint files do not describe the same network.".into());
-            }
-            CheckpointMetadata { deployments: deployments.deployments, tabs: deployments.tabs, signer: signer.signer }
-        }
-        _ => return Err("Unrecognized checkpoint version.".into()),
+    let bytes = read_regular(&dir.join("state.json"))?;
+    let revision = CheckpointRevision::from_bytes(&bytes);
+    let format = serde_json::from_slice::<Value>(&bytes).ok()
+        .and_then(|value| value.get("format")?.as_str().map(str::to_owned));
+    let legacy = format.as_deref() == Some(LEGACY_FORMAT);
+    if !allow_unowned { check_checkpoint_contents(&dir, legacy, None)?; }
+    let artifact = if format.as_deref() == Some(ARTIFACT_STATE_FORMAT) { Some(parse_artifact_checkpoint(&bytes)?) } else { None };
+    let file: SavedStateFile = if legacy {
+        reject_duplicate_keys(&bytes)?;
+        let file: SavedStateFile = serde_json::from_slice(&bytes).map_err(|_| "Invalid legacy checkpoint in state.json.")?;
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid legacy checkpoint JSON.")?;
+        let mut normalized = serde_json::to_value(&file).map_err(|error| error.to_string())?;
+        if raw.get("metadata").is_none() { normalized.as_object_mut().unwrap().remove("metadata"); }
+        if normalized != raw { return Err("The legacy checkpoint has unrecognized data.".into()); }
+        file
+    } else if let Some(artifact) = &artifact {
+        SavedStateFile { format: artifact.format.clone(), identity: artifact.identity.clone(), state: artifact.state.clone(), metadata: None }
+    } else {
+        parse_modern_checkpoint(&bytes)?
     };
-    Ok(Some((SavedProfile { legacy_format: legacy, identity: file.identity, state: file.state, deployments: metadata.deployments, tabs: metadata.tabs, signer: metadata.signer }, legacy)))
+    if !valid_dump(&file.state) { return Err("The saved node dump is incomplete.".into()); }
+    let metadata = if legacy {
+        let deployments: SavedDeploymentsFile = read(&dir, "deployments.json")?;
+        let signer: SavedSignerFile = read(&dir, "signer.json")?;
+        if deployments.format != LEGACY_FORMAT || signer.format != LEGACY_FORMAT || deployments.identity != file.identity || signer.identity != file.identity {
+            return Err("The legacy checkpoint files do not describe the same network.".into());
+        }
+        CheckpointMetadata { deployments: deployments.deployments, tabs: deployments.tabs, signer: signer.signer }
+    } else if let Some(artifact) = &artifact {
+        CheckpointMetadata {
+            deployments: artifact.metadata.deployments.iter().map(|item| (item.name.clone(), item.address.clone())).collect(),
+            tabs: artifact.metadata.tabs.iter().map(|item| (item.name.clone(), item.address.clone())).collect(),
+            signer: artifact.metadata.signer.clone(),
+        }
+    } else {
+        file.metadata.ok_or("The checkpoint has no metadata.")?
+    };
+    if let Some(lock) = &lock { verify_open_file(&dir.join("save.lock"), &lock.0)?; }
+    let artifact_bindings = artifact.map(|file| SavedArtifactBindings { deployments: file.metadata.deployments, tabs: file.metadata.tabs });
+    Ok(Some((SavedProfile { revision, legacy_format: legacy, identity: file.identity, state: file.state, deployments: metadata.deployments, tabs: metadata.tabs, signer: metadata.signer, artifact_bindings }, legacy)))
+}
+
+#[derive(Debug)]
+pub enum ReconciliationStatus {
+    Missing,
+    Ready { revision: CheckpointRevision, format: &'static str, identity: NetworkIdentity, deployments: usize, tabs: usize },
+    Held { reason: String },
+}
+
+/// Inspect only the named source files. Unowned files and earlier candidates remain untouched.
+pub fn checkpoint_reconciliation_status(workspace: &Path, id: &str) -> ReconciliationStatus {
+    let inspected = (|| -> Result<Option<(SavedProfile, CheckpointRevision)>, String> {
+        let dir = profile_dir(workspace, id)?;
+        if !checked_entry(&dir, true)? { return Ok(None); }
+        let lock = lock_profile_read(&dir)?;
+        let saved = read_checkpoint_with_policy(workspace, id, true, false)?.map(|(saved, _)| saved);
+        let revision = saved.as_ref().map(|saved| reconciliation_revision(&reconciliation_source_bytes(&dir, saved.legacy_format)?, saved.legacy_format)).transpose()?;
+        verify_open_file(&dir.join("save.lock"), &lock.0)?;
+        Ok(saved.zip(revision))
+    })();
+    match inspected {
+        Ok(None) if has_saved_state(workspace, id) => ReconciliationStatus::Held { reason: "The profile has files but no source state.json to reconcile.".into() },
+        Ok(None) => ReconciliationStatus::Missing,
+        Ok(Some((saved, revision))) => {
+            if saved.identity.profile_id != id || !identity_complete(&saved.identity, saved.identity.source_chain_id.is_some() || saved.identity.fork_block.is_some()) {
+                return ReconciliationStatus::Held { reason: "The saved identity is incomplete or belongs to another profile.".into() };
+            }
+            let format = if saved.legacy_format { LEGACY_FORMAT } else if saved.artifact_bindings.is_some() { ARTIFACT_STATE_FORMAT } else { STATE_FORMAT };
+            ReconciliationStatus::Ready { revision, format, identity: saved.identity, deployments: saved.deployments.len(), tabs: saved.tabs.len() }
+        }
+        Err(reason) => ReconciliationStatus::Held { reason },
+    }
+}
+
+fn reconciliation_source_bytes(dir: &Path, legacy: bool) -> Result<Vec<Vec<u8>>, String> {
+    let names: &[&str] = if legacy { &["state.json", "deployments.json", "signer.json"] } else { &["state.json"] };
+    names.iter().map(|name| read_regular(&dir.join(name))).collect()
+}
+
+fn reconciliation_revision(files: &[Vec<u8>], legacy: bool) -> Result<CheckpointRevision, String> {
+    if !legacy { return files.first().map(|bytes| CheckpointRevision::from_bytes(bytes)).ok_or("Missing source state.json.".into()); }
+    if files.len() != 3 { return Err("Missing legacy checkpoint sidecars.".into()); }
+    let mut digests = LEGACY_FORMAT.as_bytes().to_vec();
+    for bytes in files { digests.extend_from_slice(&ethers::utils::keccak256(bytes)); }
+    Ok(CheckpointRevision::from_bytes(&digests))
+}
+
+/// Produce a separately named v3 candidate from explicit, ordered bindings.
+/// Nothing promotes the candidate to state.json; even unknown sidecars stay in place.
+pub fn reconcile_checkpoint(workspace: &Path, id: &str, expected: CheckpointRevision, bindings: SavedArtifactBindings) -> Result<PathBuf, String> {
+    if matches!(expected, CheckpointRevision::Unknown | CheckpointRevision::Missing) {
+        return Err("Reconciliation requires the observed source checkpoint revision.".into());
+    }
+    let dir = profile_dir(workspace, id)?;
+    if !checked_entry(&dir, true)? { return Err("The profile checkpoint is missing.".into()); }
+    let lock = lock_profile(&dir)?;
+    let source = read_regular(&dir.join("state.json"))?;
+    let legacy = serde_json::from_slice::<Value>(&source).ok()
+        .and_then(|value| value.get("format")?.as_str().map(|format| format == LEGACY_FORMAT)).unwrap_or(false);
+    let before = reconciliation_source_bytes(&dir, legacy)?;
+    if reconciliation_revision(&before, legacy)? != expected {
+        return Err("The checkpoint changed since inspection; no candidate was written.".into());
+    }
+    let (saved, _) = read_checkpoint_with_policy(workspace, id, true, false)?.ok_or("The profile checkpoint is missing.")?;
+    if before != reconciliation_source_bytes(&dir, legacy)? || saved.revision != CheckpointRevision::from_bytes(&source) {
+        return Err("The source checkpoint changed during reconciliation; no candidate was written.".into());
+    }
+    if saved.identity.profile_id != id || !identity_complete(&saved.identity, saved.identity.source_chain_id.is_some() || saved.identity.fork_block.is_some()) {
+        return Err("The source identity is incomplete or belongs to another profile.".into());
+    }
+    validate_artifact_bindings(&bindings)?;
+    let ordered_matches = |source: &[(String, String)], items: &[ArtifactBinding]| {
+        source.iter().map(|(name, address)| (name.as_str(), address.as_str()))
+            .eq(items.iter().map(|item| (item.name.as_str(), item.address.as_str())))
+    };
+    if !ordered_matches(&saved.deployments, &bindings.deployments) || !ordered_matches(&saved.tabs, &bindings.tabs)
+        || saved.artifact_bindings.as_ref().is_some_and(|original| original != &bindings) {
+        return Err("The explicit bindings do not preserve every source entry in order.".into());
+    }
+    let candidate = ArtifactStateFile {
+        format: ARTIFACT_STATE_FORMAT.into(), identity: saved.identity, state: saved.state,
+        metadata: ArtifactMetadata { deployments: bindings.deployments, tabs: bindings.tabs, signer: saved.signer },
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| error.to_string())?;
+    serde_json::to_writer(temp.as_file_mut(), &candidate).map_err(|error| error.to_string())?;
+    temp.as_file().sync_all().map_err(|error| error.to_string())?;
+    if before != reconciliation_source_bytes(&dir, legacy)? || checked_profile_dir(workspace, id, false)? != dir {
+        return Err("The source checkpoint or profile folder changed; no candidate was written.".into());
+    }
+    verify_open_file(&dir.join("save.lock"), &lock.0)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or(0);
+    for copy in 1..=u32::MAX {
+        let path = dir.join(format!("state.reconciled-{stamp}-{copy}.json"));
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => temp = error.file,
+            Err(error) => return Err(format!("Could not write the reconciled candidate: {}", error.error)),
+        }
+    }
+    Err("Too many reconciled candidates; no file was replaced.".into())
 }
 
 /// The saved profiles as JSON for the UI and API. Hosts only, never URLs: a
@@ -875,8 +1355,57 @@ mod tests {
         let dir = checked_profile_dir(root.path(), "", true).unwrap();
         let first = lock_profile(&dir).unwrap();
         assert!(lock_profile(&dir).unwrap_err().contains("Another Chasm instance"));
+        assert!(lock_profile_read(&dir).is_err(), "readers cannot overlap a writer");
         drop(first);
+        let reader = lock_profile_read(&dir).unwrap();
+        let second_reader = lock_profile_read(&dir).unwrap();
+        assert!(lock_profile(&dir).is_err(), "writers cannot overlap shared readers");
+        drop(second_reader);
+        drop(reader);
         assert!(lock_profile(&dir).is_ok(), "the OS releases the lock with the handle");
+    }
+
+    #[test]
+    fn existing_read_only_lock_allows_a_shared_checkpoint_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        save_profile_state(root.path(), "fork", &who, "0xab".into(), vec![], vec![], None).unwrap();
+        let lock = profile_dir(root.path(), "fork").unwrap().join("save.lock");
+        let mut permissions = std::fs::metadata(&lock).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&lock, permissions).unwrap();
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Restored { .. }));
+        let mut permissions = std::fs::metadata(&lock).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&lock, permissions).unwrap();
+    }
+
+    #[test]
+    fn missing_lock_bootstraps_when_writable_but_never_hides_an_orphan() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = checked_profile_dir(root.path(), "fork", true).unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        assert!(!dir.join("save.lock").exists());
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::None));
+        assert!(dir.join("save.lock").is_file());
+        assert!(!has_saved_state(root.path(), "fork"));
+        std::fs::write(dir.join(".tmp-orphan"), b"unidentified").unwrap();
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+        assert_eq!(std::fs::read(dir.join(".tmp-orphan")).unwrap(), b"unidentified");
+    }
+
+    #[test]
+    fn read_only_regular_open_supports_bounded_reads() {
+        use std::io::{Read, Write};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fixture");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let mut opened = regular_open(&path).unwrap();
+        let mut prefix = Vec::new();
+        Read::by_ref(&mut opened).take(3).read_to_end(&mut prefix).unwrap();
+        assert_eq!(prefix, b"abc");
+        assert!(opened.write_all(b"changed").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"abcdef");
     }
 
     #[tokio::test]
@@ -901,7 +1430,13 @@ mod tests {
         assert_eq!(saved["format"], CANDIDATE_FORMAT);
         assert_eq!(saved["state"], "0xabcd");
         assert_eq!(saved["metadata"]["deployments"][0][0], "Current");
-        assert!(matches!(read_checkpoint(root.path(), "").unwrap(), Some((profile, _)) if profile.state == "0x1234"), "a candidate is never loaded as the checkpoint");
+        assert_eq!(saved["artifact_bindings"]["deployments"][0]["artifact_id"], Value::Null);
+        assert!(has_saved_state(root.path(), ""));
+        assert!(matches!(load_profile_state(root.path(), "", &identity("", None, None), false), LoadOutcome::Deferred { .. }), "a candidate must not be silently ignored on reopen");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let candidate_bytes = std::fs::read(&candidate).unwrap();
+        assert!(save_profile_state(root.path(), "", &identity("", None, None), "0xbeef".into(), vec![], vec![], None).is_err());
+        assert_eq!(std::fs::read(&candidate).unwrap(), candidate_bytes, "the candidate survives a refused save");
     }
 
     #[test]
@@ -1018,6 +1553,332 @@ mod tests {
         let original = std::fs::read(dir.join("state.json")).unwrap();
         assert!(save_profile_state(root.path(), "fork", &now, "0xcd".into(), vec![], vec![], None).is_err());
         assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), original);
+    }
+
+    #[test]
+    fn ambiguous_legacy_metadata_is_held_without_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        let dir = checked_profile_dir(root.path(), "fork", true).unwrap();
+        let state = json!({"format":LEGACY_FORMAT,"identity":who,"state":"0xab"}).to_string();
+        let deployments = json!({"format":LEGACY_FORMAT,"identity":who,"deployments":[],"tabs":[]}).to_string();
+        let signer = json!({"format":LEGACY_FORMAT,"identity":who}).to_string();
+        std::fs::write(dir.join("state.json"), &state).unwrap();
+        std::fs::write(dir.join("deployments.json"), &deployments).unwrap();
+        std::fs::write(dir.join("signer.json"), &signer).unwrap();
+        for bytes in [
+            deployments.replace("\"tabs\":[]", "\"tabs\":[],\"tabs\":[]"),
+            deployments.replace("\"tabs\":[]", "\"tabs\":[],\"unknown\":true"),
+        ] {
+            assert_ne!(bytes, deployments);
+            std::fs::write(dir.join("deployments.json"), &bytes).unwrap();
+            assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+            assert!(matches!(checkpoint_reconciliation_status(root.path(), "fork"), ReconciliationStatus::Held { .. }));
+            assert_eq!(std::fs::read(dir.join("deployments.json")).unwrap(), bytes.as_bytes());
+            assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state.as_bytes());
+        }
+    }
+
+    #[test]
+    fn modern_checkpoint_reopens_with_its_lock_but_not_unowned_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        save_profile_state(root.path(), "fork", &who, "0xab".into(), vec![], vec![], None).unwrap();
+        let dir = profile_dir(root.path(), "fork").unwrap();
+        assert!(dir.join("save.lock").is_file());
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Restored { .. }));
+        save_profile_state(root.path(), "fork", &who, "0xcd".into(), vec![], vec![], None).unwrap();
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Restored { saved, .. } if saved.state == "0xcd"));
+        let checkpoint = std::fs::read(dir.join("state.json")).unwrap();
+        for name in ["deployments.json", "state.candidate-1-1.json", "other.json"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"legacy bytes").unwrap();
+            assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+            assert!(save_profile_state(root.path(), "fork", &who, "0xef".into(), vec![], vec![], None).is_err());
+            assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), checkpoint);
+            assert_eq!(std::fs::read(&path).unwrap(), b"legacy bytes");
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Restored { .. }));
+    }
+
+    #[test]
+    fn explicit_fork_flag_does_not_depend_on_profile_name() {
+        let root = tempfile::tempdir().unwrap();
+        let named_local = identity("named-local", None, None);
+        assert!(prepare_profile_state(root.path(), "named-local", &named_local, true, "0xab".into(), vec![], vec![], None).is_err());
+        save_profile_state(root.path(), "named-local", &named_local, "0xab".into(), vec![], vec![], None).unwrap();
+        assert!(matches!(load_profile_state(root.path(), "named-local", &named_local, false), LoadOutcome::Restored { .. }));
+        let unnamed_unknown_fork = identity("", None, None);
+        assert!(prepare_profile_state(root.path(), "", &unnamed_unknown_fork, true, "0xab".into(), vec![], vec![], None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_ids_come_from_distinct_nofollow_handles() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let open = regular_open(&first).unwrap();
+        let same = regular_open(&first).unwrap();
+        let other = regular_open(&second).unwrap();
+        assert_eq!(windows_file_id(&open).unwrap(), windows_file_id(&same).unwrap());
+        assert_ne!(windows_file_id(&open).unwrap(), windows_file_id(&other).unwrap());
+    }
+
+    #[test]
+    fn duplicated_json_keys_cannot_overwrite_a_modern_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        let dir = checked_profile_dir(root.path(), "fork", true).unwrap();
+        let valid = json!({"format":STATE_FORMAT,"identity":who,"state":"0xab","metadata":{"deployments":[],"tabs":[],"signer":null}}).to_string();
+        for (old, duplicate) in [
+            ("\"state\":\"0xab\"", "\"state\":\"0xab\",\"state\":\"0xcd\""),
+            ("\"profile_id\":\"fork\"", "\"profile_id\":\"fork\",\"profile_id\":\"fork\""),
+            ("\"deployments\":[]", "\"deployments\":[],\"deployments\":[]"),
+            ("\"signer\":null", "\"signer\":null,\"signer\":null"),
+            ("\"state\":\"0xab\"", "\"extra\":1,\"extra\":2,\"state\":\"0xab\""),
+        ] {
+            let injected = valid.replace(old, duplicate);
+            assert_ne!(injected, valid);
+            let bytes = injected.into_bytes();
+            std::fs::write(dir.join("state.json"), &bytes).unwrap();
+            assert!(parse_modern_checkpoint(&bytes).is_err());
+            assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+            assert!(save_profile_state(root.path(), "fork", &who, "0xef".into(), vec![], vec![], None).is_err());
+            assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn orphan_candidate_and_unknown_checkpoint_fields_are_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = checked_profile_dir(root.path(), "fork", true).unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        std::fs::write(dir.join("state.candidate-1-1.json"), b"candidate").unwrap();
+        assert!(has_saved_state(root.path(), "fork"));
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+        assert!(save_profile_state(root.path(), "fork", &who, "0xab".into(), vec![], vec![], None).is_err());
+        assert!(!dir.join("state.json").exists());
+        std::fs::remove_file(dir.join("state.candidate-1-1.json")).unwrap();
+        let mut modern = json!({"format":STATE_FORMAT,"identity":who,"state":"0xab","metadata":{"deployments":[],"tabs":[],"signer":null}});
+        modern["metadata"]["unknown"] = json!([1]);
+        let bytes = modern.to_string().into_bytes();
+        std::fs::write(dir.join("state.json"), &bytes).unwrap();
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+        assert!(save_profile_state(root.path(), "fork", &who, "0xcd".into(), vec![], vec![], None).is_err());
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn artifact_checkpoint_round_trips_ids_without_changing_legacy_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        let address = format!("0x{}", "12".repeat(20));
+        let id = super::super::contract_state::ArtifactId("ab".repeat(32));
+        let binding = ArtifactBinding { name: "Bank".into(), address: address.clone(), artifact_id: Some(id.clone()), tab_id: None, tab_source: None };
+        let tab = ArtifactBinding { tab_id: Some("document-bank".into()), tab_source: Some(TabSource::Deployment), ..binding.clone() };
+        let bindings = SavedArtifactBindings { deployments: vec![binding], tabs: vec![tab] };
+        let (temp, target) = prepare_artifact_profile_state(root.path(), "fork", &who, true, "0xab".into(), bindings.clone(), None).unwrap();
+        let expected = checkpoint_revision(&target).unwrap();
+        publish_profile_state(temp, target.clone(), &who, expected).unwrap();
+        let original = std::fs::read(&target).unwrap();
+        let LoadOutcome::Restored { saved, .. } = load_profile_state(root.path(), "fork", &who, true) else { panic!("v3 checkpoint was not restored") };
+        assert_eq!(saved.artifact_bindings, Some(bindings.clone()));
+        assert_eq!(saved.deployments, vec![("Bank".into(), address)]);
+        assert!(!saved.legacy_format);
+        let (temp, target) = prepare_artifact_profile_state(root.path(), "fork", &who, true, "0xcd".into(), bindings.clone(), None).unwrap();
+        let expected = checkpoint_revision(&target).unwrap();
+        publish_profile_state(temp, target.clone(), &who, expected).unwrap();
+        assert_ne!(std::fs::read(&target).unwrap(), original);
+
+        let mut v2 = serde_json::to_value(SavedStateFile {
+            format: STATE_FORMAT.into(), identity: who.clone(), state: "0xab".into(),
+            metadata: Some(CheckpointMetadata { deployments: vec![], tabs: vec![], signer: None }),
+        }).unwrap();
+        v2["metadata"]["unknown"] = json!(true);
+        for source in [v2.to_string(), v2.to_string().replace("\"state\":\"0xab\"", "\"state\":\"0xab\",\"state\":\"0xcd\"")] {
+            std::fs::write(&target, source.as_bytes()).unwrap();
+            let (temp, destination) = prepare_artifact_profile_state(root.path(), "fork", &who, true, "0xef".into(), bindings.clone(), None).unwrap();
+            assert!(publish_profile_state(temp, destination.clone(), &who, checkpoint_revision(&destination).unwrap()).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), source.as_bytes());
+        }
+        let v2 = SavedStateFile {
+            format: STATE_FORMAT.into(), identity: who.clone(), state: "0xab".into(),
+            metadata: Some(CheckpointMetadata { deployments: vec![], tabs: vec![], signer: None }),
+        };
+        std::fs::write(&target, serde_json::to_vec(&v2).unwrap()).unwrap();
+        let bytes = std::fs::read(&target).unwrap();
+        let (temp, destination) = prepare_artifact_profile_state(root.path(), "fork", &who, true, "0xef".into(), bindings, None).unwrap();
+        assert!(publish_profile_state(temp, destination.clone(), &who, checkpoint_revision(&destination).unwrap()).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    }
+
+    #[test]
+    fn artifact_checkpoint_rejects_ambiguous_metadata_without_touching_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        let dir = checked_profile_dir(root.path(), "fork", true).unwrap();
+        let address = format!("0x{}", "12".repeat(20));
+        let id = super::super::contract_state::ArtifactId("ab".repeat(32));
+        let binding = ArtifactBinding { name: "Bank".into(), address, artifact_id: Some(id), tab_id: None, tab_source: None };
+        let base = serde_json::to_string(&ArtifactStateFile {
+            format: ARTIFACT_STATE_FORMAT.into(), identity: who.clone(), state: "0xab".into(),
+            metadata: ArtifactMetadata { deployments: vec![binding.clone()], tabs: vec![], signer: None },
+        }).unwrap();
+        let mut unknown: Value = serde_json::from_str(&base).unwrap();
+        unknown["metadata"]["extra"] = json!(true);
+        let mut missing: Value = serde_json::from_str(&base).unwrap();
+        missing["metadata"]["deployments"][0]["artifact_id"] = Value::Null;
+        let mut duplicated: Value = serde_json::from_str(&base).unwrap();
+        duplicated["metadata"]["deployments"] = json!([binding.clone(), binding]);
+        for bytes in [unknown.to_string(), missing.to_string(), duplicated.to_string(), base.replace("\"state\":\"0xab\"", "\"state\":\"0xab\",\"state\":\"0xcd\"")] {
+            assert!(parse_artifact_checkpoint(bytes.as_bytes()).is_err());
+            let path = dir.join("state.json");
+            std::fs::write(&path, bytes.as_bytes()).unwrap();
+            assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
+        }
+    }
+
+    #[test]
+    fn explicit_reconciliation_preserves_legacy_source_and_unowned_files() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        let dir = checked_profile_dir(root.path(), "fork", true).unwrap();
+        let address = format!("0x{}", "12".repeat(20));
+        let original = json!({"format":LEGACY_FORMAT,"identity":who,"state":"0xab"}).to_string();
+        let deployments = json!({"format":LEGACY_FORMAT,"identity":who,"deployments":[["Bank",address]],"tabs":[["Bank",address],["Bank",address]]}).to_string();
+        let signer = json!({"format":LEGACY_FORMAT,"identity":who,"signer":{"kind":"dev_account","index":0}}).to_string();
+        std::fs::write(dir.join("state.json"), &original).unwrap();
+        std::fs::write(dir.join("deployments.json"), &deployments).unwrap();
+        std::fs::write(dir.join("signer.json"), &signer).unwrap();
+        std::fs::write(dir.join("unowned.json"), b"leave me alone").unwrap();
+        let ReconciliationStatus::Ready { revision, format: LEGACY_FORMAT, tabs: 2, .. } = checkpoint_reconciliation_status(root.path(), "fork") else { panic!("legacy source is not ready") };
+        let id = super::super::contract_state::ArtifactId("ab".repeat(32));
+        let deployment = ArtifactBinding { name: "Bank".into(), address: address.clone(), artifact_id: Some(id.clone()), tab_id: None, tab_source: None };
+        let tab = |name: &str| ArtifactBinding { tab_id: Some(name.into()), tab_source: Some(TabSource::Deployment), ..deployment.clone() };
+        let bindings = SavedArtifactBindings { deployments: vec![deployment.clone()], tabs: vec![tab("document-first"), tab("document-second")] };
+        let candidate = reconcile_checkpoint(root.path(), "fork", revision, bindings.clone()).unwrap();
+        assert!(candidate.file_name().unwrap().to_string_lossy().starts_with("state.reconciled-"));
+        let parsed = parse_artifact_checkpoint(&std::fs::read(candidate).unwrap()).unwrap();
+        assert_eq!(parsed.metadata.signer, Some(SignerChoice::DevAccount { index: 0 }));
+        assert_eq!(parsed.metadata.tabs, bindings.tabs);
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), original.as_bytes());
+        assert_eq!(std::fs::read(dir.join("deployments.json")).unwrap(), deployments.as_bytes());
+        assert_eq!(std::fs::read(dir.join("signer.json")).unwrap(), signer.as_bytes());
+        assert_eq!(std::fs::read(dir.join("unowned.json")).unwrap(), b"leave me alone");
+        assert!(matches!(load_profile_state(root.path(), "fork", &who, true), LoadOutcome::Deferred { .. }));
+        assert!(matches!(checkpoint_reconciliation_status(root.path(), "fork"), ReconciliationStatus::Ready { .. }));
+        let changed = signer.replace("\"index\":0", "\"index\":1");
+        assert_ne!(signer, changed);
+        std::fs::write(dir.join("signer.json"), &changed).unwrap();
+        assert!(reconcile_checkpoint(root.path(), "fork", revision, bindings).is_err());
+        assert_eq!(std::fs::read(dir.join("signer.json")).unwrap(), changed.as_bytes());
+    }
+
+    #[test]
+    fn v2_and_v3_reconciliation_never_promote_or_guess_tab_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        let address = format!("0x{}", "12".repeat(20));
+        save_profile_state(root.path(), "fork", &who, "0xab".into(), vec![], vec![("Bank".into(), address.clone()), ("Bank".into(), address.clone())], None).unwrap();
+        let dir = profile_dir(root.path(), "fork").unwrap();
+        let original = std::fs::read(dir.join("state.json")).unwrap();
+        assert!(matches!(checkpoint_reconciliation_status(root.path(), "fork"), ReconciliationStatus::Ready { format: STATE_FORMAT, tabs: 2, .. }));
+        let attachment = |tab_id: &str| ArtifactBinding {
+            name: "Bank".into(), address: address.clone(), artifact_id: Some(super::super::contract_state::ArtifactId("ab".repeat(32))),
+            tab_id: Some(tab_id.into()), tab_source: Some(TabSource::Attachment),
+        };
+        let bindings = SavedArtifactBindings { deployments: vec![], tabs: vec![attachment("document-one"), attachment("document-two")] };
+        let revision = CheckpointRevision::from_bytes(&original);
+        let first = reconcile_checkpoint(root.path(), "fork", revision, bindings.clone()).unwrap();
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), original);
+        let parsed = parse_artifact_checkpoint(&std::fs::read(&first).unwrap()).unwrap();
+        assert_eq!(parsed.metadata.tabs, bindings.tabs);
+        let second = reconcile_checkpoint(root.path(), "fork", revision, bindings.clone()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap());
+        let mut ambiguous = bindings.clone();
+        ambiguous.tabs[1].tab_id = ambiguous.tabs[0].tab_id.clone();
+        assert!(reconcile_checkpoint(root.path(), "fork", revision, ambiguous).is_err());
+        std::fs::write(dir.join("state.json"), std::fs::read(&first).unwrap()).unwrap();
+        let v3 = std::fs::read(dir.join("state.json")).unwrap();
+        let revision = CheckpointRevision::from_bytes(&v3);
+        assert!(matches!(checkpoint_reconciliation_status(root.path(), "fork"), ReconciliationStatus::Ready { format: ARTIFACT_STATE_FORMAT, tabs: 2, .. }));
+        let mut changed = bindings.clone();
+        changed.tabs[0].tab_id = Some("document-other".into());
+        assert!(reconcile_checkpoint(root.path(), "fork", revision, changed).is_err());
+        reconcile_checkpoint(root.path(), "fork", revision, bindings).unwrap();
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), v3);
+    }
+
+    #[test]
+    fn explicit_reconciliation_rejects_stale_or_inexact_bindings() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("fork", Some(1), Some(5));
+        let address = format!("0x{}", "12".repeat(20));
+        save_profile_state(root.path(), "fork", &who, "0xab".into(), vec![("Bank".into(), address.clone())], vec![("Bank".into(), address.clone())], None).unwrap();
+        let dir = profile_dir(root.path(), "fork").unwrap();
+        let original = std::fs::read(dir.join("state.json")).unwrap();
+        let revision = CheckpointRevision::from_bytes(&original);
+        let binding = ArtifactBinding { name: "Bank".into(), address, artifact_id: Some(super::super::contract_state::ArtifactId("ab".repeat(32))), tab_id: None, tab_source: None };
+        let bindings = SavedArtifactBindings {
+            deployments: vec![binding.clone()],
+            tabs: vec![ArtifactBinding { tab_id: Some("document-bank".into()), tab_source: Some(TabSource::Attachment), ..binding }],
+        };
+        assert!(reconcile_checkpoint(root.path(), "fork", CheckpointRevision::Missing, bindings.clone()).is_err());
+        let mut missing = bindings.clone();
+        missing.tabs.clear();
+        assert!(reconcile_checkpoint(root.path(), "fork", revision, missing).is_err());
+        let mut unknown: Value = serde_json::from_slice(&original).unwrap();
+        unknown["metadata"]["unrecognized"] = json!(true);
+        let unknown = unknown.to_string();
+        std::fs::write(dir.join("state.json"), &unknown).unwrap();
+        assert!(reconcile_checkpoint(root.path(), "fork", revision, bindings.clone()).is_err());
+        assert!(matches!(checkpoint_reconciliation_status(root.path(), "fork"), ReconciliationStatus::Held { .. }));
+        assert!(reconcile_checkpoint(root.path(), "fork", CheckpointRevision::from_bytes(unknown.as_bytes()), bindings).is_err());
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), unknown.as_bytes());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn different_fork_provenance_is_not_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let previous = identity("fork", Some(1), Some(5));
+        save_profile_state(root.path(), "fork", &previous, "0xab".into(), vec![], vec![], None).unwrap();
+        let path = profile_dir(root.path(), "fork").unwrap().join("state.json");
+        let bytes = std::fs::read(&path).unwrap();
+        for next in [identity("fork", Some(2), Some(5)), identity("fork", Some(1), Some(6)),
+            NetworkIdentity { anchor_hash: Some(format!("0x{}", "cd".repeat(32))), ..previous.clone() }] {
+            assert!(save_profile_state(root.path(), "fork", &next, "0xcd".into(), vec![], vec![], None).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn linked_lock_is_not_opened_or_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("outside");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        let dir = checked_profile_dir(root.path(), "fork", true).unwrap();
+        let link = dir.join("save.lock");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sentinel, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_file(&sentinel, &link) {
+            if error.raw_os_error() == Some(1314) { return; }
+            panic!("{error}");
+        }
+        assert!(regular_open(&link).is_err());
+        assert!(lock_profile(&dir).is_err());
+        assert!(save_profile_state(root.path(), "fork", &identity("fork", Some(1), Some(5)), "0xab".into(), vec![], vec![], None).is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+        assert!(!dir.join("state.json").exists());
     }
 
     async fn with_rpc<F, Fut>(replies: Vec<(&'static str, Value, Value)>, run: F)
@@ -1149,6 +2010,7 @@ mod tests {
         for mutate in mutations {
             let mut state = DesktopState::new(root.path().to_owned(), 1.0);
             state.network_identity = Some(who.clone());
+            state.checkpoint_revision = CheckpointRevision::from_bytes(&before);
             let shared = Arc::new(Mutex::new(state));
             let during_dump = shared.clone();
             let result = save_running_profile_with_dump(&shared, move |_| async move {
@@ -1159,12 +2021,21 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         let mut state = DesktopState::new(root.path().to_owned(), 1.0);
-        state.network_identity = Some(who);
+        state.network_identity = Some(who.clone());
+        state.checkpoint_revision = CheckpointRevision::from_bytes(&before);
         let shared = Arc::new(Mutex::new(state));
-        // A current snapshot replaces the same profile's modern checkpoint.
+        // V2 has no artifact provenance. A current dump becomes a candidate, not a v2 overwrite.
+        let error = save_running_profile_with_dump(&shared, |_| async { Ok("0xabcd".into()) }).await.unwrap_err();
+        assert!(error.contains("candidate"));
+        assert!(shared.lock().unwrap().profile_state_held);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let fresh = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::new(fresh.path().to_owned(), 1.0);
+        state.network_identity = Some(who);
+        state.checkpoint_revision = CheckpointRevision::Missing;
+        let shared = Arc::new(Mutex::new(state));
         assert_eq!(save_running_profile_with_dump(&shared, |_| async { Ok("0xabcd".into()) }).await, Ok(true));
-        assert_eq!(read_checkpoint(root.path(), "").unwrap().unwrap().0.state, "0xabcd");
-        assert_ne!(std::fs::read(path).unwrap(), before);
+        assert_eq!(read_checkpoint(fresh.path(), "").unwrap().unwrap().0.state, "0xabcd");
     }
 
     #[tokio::test]
@@ -1174,6 +2045,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut state = DesktopState::new(root.path().to_owned(), 1.0);
         state.network_identity = Some(identity("", None, None));
+        state.checkpoint_revision = CheckpointRevision::Missing;
         let shared = Arc::new(Mutex::new(state));
         let (started, first_started) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
@@ -1207,6 +2079,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_writer_cannot_replace_a_newer_checkpoint() {
+        use super::super::session::DesktopState;
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let identity = identity("", None, None);
+        let state = || {
+            let mut state = DesktopState::new(root.path().to_owned(), 1.0);
+            state.network_identity = Some(identity.clone());
+            state.checkpoint_revision = CheckpointRevision::Missing;
+            Arc::new(Mutex::new(state))
+        };
+        let first = state();
+        let stale = state();
+        assert_eq!(save_running_profile_with_dump(&first, |_| async { Ok("0xaaaa".into()) }).await, Ok(true));
+        let target = profile_dir(root.path(), "").unwrap().join("state.json");
+        let saved = std::fs::read(&target).unwrap();
+        let error = save_running_profile_with_dump(&stale, |_| async { Ok("0xbbbb".into()) }).await.unwrap_err();
+        assert!(error.contains("changed since boot") && error.contains("candidate"));
+        assert!(stale.lock().unwrap().profile_state_held);
+        assert_eq!(std::fs::read(&target).unwrap(), saved);
+        let candidate = std::fs::read_dir(target.parent().unwrap()).unwrap().flatten()
+            .map(|entry| entry.path()).find(|path| path.file_name().unwrap().to_string_lossy().starts_with("state.candidate-")).unwrap();
+        let data: Value = serde_json::from_slice(&std::fs::read(candidate).unwrap()).unwrap();
+        assert_eq!(data["state"], "0xbbbb");
+        assert!(matches!(load_profile_state(root.path(), "", &identity, false), LoadOutcome::Deferred { .. }));
+    }
+
+    #[test]
+    fn revision_cas_rejects_an_older_present_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let who = identity("", None, None);
+        let bindings = SavedArtifactBindings { deployments: vec![], tabs: vec![] };
+        let (temp, path) = prepare_artifact_profile_state(root.path(), "", &who, false, "0xaaaa".into(), bindings.clone(), None).unwrap();
+        let first = publish_profile_state(temp, path.clone(), &who, CheckpointRevision::Missing).unwrap();
+        let (temp, _) = prepare_artifact_profile_state(root.path(), "", &who, false, "0xbbbb".into(), bindings.clone(), None).unwrap();
+        let second = publish_profile_state(temp, path.clone(), &who, first).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let (temp, _) = prepare_artifact_profile_state(root.path(), "", &who, false, "0xcccc".into(), bindings, None).unwrap();
+        assert!(publish_profile_state(temp, path.clone(), &who, first).unwrap_err().contains("changed since boot"));
+        assert_eq!(checkpoint_revision(&path).unwrap(), second);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_attached_tabs_round_trip_with_explicit_ids() {
+        use super::super::session::{DesktopState, Document};
+        use super::super::contract_state::{ArtifactId, Target};
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::new(root.path().to_owned(), 1.0);
+        state.network_identity = Some(identity("", None, None));
+        state.checkpoint_revision = CheckpointRevision::Missing;
+        let address = format!("0x{}", "ab".repeat(20));
+        let id = ArtifactId("cd".repeat(32));
+        for _ in 0..2 {
+            let mut doc = Document::new("Bank".into(), String::new(), 0);
+            doc.artifact_id = Some(id.clone());
+            doc.contract_view.target = Some(Target {
+                artifact_id: Some(id.clone()), contract: "Bank".into(), address: address.clone(),
+                deployment_id: None, network_epoch: state.network_epoch,
+            });
+            state.documents.push(doc);
+        }
+        let shared = Arc::new(Mutex::new(state));
+        assert!(save_running_profile_with_dump(&shared, |_| async { Ok("0xbeef".into()) }).await.unwrap());
+        assert!(!shared.lock().unwrap().profile_state_held);
+        let dir = profile_dir(root.path(), "").unwrap();
+        let data: Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(data["metadata"]["tabs"].as_array().unwrap().len(), 2);
+        assert_eq!(data["metadata"]["tabs"][0]["tab_source"], "attachment");
+        assert_ne!(data["metadata"]["tabs"][0]["tab_id"], data["metadata"]["tabs"][1]["tab_id"]);
+        let LoadOutcome::Restored { saved, .. } = load_profile_state(root.path(), "", &identity("", None, None), false) else { panic!("v3 tabs did not round trip") };
+        assert_eq!(saved.artifact_bindings.unwrap().tabs.len(), 2);
+    }
+
+    #[tokio::test]
     async fn failed_dump_or_load_never_replaces_the_last_good_checkpoint() {
         let sequence = vec![
             ("anvil_dumpState", json!([]), Value::Null),
@@ -1225,6 +2173,7 @@ mod tests {
             let mut state = DesktopState::new(root.path().to_owned(), 1.0);
             state.rpc = rpc;
             state.network_identity = Some(who);
+            state.checkpoint_revision = CheckpointRevision::from_bytes(&bytes);
             state.notice = "Previous switch failed.".into();
             let shared = Arc::new(Mutex::new(state));
             assert!(save_running_profile(&shared).await.is_err());

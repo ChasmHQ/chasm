@@ -5,43 +5,88 @@ use super::{
 use serde_json::{json, Value};
 use std::{process::Stdio, sync::Arc};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::{Child, Command},
 };
+
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 /// The child handle is deliberately independent of the serialized JSONL driver.
 /// Cancellation must never wait for a wedged engine response or stdin lock.
-pub(super) struct Killer(tokio::sync::Mutex<Option<ProcessTree>>);
+pub(super) struct Killer(
+    tokio::sync::Mutex<Option<ProcessTree>>,
+    #[cfg(windows)] Arc<NativeOwners>,
+);
 
 struct ProcessTree {
+    #[cfg(unix)]
     child: Child,
+    #[cfg(windows)]
+    child: WindowsChild,
+    termination: Option<bool>,
+    #[cfg(unix)]
+    pgid: i32,
     #[cfg(windows)]
     job: WindowsJob,
 }
 
 impl ProcessTree {
     fn terminate(&mut self) -> Result<(), GatewayError> {
-        #[cfg(windows)]
-        let terminated = self.job.terminate();
-        #[cfg(unix)]
-        let terminated = if let Some(pid) = self.child.id() {
-            // The unreaped child owns this process-group id; never kill by name.
-            let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        } else {
-            true
+        let terminated = match self.termination {
+            Some(true) => true,
+            _ => {
+                #[cfg(windows)]
+                let terminated = self.job.terminate();
+                #[cfg(unix)]
+                let terminated = {
+                    let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+                    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                };
+                self.termination = Some(terminated);
+                let _ = self.child.start_kill();
+                terminated
+            }
         };
-        let _ = self.child.start_kill();
         if terminated {
             Ok(())
         } else {
             Err(GatewayError::worker("Could not terminate the debugger process group; cleanup is unconfirmed."))
         }
     }
+
+    fn is_empty(&self) -> Result<bool, GatewayError> {
+        #[cfg(windows)]
+        { self.job.is_empty() }
+        #[cfg(unix)]
+        {
+            let result = unsafe { libc::kill(-self.pgid, 0) };
+            if result == 0 {
+                Ok(false)
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                Ok(true)
+            } else {
+                Err(GatewayError::worker("Could not inspect the debugger process group; cleanup is unconfirmed."))
+            }
+        }
+    }
+}
+
+async fn wait_until_empty(mut check: impl FnMut() -> Result<bool, GatewayError>) -> Result<(), GatewayError> {
+    loop {
+        if check()? {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 }
 
 impl Killer {
     pub async fn kill(&self) -> Result<(), GatewayError> {
+        #[cfg(all(windows, test))]
+        if self.1.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(GatewayError::worker("Synthetic debugger cleanup is unconfirmed."));
+        }
         self.kill_with_timeout(std::time::Duration::from_secs(5)).await
     }
 
@@ -53,6 +98,7 @@ impl Killer {
                 tree.child.wait().await.map_err(|_| GatewayError::worker(
                     "Could not wait for the debugger worker; cleanup is unconfirmed.",
                 ))?;
+                wait_until_empty(|| tree.is_empty()).await?;
             }
             guard.take();
             Ok(())
@@ -66,71 +112,408 @@ impl Drop for Killer {
     fn drop(&mut self) {
         if let Some(mut tree) = self.0.get_mut().take() {
             let _ = tree.terminate();
+            #[cfg(windows)]
+            if let WindowsChild::Native(process) = &tree.child {
+                let owner = NativeOwner { process: Arc::clone(process), job: tree.job.clone() };
+                self.1.track(owner.clone(), true);
+                let owners = Arc::clone(&self.1);
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn_blocking(move || owners.retry_one_blocking(owner));
+                }
+            }
         }
     }
 }
 
 #[cfg(windows)]
-struct WindowsJob(usize);
+#[derive(Clone)]
+struct WindowsJob(Arc<OwnedHandle>);
 
 #[cfg(windows)]
 impl WindowsJob {
-    fn attach(child: &Child) -> Result<Self, GatewayError> {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::{JobObjects::*, Threading::*},
-        };
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return Err(GatewayError::worker(
-                    "Could not create debugger process job.",
-                ));
-            }
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let configured = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &limits as *const _ as *const _,
-                std::mem::size_of_val(&limits) as u32,
-            );
-            let process = OpenProcess(
-                PROCESS_SET_QUOTA | PROCESS_TERMINATE,
-                0,
-                child.id().unwrap(),
-            );
-            let assigned = !process.is_null() && AssignProcessToJobObject(job, process) != 0;
-            if !process.is_null() {
-                CloseHandle(process);
-            }
-            if configured == 0 || !assigned {
-                CloseHandle(job);
-                return Err(GatewayError::worker(
-                    "Could not contain debugger subprocess in a process job.",
-                ));
-            }
-            Ok(Self(job as usize))
+    fn create() -> Result<Self, GatewayError> {
+        use windows_sys::Win32::System::JobObjects::*;
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(GatewayError::worker("Could not create debugger process job."));
         }
+        let job = Self(Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) }));
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe { SetInformationJobObject(job.0.as_raw_handle(), JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const _, std::mem::size_of_val(&limits) as u32) } == 0 {
+            return Err(GatewayError::worker("Could not configure debugger process job."));
+        }
+        Ok(job)
     }
 
     fn terminate(&self) -> bool {
-        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1) != 0 }
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0.as_raw_handle(), 1) != 0 }
+    }
+
+    fn is_empty(&self) -> Result<bool, GatewayError> {
+        use windows_sys::Win32::System::JobObjects::*;
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            QueryInformationJobObject(self.0.as_raw_handle(), JobObjectBasicAccountingInformation,
+                &mut accounting as *mut _ as *mut _, std::mem::size_of_val(&accounting) as u32,
+                std::ptr::null_mut())
+        };
+        if queried == 0 {
+            Err(GatewayError::worker("Could not inspect the debugger process job; cleanup is unconfirmed."))
+        } else {
+            Ok(accounting.ActiveProcesses == 0)
+        }
     }
 }
 
 #[cfg(windows)]
-impl Drop for WindowsJob {
+#[derive(Clone)]
+struct NativeOwner {
+    process: Arc<OwnedHandle>,
+    job: WindowsJob,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct NativeOwners(
+    std::sync::Mutex<Vec<(NativeOwner, bool)>>,
+    #[cfg(test)] pub std::sync::atomic::AtomicBool,
+);
+
+#[cfg(windows)]
+impl NativeOwners {
+    fn track(&self, owner: NativeOwner, unconfirmed: bool) {
+        let mut owners = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, status)) = owners.iter_mut().find(|(existing, _)| Arc::ptr_eq(&existing.process, &owner.process)) {
+            *status |= unconfirmed;
+        } else {
+            owners.push((owner, unconfirmed));
+        }
+    }
+
+    fn mark_unconfirmed(&self, process: &Arc<OwnedHandle>) {
+        if let Some((_, status)) = self.0.lock().unwrap_or_else(|e| e.into_inner())
+            .iter_mut().find(|(owner, _)| Arc::ptr_eq(&owner.process, process)) {
+            *status = true;
+        }
+    }
+
+    fn release(&self, process: &Arc<OwnedHandle>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|(owner, _)| !Arc::ptr_eq(&owner.process, process));
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    pub fn has_unconfirmed(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, status)| *status)
+    }
+
+    fn retry_one_blocking(&self, owner: NativeOwner) -> bool {
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{TerminateProcess, WaitForSingleObject}};
+        #[cfg(test)]
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            return false;
+        }
+        let _ = owner.job.terminate();
+        let _ = unsafe { TerminateProcess(owner.process.as_raw_handle(), 1) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut exited = false;
+        loop {
+            if unsafe { WaitForSingleObject(owner.process.as_raw_handle(), 25) } == WAIT_OBJECT_0 {
+                exited = true;
+            }
+            if exited && matches!(owner.job.is_empty(), Ok(true)) {
+                self.release(&owner.process);
+                return true;
+            }
+            if std::time::Instant::now() >= deadline { return false; }
+        }
+    }
+
+    fn retry_blocking(&self) -> bool {
+        let owners: Vec<_> = self.0.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter(|(_, unconfirmed)| *unconfirmed).map(|(owner, _)| owner.clone()).collect();
+        for owner in owners {
+            self.retry_one_blocking(owner);
+        }
+        !self.has_unconfirmed()
+    }
+
+    pub async fn retry(self: &Arc<Self>) -> Result<(), GatewayError> {
+        let owners = Arc::clone(self);
+        if tokio::task::spawn_blocking(move || owners.retry_blocking()).await
+            .map_err(|_| GatewayError::worker("Debugger cleanup task failed; ownership is retained."))? {
+            Ok(())
+        } else {
+            Err(GatewayError::worker("Debugger cleanup is unconfirmed; process and job remain owned for retry."))
+        }
+    }
+}
+
+#[cfg(windows)]
+enum WindowsChild {
+    Legacy(Child),
+    Native(Arc<OwnedHandle>),
+}
+
+#[cfg(windows)]
+impl WindowsChild {
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Legacy(child) => child.start_kill(),
+            Self::Native(process) => {
+                if unsafe { windows_sys::Win32::System::Threading::TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Legacy(child) => child.wait().await.map(|_| ()),
+            Self::Native(process) => {
+                let process = Arc::clone(process);
+                tokio::task::spawn_blocking(move || {
+                    match unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process.as_raw_handle(), u32::MAX) } {
+                        windows_sys::Win32::Foundation::WAIT_OBJECT_0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                }).await.map_err(std::io::Error::other)?
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn private_pipe(name: &str, first: bool) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, GatewayError> {
+    use windows_sys::Win32::{
+        Security::*,
+        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX},
+        System::{Pipes::*, Threading::{GetCurrentProcess, OpenProcessToken}},
+    };
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(GatewayError::worker("Could not inspect debugger pipe owner."));
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut length = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, std::ptr::null_mut(), 0, &mut length); }
+    if length < std::mem::size_of::<TOKEN_USER>() as u32 || length > 65536 {
+        return Err(GatewayError::worker("Could not inspect debugger pipe owner."));
+    }
+    let mut user = vec![0u64; (length as usize + 7) / 8];
+    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, user.as_mut_ptr().cast(), length, &mut length) } == 0 {
+        return Err(GatewayError::worker("Could not inspect debugger pipe owner."));
+    }
+    let sid = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let sid_size = unsafe { GetLengthSid(sid) } as usize;
+    if sid_size == 0 || sid_size > 65536 {
+        return Err(GatewayError::worker("Invalid debugger pipe owner SID."));
+    }
+    let acl_size = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() - 4 + sid_size;
+    let mut acl = vec![0u32; acl_size.div_ceil(4)];
+    let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
+    if unsafe { InitializeAcl(acl_ptr, acl_size as u32, ACL_REVISION) } == 0 ||
+        unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, 0x1000_0000, sid) } == 0 {
+        return Err(GatewayError::worker("Could not restrict debugger pipe access."));
+    }
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    if unsafe { InitializeSecurityDescriptor(&mut descriptor as *mut _ as _, 1) } == 0 ||
+        unsafe { SetSecurityDescriptorDacl(&mut descriptor as *mut _ as _, 1, acl_ptr, 0) } == 0 {
+        return Err(GatewayError::worker("Could not restrict debugger pipe access."));
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: &mut descriptor as *mut _ as _,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(std::ffi::OsStr::new(name)).chain(Some(0)).collect();
+    let first_flag = if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+    let raw = unsafe { CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX | first_flag | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        2, 65536, 65536, 0, &attributes) };
+    if raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(GatewayError::worker("Could not create private debugger pipe."));
+    }
+    // Tokio takes ownership even when reactor registration fails.
+    unsafe { tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(raw) }
+        .map_err(|_| GatewayError::worker("Could not register private debugger pipe."))
+}
+
+#[cfg(windows)]
+async fn spawn_native(command: &Command, owners: Arc<NativeOwners>) -> Result<(Arc<OwnedHandle>, WindowsJob, tokio::net::windows::named_pipe::NamedPipeServer), GatewayError> {
+    spawn_native_with_options(command, owners, std::time::Duration::from_secs(10), None, false).await
+}
+
+#[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum StartupFailure { Assign, Resume }
+
+#[cfg(windows)]
+async fn spawn_native_with_options(command: &Command, owners: Arc<NativeOwners>, connect_limit: std::time::Duration, failure: Option<StartupFailure>, test_impostor: bool)
+    -> Result<(Arc<OwnedHandle>, WindowsJob, tokio::net::windows::named_pipe::NamedPipeServer), GatewayError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::{JobObjects::*, Threading::*};
+    let name = format!(r"\\.\pipe\chasm-debugger-{}", &super::random_id()[..32]);
+    let mut pipe = Some(private_pipe(&name, true)?);
+    let job = WindowsJob::create()?;
+    let std_command = command.as_std();
+    #[cfg(test)]
+    let test_pause = std_command.get_args().any(|arg| arg.to_string_lossy().ends_with("mock_native_worker.ps1"));
+    let program: Vec<u16> = std_command.get_program().encode_wide().chain(Some(0)).collect();
+    let cwd: Vec<u16> = std_command.get_current_dir().ok_or_else(|| GatewayError::worker("Missing debugger service directory."))?
+        .as_os_str().encode_wide().chain(Some(0)).collect();
+    // Windows CreateProcess quoting for the single absolute executable argument.
+    let quoted = std_command.get_program().to_string_lossy().replace('"', "\\\"");
+    let mut command_line = format!("\"{quoted}\"");
+    #[cfg(test)]
+    for arg in std_command.get_args() {
+        command_line.push_str(&format!(" \"{}\"", arg.to_string_lossy().replace('"', "\\\"")));
+    }
+    command_line.push_str(&format!(" --pipe {name} --parent-pid {}", std::process::id()));
+    let mut args: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std_command.get_envs()
+        .filter_map(|(key, value)| value.map(|value| (key.to_os_string(), value.to_os_string()))).collect();
+    env.sort_by(|a, b| a.0.to_string_lossy().to_lowercase().cmp(&b.0.to_string_lossy().to_lowercase()));
+    let mut environment = Vec::new();
+    for (key, value) in env {
+        let entry: Vec<u16> = key.encode_wide().chain(Some('=' as u16)).chain(value.encode_wide()).chain(Some(0)).collect();
+        if entry[..entry.len()-1].contains(&0) {
+            return Err(GatewayError::worker("Invalid debugger worker environment."));
+        }
+        environment.extend(entry);
+    }
+    environment.push(0);
+    if environment.len() == 1 { environment.push(0); }
+    let (process, thread, pid) = {
+        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { CreateProcessW(program.as_ptr(), args.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.as_ptr().cast(), cwd.as_ptr(),
+            &startup, &mut info) } == 0 {
+            return Err(GatewayError::worker("Could not start the bundled native debugger worker."));
+        }
+        (Arc::new(unsafe { OwnedHandle::from_raw_handle(info.hProcess) }),
+            unsafe { OwnedHandle::from_raw_handle(info.hThread) }, info.dwProcessId)
+    };
+    owners.track(NativeOwner { process: Arc::clone(&process), job: job.clone() }, false);
+    let mut pending = SuspendedNative { process, job: Some(job), owners, armed: true };
+    #[cfg(test)]
+    let mut impostor = if test_impostor {
+        Some(std::fs::OpenOptions::new().read(true).write(true).open(&name)
+            .map_err(|_| GatewayError::worker("Could not connect synthetic debugger impostor."))?)
+    } else { None };
+    #[cfg(not(test))]
+    let _ = test_impostor;
+    let started = async {
+        if matches!(failure, Some(StartupFailure::Assign)) || unsafe { AssignProcessToJobObject(pending.job.as_ref().unwrap().0.as_raw_handle(), pending.process.as_raw_handle()) } == 0 {
+            return Err(GatewayError::worker("Could not assign suspended debugger worker to its job."));
+        }
+        let mut in_job = 0;
+        if unsafe { IsProcessInJob(pending.process.as_raw_handle(), pending.job.as_ref().unwrap().0.as_raw_handle(), &mut in_job) } == 0 || in_job == 0 {
+            return Err(GatewayError::worker("Could not verify debugger worker containment."));
+        }
+        #[cfg(test)]
+        if test_pause { tokio::time::sleep(std::time::Duration::from_millis(250)).await; }
+        if matches!(failure, Some(StartupFailure::Resume)) || unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(GatewayError::worker("Could not resume contained debugger worker."));
+        }
+        let deadline = tokio::time::Instant::now() + connect_limit;
+        loop {
+            match tokio::time::timeout_at(deadline, pipe.as_ref().unwrap().connect()).await {
+                Ok(Ok(())) => (),
+                Ok(Err(_)) => return Err(GatewayError::worker("Debugger pipe connection failed.")),
+                Err(_) => return Err(GatewayError::worker("Debugger pipe connection timed out.")),
+            }
+            if verified_pipe_client(pipe.as_ref().unwrap(), pid) {
+                return Ok(());
+            }
+            let replacement = loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(GatewayError::worker("Debugger pipe client identity is unconfirmed."));
+                }
+                match private_pipe(&name, false) {
+                    Ok(next) => break next,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                }
+            };
+            #[cfg(test)]
+            drop(impostor.take());
+            let rejected = pipe.take().unwrap();
+            rejected.disconnect().map_err(|_| GatewayError::worker("Could not reject debugger pipe client."))?;
+            drop(rejected);
+            pipe = Some(replacement);
+        }
+    }.await;
+    drop(thread);
+    if let Err(error) = started {
+        if pending.cleanup().await.is_err() {
+            return Err(GatewayError::worker("Debugger startup failed; termination is unconfirmed and handles remain owned for retry."));
+        }
+        return Err(error);
+    }
+    pending.armed = false;
+    pending.owners.release(&pending.process);
+    Ok((Arc::clone(&pending.process), pending.job.take().unwrap(), pipe.unwrap()))
+}
+
+#[cfg(windows)]
+fn verified_pipe_client(pipe: &tokio::net::windows::named_pipe::NamedPipeServer, pid: u32) -> bool {
+    let mut client_pid = 0;
+    (unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client_pid) } != 0)
+        && client_pid == pid
+}
+
+#[cfg(windows)]
+struct SuspendedNative {
+    process: Arc<OwnedHandle>,
+    job: Option<WindowsJob>,
+    owners: Arc<NativeOwners>,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl SuspendedNative {
+    async fn cleanup(&mut self) -> Result<(), GatewayError> {
+        self.armed = false;
+        self.owners.mark_unconfirmed(&self.process);
+        let owners = Arc::clone(&self.owners);
+        let owner = NativeOwner { process: Arc::clone(&self.process), job: self.job.as_ref().unwrap().clone() };
+        if tokio::task::spawn_blocking(move || owners.retry_one_blocking(owner)).await
+            .map_err(|_| GatewayError::worker("Debugger cleanup task failed; ownership is retained."))? {
+            Ok(())
+        } else {
+            Err(GatewayError::worker("Debugger cleanup is unconfirmed; process and job remain owned for retry."))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SuspendedNative {
     fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+        if !self.armed { return; }
+        self.owners.mark_unconfirmed(&self.process);
+        let owners = Arc::clone(&self.owners);
+        let owner = NativeOwner { process: Arc::clone(&self.process), job: self.job.as_ref().unwrap().clone() };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || owners.retry_one_blocking(owner));
         }
     }
 }
 
 struct Driver {
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    input: Box<dyn AsyncWrite + Unpin + Send>,
+    output: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
     next_id: u64,
 }
 
@@ -143,7 +526,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn spawn(config: &Config, provider_env: Option<&str>) -> Result<Arc<Self>, GatewayError> {
+    pub async fn spawn(config: &Config, provider_env: Option<&str>, #[cfg(windows)] owners: Arc<NativeOwners>) -> Result<Arc<Self>, GatewayError> {
         // Both backends use the same bounded JSONL transport and process containment.
         // Native is an explicit selection; never silently fall back to Python.
         let mut command = if let Some(path) = &config.native_worker {
@@ -151,7 +534,12 @@ impl Worker {
             if !native.is_file() {
                 return Err(GatewayError::worker("The bundled native debugger worker is unavailable; build or install the native payload."));
             }
-            Command::new(native)
+            let mut command = Command::new(native);
+            #[cfg(test)]
+            if let Some(script) = &config.worker_script {
+                command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script);
+            }
+            command
         } else {
             // Keep the venv's interpreter symlink: Python finds pyvenv.cfg beside it.
             let python = std::path::absolute(&config.python).map_err(|_| GatewayError::unavailable())?;
@@ -226,8 +614,36 @@ impl Worker {
         }
         #[cfg(unix)]
         command.process_group(0);
-        // Hide the service's console window when spawned from the desktop build;
-        // piped stdio is unaffected, so the JSONL driver still works the same.
+        #[cfg(windows)]
+        if config.native_worker.is_some() {
+            #[cfg(test)]
+            let native = if config.worker_script.as_deref() == Some(std::path::Path::new("test-probe-timeout")) {
+                spawn_native_with_options(&command, Arc::clone(&owners), std::time::Duration::from_millis(100), None, false).await
+            } else if config.worker_script.as_deref() == Some(std::path::Path::new("test-assign-failure")) {
+                spawn_native_with_options(&command, Arc::clone(&owners), std::time::Duration::from_secs(1), Some(StartupFailure::Assign), false).await
+            } else {
+                spawn_native(&command, Arc::clone(&owners)).await
+            };
+            #[cfg(not(test))]
+            let native = spawn_native(&command, Arc::clone(&owners)).await;
+            let (child, job, pipe) = native?;
+            let (read, write) = tokio::io::split(pipe);
+            return Ok(Arc::new(Self {
+                driver: tokio::sync::Mutex::new(Driver {
+                    input: Box::new(write),
+                    output: BufReader::new(Box::new(read)),
+                    next_id: 0,
+                }),
+                killer: Arc::new(Killer(tokio::sync::Mutex::new(Some(ProcessTree {
+                    child: WindowsChild::Native(child),
+                    job,
+                    termination: None,
+                })), Arc::clone(&owners))),
+                stderr: tokio::spawn(async {}),
+                secrets,
+                native: true,
+            }));
+        }
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|_| {
@@ -237,37 +653,49 @@ impl Worker {
                 GatewayError::unavailable()
             }
         })?;
+        #[cfg(unix)]
+        let pgid = child.id().unwrap() as i32;
         #[cfg(windows)]
-        let job = match WindowsJob::attach(&child) {
+        let job = match WindowsJob::create() {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.start_kill();
                 return Err(error);
             }
         };
-        let input = child.stdin.take().unwrap();
-        let output = BufReader::new(child.stdout.take().unwrap());
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::{JobObjects::AssignProcessToJobObject, Threading::*};
+            let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id().unwrap()) };
+            if process.is_null() || unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), process) } == 0 {
+                if !process.is_null() { unsafe { windows_sys::Win32::Foundation::CloseHandle(process); } }
+                let _ = child.start_kill();
+                return Err(GatewayError::worker("Could not contain legacy debugger subprocess in a process job."));
+            }
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(process); }
+        }
+        let input: Box<dyn AsyncWrite + Unpin + Send> = Box::new(child.stdin.take().unwrap());
+        let output: Box<dyn AsyncRead + Unpin + Send> = Box::new(child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();
-        // Drain fixed-size chunks, deliberately retain/log none of the possibly secret output.
         let stderr = tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
             while let Ok(count) = stderr.read(&mut chunk).await {
-                if count == 0 {
-                    break;
-                }
+                if count == 0 { break; }
             }
         });
         Ok(Arc::new(Self {
-            driver: tokio::sync::Mutex::new(Driver {
-                input,
-                output,
-                next_id: 0,
-            }),
+            driver: tokio::sync::Mutex::new(Driver { input, output: BufReader::new(output), next_id: 0 }),
             killer: Arc::new(Killer(tokio::sync::Mutex::new(Some(ProcessTree {
+                #[cfg(unix)]
                 child,
                 #[cfg(windows)]
+                child: WindowsChild::Legacy(child),
+                termination: None,
+                #[cfg(unix)]
+                pgid,
+                #[cfg(windows)]
                 job,
-            })))),
+            })), #[cfg(windows)] Arc::clone(&owners))),
             stderr,
             secrets,
             native: config.native_worker.is_some(),
@@ -359,7 +787,7 @@ impl Drop for Worker {
     }
 }
 
-async fn bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<Vec<u8>, GatewayError> {
+async fn bounded_line(reader: &mut BufReader<Box<dyn AsyncRead + Unpin + Send>>) -> Result<Vec<u8>, GatewayError> {
     let mut line = Vec::new();
     loop {
         let bytes = reader
@@ -388,17 +816,201 @@ async fn bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<Vec<u8>, Ga
 
 #[cfg(test)]
 mod tests {
-    use super::Killer;
+    use super::{wait_until_empty, GatewayError, Killer};
     use std::time::Duration;
+    #[cfg(windows)]
+    use std::{process::Stdio, sync::Arc};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn suspended_spawn_failures_terminate_process_and_empty_job() {
+        use super::{spawn_native_with_options, StartupFailure};
+        use tokio::process::Command;
+        for failure in [Some(StartupFailure::Assign), Some(StartupFailure::Resume), None] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.current_dir(std::env::temp_dir()).env_clear();
+            let error = match spawn_native_with_options(&command, Arc::new(super::NativeOwners::default()), Duration::from_millis(150), failure, false).await {
+                Ok(_) => panic!("test harness unexpectedly connected as a native worker"),
+                Err(error) => error,
+            };
+            assert!(!error.message.contains("unconfirmed"), "{}", error.message);
+            match failure {
+                Some(StartupFailure::Assign) => assert!(error.message.contains("assign")),
+                Some(StartupFailure::Resume) => assert!(error.message.contains("resume")),
+                None => assert!(error.message.contains("timed out")),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_startup_cleanup_yields_runtime_and_retains_retryable_owner() {
+        use super::{spawn_native_with_options, NativeOwners, StartupFailure};
+        let owners = Arc::new(NativeOwners::default());
+        owners.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let task_owners = Arc::clone(&owners);
+        let task = tokio::spawn(async move {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command.current_dir(std::env::temp_dir()).env_clear();
+            spawn_native_with_options(&command, task_owners, Duration::from_secs(1),
+                Some(StartupFailure::Assign), false).await.err().unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !owners.has_pending() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(80), tokio::time::sleep(Duration::from_millis(20))).await.unwrap();
+        assert!(!task.is_finished(), "cleanup blocked the async runtime");
+        let error = task.await.unwrap();
+        assert!(error.message.contains("unconfirmed"));
+        assert!(owners.has_pending());
+        owners.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        owners.retry().await.unwrap();
+        assert!(!owners.has_pending());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replacement_pipe_reserves_name_before_original_closes() {
+        let name = format!(r"\\.\pipe\chasm-debugger-{}", &super::super::random_id()[..32]);
+        let first = super::private_pipe(&name, true).unwrap();
+        let replacement = super::private_pipe(&name, false).unwrap();
+        drop(first);
+        assert!(super::private_pipe(&name, true).is_err());
+        drop(replacement);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn untrusted_named_pipe_client_is_rejected_by_pid() {
+        use super::{private_pipe, verified_pipe_client};
+        let name = format!(r"\\.\pipe\chasm-debugger-{}", &super::super::random_id()[..32]);
+        let pipe = private_pipe(&name, true).unwrap();
+        let client = std::thread::spawn(move || std::fs::OpenOptions::new().read(true).write(true).open(name));
+        pipe.connect().await.unwrap();
+        let client = client.join().unwrap().unwrap();
+        assert!(!verified_pipe_client(&pipe, u32::MAX));
+        pipe.disconnect().unwrap();
+        drop(client);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn early_descendant_is_contained_and_job_kill_reaps_it() {
+        use super::{spawn_native_with_options, WindowsChild};
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::{JobObjects::IsProcessInJob, Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION}},
+        };
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let powershell = std::path::PathBuf::from(&system)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/debugger/mock_native_worker.ps1");
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new(powershell);
+        command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(fixture).current_dir(dir.path()).env_clear().env("TEMP", dir.path());
+        for key in ["SystemRoot", "WINDIR", "PATH"] {
+            if let Some(value) = std::env::var_os(key) { command.env(key, value); }
+        }
+        let (process, job, pipe) = spawn_native_with_options(&command, Arc::new(super::NativeOwners::default()), Duration::from_secs(10), None, true).await.unwrap();
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::new();
+        let count = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await.unwrap().unwrap();
+        assert!(count > 0);
+        let pid: u32 = line.trim().parse().unwrap();
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x0010_0000, 0, pid) };
+        assert!(!raw.is_null());
+        let descendant = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut in_job = 0;
+        assert_ne!(unsafe { IsProcessInJob(descendant.as_raw_handle(), job.0.as_raw_handle(), &mut in_job) }, 0);
+        assert_ne!(in_job, 0, "descendant escaped before JSONL exchange");
+        assert_eq!(unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+        assert!(job.terminate());
+        let mut child = WindowsChild::Native(process);
+        child.wait().await.unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(descendant.as_raw_handle(), 5000) }, WAIT_OBJECT_0);
+        tokio::time::timeout(Duration::from_secs(5), super::wait_until_empty(|| job.is_empty())).await.unwrap().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "set CHASM_TEST_NATIVE_WORKER to the absolute offline-built chasm-native-worker.exe"]
+    async fn native_worker_jsonl_and_job_cleanup() {
+        use super::{Config, Worker, WindowsChild};
+        use std::path::PathBuf;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        let binary = PathBuf::from(std::env::var_os("CHASM_TEST_NATIVE_WORKER").expect("set CHASM_TEST_NATIVE_WORKER"));
+        assert!(binary.is_absolute() && binary.is_file());
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(dir.path().to_path_buf(), None, None, None);
+        config.native_worker = Some(binary);
+        config.providers.clear();
+        config.service_dir = dir.path().to_path_buf();
+        let worker = Worker::spawn(&config, None, Arc::new(super::NativeOwners::default())).await.unwrap();
+        let hello = worker.hello().await.unwrap();
+        assert!(hello.get("protocol").is_some());
+        let mut guard = worker.killer.0.lock().await;
+        let tree = guard.as_mut().unwrap();
+        let WindowsChild::Native(process) = &tree.child else { panic!("native worker expected") };
+        let mut contained = 0;
+        assert_ne!(unsafe { IsProcessInJob(process.as_raw_handle(), tree.job.0.as_raw_handle(), &mut contained) }, 0);
+        assert_ne!(contained, 0);
+        tree.termination = Some(false);
+        drop(guard);
+        worker.killer.kill().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "set CHASM_TEST_NATIVE_WORKER to the absolute offline-built chasm-native-worker.exe"]
+    async fn native_worker_rejects_wrong_server_pid_before_jsonl() {
+        let binary = std::path::PathBuf::from(std::env::var_os("CHASM_TEST_NATIVE_WORKER").expect("set CHASM_TEST_NATIVE_WORKER"));
+        assert!(binary.is_absolute() && binary.is_file());
+        let name = format!(r"\\.\pipe\chasm-debugger-{}", &super::super::random_id()[..32]);
+        let _pipe = super::private_pipe(&name, true).unwrap();
+        let mut child = std::process::Command::new(binary)
+            .args(["--pipe", &name, "--parent-pid", &u32::MAX.to_string()])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(move || child.wait()))
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(status.code(), Some(3), "native worker must reject the wrong pipe server PID");
+    }
 
     #[tokio::test]
     async fn cleanup_lock_wait_is_bounded_and_retryable() {
-        let killer = Killer(tokio::sync::Mutex::new(None));
+        let killer = Killer(tokio::sync::Mutex::new(None), #[cfg(windows)] Arc::new(super::NativeOwners::default()));
         let guard = killer.0.lock().await;
         let error = killer.kill_with_timeout(Duration::from_millis(10)).await.unwrap_err();
         assert!(error.message.contains("unconfirmed"));
         drop(guard);
         assert!(killer.kill_with_timeout(Duration::from_secs(1)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_until_containment_is_empty() {
+        let mut checks = 0;
+        let result = tokio::time::timeout(Duration::from_secs(1), wait_until_empty(|| {
+            checks += 1;
+            Ok(checks >= 2)
+        })).await;
+        assert!(result.unwrap().is_ok());
+        assert_eq!(checks, 2);
+    }
+
+    #[tokio::test]
+    async fn cleanup_does_not_confirm_nonempty_or_uninspectable_containment() {
+        let pending = tokio::time::timeout(Duration::from_millis(40), wait_until_empty(|| Ok(false))).await;
+        assert!(pending.is_err());
+
+        let error = wait_until_empty(|| Err(GatewayError::worker("Inspection failed; cleanup is unconfirmed.")))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("unconfirmed"));
     }
 }
 

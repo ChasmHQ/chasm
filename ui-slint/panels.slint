@@ -217,9 +217,20 @@ export component Splitter inherits Rectangle {
     in property <float> extent;
     private property <float> initial;
     private property <length> origin;
-    background: touch.has-hover || touch.pressed ? Theme.edge : Theme.line;
+    background: touch.has-hover || touch.pressed || keyboard.has-focus ? Theme.edge : Theme.line;
     forward-focus: keyboard;
+    // Slint has no splitter role; expose the adjustable extent as a slider.
+    accessible-role: slider;
+    accessible-label: root.zone == 0 ? "Resize left panel" : root.zone == 2 ? "Resize right panel" : "Resize bottom panel";
+    accessible-enabled: !PanelData.blocked;
+    accessible-orientation: root.horizontal ? Orientation.vertical : Orientation.horizontal;
+    accessible-value: root.extent;
+    accessible-value-step: 20;
+    accessible-action-increment => { if !PanelData.blocked { PanelLogic.resize(root.zone, root.extent + 20); } }
+    accessible-action-decrement => { if !PanelData.blocked { PanelLogic.resize(root.zone, root.extent - 20); } }
+    accessible-action-set-value(value) => { if !PanelData.blocked && value.is-float() { PanelLogic.resize(root.zone, value.to-float()); } }
     touch := TouchArea {
+        enabled: !PanelData.blocked;
         mouse-cursor: root.horizontal ? ns-resize : ew-resize;
         pointer-event(event) => {
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
@@ -229,16 +240,17 @@ export component Splitter inherits Rectangle {
             }
         }
         moved => {
-            if self.pressed {
+            if self.pressed && !PanelData.blocked {
                 if root.horizontal { PanelLogic.resize(root.zone, root.initial - (self.absolute-position.y + self.mouse-y - root.origin) / (1px * Theme.zoom)); }
                 else { PanelLogic.resize(root.zone, root.initial + (root.zone == 0 ? 1 : -1) * (self.absolute-position.x + self.mouse-x - root.origin) / (1px * Theme.zoom)); }
             }
         }
     }
     keyboard := FocusScope {
+        enabled: !PanelData.blocked;
         key-pressed(event) => {
-            if event.text == Key.LeftArrow || event.text == Key.UpArrow { PanelLogic.resize(root.zone, root.extent + (root.zone == 0 ? -20 : 20)); return accept; }
-            if event.text == Key.RightArrow || event.text == Key.DownArrow { PanelLogic.resize(root.zone, root.extent + (root.zone == 0 ? 20 : -20)); return accept; }
+            if !PanelData.blocked && (root.horizontal ? event.text == Key.UpArrow : event.text == Key.LeftArrow) { PanelLogic.resize(root.zone, root.extent + (root.zone == 0 ? -20 : 20)); return accept; }
+            if !PanelData.blocked && (root.horizontal ? event.text == Key.DownArrow : event.text == Key.RightArrow) { PanelLogic.resize(root.zone, root.extent + (root.zone == 0 ? 20 : -20)); return accept; }
             return reject;
         }
     }

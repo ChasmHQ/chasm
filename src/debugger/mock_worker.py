@@ -10,13 +10,22 @@ record = Path(sys.argv[0]).with_suffix(".record")
 for line in sys.stdin:
     request = json.loads(line)
     with record.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(request) + "\n")
+        handle.write(json.dumps({**request, "workerPid": os.getpid()}) + "\n")
     method = request["method"]
     params = request.get("params", {})
     if method == "hello":
         result = {"protocol": "chasm-web-debugger/1", "available": True}
     elif method == "start":
-        result = {"status": {"state": "paused"}, "pc": 0, "params": params}
+        capture = json.loads(Path(params["capture_path"]).read_text(encoding="utf-8"))
+        if capture.get("mockStartFailure"):
+            print(json.dumps({"id": request["id"], "error": {"code": "start_failed", "message": "synthetic start failure"}}), flush=True)
+            continue
+        if capture.get("mockHoldStart"):
+            for _ in range(1000):
+                if record.with_suffix(".release").exists():
+                    break
+                time.sleep(0.01)
+        result = {"status": {"state": "paused"}, "pc": 0, "params": params, "workerPid": os.getpid()}
     elif params.get("action") == "hang":
         # Verify independent cancellation kills a descendant, not just the service.
         descendant = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(120)"])

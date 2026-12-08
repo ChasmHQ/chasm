@@ -3,7 +3,7 @@
 use super::execution::{compare_receipt, drain_transaction, export_witness};
 use super::headers::validate_headers;
 use super::metadata::{fork_metadata, replay_metadata};
-use super::rpc::{MetadataRpc, Rpc};
+use super::rpc::{CapabilityRpc, MetadataRpc, Rpc};
 use super::validation::{
     ForkError, ForkResult, MAINNET_GENESIS, address, cancun, fail, hash32, integer, integer_u64, logs, native_request, obj, quantity_word, required, sequence,
 };
@@ -193,6 +193,7 @@ pub fn validate_metadata(metadata: &Json) -> ForkResult<&Json> {
 pub struct ForkPlan {
     metadata: Json,
     rpc_url: Option<String>,
+    rpc: Option<chasm_revm_core::ForkRpcCapability>,
     pub saved_witness: Option<Json>,
     pub baseline_report: Option<Json>,
 }
@@ -200,7 +201,13 @@ pub struct ForkPlan {
 impl ForkPlan {
     pub fn new(metadata: &Json, rpc_url: Option<String>, witness: Option<Json>, baseline_report: Option<Json>) -> ForkResult<Self> {
         let metadata = validate_metadata(metadata)?.clone();
-        Ok(Self { metadata, rpc_url, saved_witness: witness, baseline_report })
+        Ok(Self { metadata, rpc_url, rpc: None, saved_witness: witness, baseline_report })
+    }
+
+    pub fn with_rpc(metadata: &Json, rpc: chasm_revm_core::ForkRpcCapability, witness: Option<Json>, baseline_report: Option<Json>) -> ForkResult<Self> {
+        let mut plan = Self::new(metadata, None, witness, baseline_report)?;
+        plan.rpc = Some(rpc);
+        Ok(plan)
     }
 
     pub fn kind(&self) -> &str {
@@ -246,7 +253,7 @@ impl ForkPlan {
 
     pub fn chain_config(&self, witness: Option<&Json>, offline: bool) -> ForkResult<Json> {
         let witness = witness.or(self.saved_witness.as_ref());
-        let offline = offline || self.rpc_url.is_none();
+        let offline = offline || (self.rpc_url.is_none() && self.rpc.is_none());
         let empty = witness.is_none_or(|witness| matches!(witness, Json::Obj(entries) if entries.is_empty()) || *witness == Json::Null);
         if offline && empty {
             return fail("offline fork requires a saved remote-state witness");
@@ -304,9 +311,20 @@ impl ForkPlan {
         ]))
     }
 
-    pub fn new_chain(&self, witness: Option<&Json>, offline: bool, enforce: bool) -> PlanResult<chasm_revm_core::DebugEngine> {
+    fn build_chain(&self, witness: Option<&Json>, offline: bool) -> ForkResult<chasm_revm_core::DebugEngine> {
         let config = self.chain_config(witness, offline)?.dumps_sorted();
-        let chain = native_chain(&config)?;
+        if !offline {
+            if let Some(rpc) = &self.rpc {
+                let invalid = || ForkError("cannot construct strict fork chain (endpoint details redacted)".to_string());
+                let config = chasm_revm_core::ForkConfig::from_json(&config).map_err(|_| invalid())?;
+                return chasm_revm_core::DebugEngine::fork_with_rpc(config, rpc.clone()).map_err(|_| invalid());
+            }
+        }
+        native_chain(&config)
+    }
+
+    pub fn new_chain(&self, witness: Option<&Json>, offline: bool, enforce: bool) -> PlanResult<chasm_revm_core::DebugEngine> {
+        let chain = self.build_chain(witness, offline)?;
         self.prepare_chain(&chain, enforce)?;
         Ok(chain)
     }
@@ -315,8 +333,7 @@ impl ForkPlan {
         if target.is_some() && self.kind() == "replay" {
             return Err(ForkError("historical baseline cannot override the target transaction".to_string()).into());
         }
-        let config = self.chain_config(witness, offline)?.dumps_sorted();
-        let chain = native_chain(&config)?;
+        let chain = self.build_chain(witness, offline)?;
         let prefix = self.prepare_chain(&chain, enforce)?;
         let request = match target {
             Some(target) => Some(native_request(target)?.clone()),
@@ -356,4 +373,64 @@ pub fn prepare_fork(rpc_url: &str, block_number: u64) -> ForkResult<ForkPlan> {
     let mut rpc = MetadataRpc::new(rpc_url)?;
     let metadata = fork_metadata(&mut rpc as &mut dyn Rpc, block_number)?;
     ForkPlan::new(&metadata, Some(rpc_url.to_string()), None, None)
+}
+
+pub fn prepare_replay_with_rpc(rpc: chasm_revm_core::ForkRpcCapability, tx_hash: &str) -> ForkResult<ForkPlan> {
+    hash32(&Json::from(tx_hash), "transaction hash")?;
+    let metadata = replay_metadata(&mut CapabilityRpc(rpc.clone()), tx_hash)?;
+    ForkPlan::with_rpc(&metadata, rpc, None, None)
+}
+
+pub fn prepare_fork_with_rpc(rpc: chasm_revm_core::ForkRpcCapability, block_number: u64) -> ForkResult<ForkPlan> {
+    let metadata = fork_metadata(&mut CapabilityRpc(rpc.clone()), block_number)?;
+    ForkPlan::with_rpc(&metadata, rpc, None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn capability_fork_keeps_endpoint_out_of_config() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let parent_hash = format!("0x{}", "aa".repeat(32));
+        let target_hash = format!("0x{}", "bb".repeat(32));
+        let parent = json!({
+            "number": format!("{:#x}", 19_999_999u64), "hash": parent_hash,
+            "parentHash": format!("0x{}", "cc".repeat(32)), "timestamp": "0x6688a000"
+        });
+        let target = json!({
+            "number": format!("{:#x}", 20_000_000u64), "hash": target_hash,
+            "parentHash": parent_hash, "timestamp": "0x6688a00c",
+            "miner": format!("0x{}", "11".repeat(20)), "gasLimit": "0x1c9c380",
+            "baseFeePerGas": "0x1", "mixHash": format!("0x{}", "22".repeat(32)),
+            "excessBlobGas": "0x0", "gasUsed": "0x0", "blobGasUsed": "0x0",
+            "parentBeaconBlockRoot": format!("0x{}", "33".repeat(32)), "transactions": []
+        });
+        let rpc = chasm_revm_core::ForkRpcCapability::new(move |method, params, _| {
+            recorded.lock().unwrap().push(method.to_owned());
+            match method {
+                "eth_chainId" => Ok(json!("0x1")),
+                "eth_getBlockByNumber" if params[0] == "0x0" => Ok(json!({"number":"0x0", "hash": MAINNET_GENESIS})),
+                "eth_getBlockByNumber" if params[0] == parent["number"] => Ok(parent.clone()),
+                "eth_getBlockByNumber" if params[0] == target["number"] => Ok(target.clone()),
+                "eth_getBlockByHash" if params[0] == parent["hash"] => Ok(parent.clone()),
+                "eth_getBalance" => Ok(json!("0x1")),
+                "eth_getTransactionCount" => Ok(json!("0x0")),
+                "eth_getCode" => Ok(json!("0x")),
+                _ => Err(chasm_revm_core::ForkError("unexpected callback request".into())),
+            }
+        });
+        let plan = prepare_fork_with_rpc(rpc, 20_000_000).unwrap();
+        let config = plan.chain_config(None, false).unwrap();
+        assert_eq!(config.get("rpc_url"), Some(&Json::Null));
+        assert!(!config.dumps_sorted().contains("127.0.0.1"));
+        let chain = plan.new_chain(None, false, true).unwrap();
+        assert!(chain.export_fork().unwrap().contains("block_hashes"));
+        assert!(plan.chain_config(None, true).is_err());
+        assert!(calls.lock().unwrap().iter().any(|method| method == "eth_chainId"));
+    }
 }

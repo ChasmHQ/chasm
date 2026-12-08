@@ -794,9 +794,9 @@ fn apply_delivery(
                         if matches!(acceptance, Acceptance::Cancel(_)) {
                             state.debug.track_cancelled_launch(&value);
                         }
-                        if let Some(operation) = operation {
-                            match &acceptance {
-                                Acceptance::Accepted if !acknowledgement => {
+                        match &acceptance {
+                            Acceptance::Accepted if !acknowledgement => {
+                                if let Some(operation) = operation {
                                     let completion = state
                                         .debug
                                         .envelope
@@ -813,17 +813,19 @@ fn apply_delivery(
                                         state.console.finish(operation.entry, Err("Could not attribute this debugger result to the command; refresh before retrying.".into()));
                                     }
                                 }
-                                Acceptance::Ignored | Acceptance::Cancel(_) => {
-                                    if state.debug.accepts(ticket) {
-                                        let error = "Debugger returned an out-of-order or unexpected session response; refresh before retrying.".to_string();
-                                        state.console.finish(operation.entry, Err(error.clone()));
-                                        state.debug.failure(ticket, error);
-                                    } else {
-                                        state.console.cancel(operation.entry, "Command was cancelled or superseded; late response ignored.");
-                                    }
-                                }
-                                _ => {}
                             }
+                            Acceptance::Ignored | Acceptance::Cancel(_) => {
+                                if state.debug.accepts(ticket) {
+                                    let error = "Debugger returned an out-of-order or unexpected session response; refresh before retrying.".to_string();
+                                    if let Some(operation) = operation {
+                                        state.console.finish(operation.entry, Err(error.clone()));
+                                    }
+                                    state.debug.failure(ticket, error);
+                                } else if let Some(operation) = operation {
+                                    state.console.cancel(operation.entry, "Command was cancelled or superseded; late response ignored.");
+                                }
+                            }
+                            _ => {}
                         }
                         acceptance
                     }
@@ -1017,22 +1019,23 @@ async fn poll(
             .as_ref()
             .ok()
             .is_some_and(|value| value.get("busy") == Some(&json!(false)));
-        if settled
-            && preset
-            && result
-                .as_ref()
-                .ok()
-                .is_some_and(|value| value.get("state").and_then(Value::as_str) == Some("paused"))
-        {
-            let value = result.unwrap();
-            let generation = value["generation"].as_u64().unwrap_or(0);
-            let revision = value["revision"].as_u64().unwrap_or(0);
-            post_preset_breakpoint(weak, held, client, ticket, id, generation, revision).await;
+        let preset_version = result.as_ref().ok().and_then(|value| {
+            if settled && preset && value.get("state").and_then(Value::as_str) == Some("paused") {
+                Some((value["generation"].as_u64()?, value["revision"].as_u64()?))
+            } else {
+                None
+            }
+        });
+        let accepted = deliver(&weak, &held, &client, &ticket, result).await;
+        if let Acceptance::Cancel(orphan) = &accepted {
+            let _ = session::cancel_debugger(&client.http, client.authority, &client.csrf, orphan).await;
             return;
         }
-        let accepted = deliver(&weak, &held, &client, &ticket, result).await;
-        if let Acceptance::Cancel(orphan) = accepted {
-            let _ = session::cancel_debugger(&client.http, client.authority, &client.csrf, &orphan).await;
+        if accepted != Acceptance::Accepted {
+            return;
+        }
+        if let Some((generation, revision)) = preset_version {
+            post_preset_breakpoint(weak, held, client, ticket, id, generation, revision).await;
             return;
         }
         if settled {
@@ -1092,11 +1095,11 @@ async fn poll_simple(
             .ok()
             .is_some_and(|value| value.get("busy") == Some(&json!(false)));
         let accepted = deliver(&weak, &held, &client, &ticket, result).await;
-        if let Acceptance::Cancel(orphan) = accepted {
-            let _ = session::cancel_debugger(&client.http, client.authority, &client.csrf, &orphan).await;
+        if let Acceptance::Cancel(orphan) = &accepted {
+            let _ = session::cancel_debugger(&client.http, client.authority, &client.csrf, orphan).await;
             return;
         }
-        if settled {
+        if accepted != Acceptance::Accepted || settled {
             return;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1927,6 +1930,36 @@ mod tests {
             .unwrap();
         let client = client(&state);
         (state, client)
+    }
+
+    #[test]
+    fn stale_non_console_delivery_requires_refresh_without_affecting_new_ticket() {
+        let (mut state, client) = fixture_state();
+        let command = state.debug.begin_command("navigate", Some("continue")).unwrap();
+        assert_eq!(
+            apply_delivery(&mut state, &client, &command, Ok(fixture_envelope(0, 0, false, Value::Null)), None, true),
+            Acceptance::Ignored
+        );
+        assert!(!state.debug.pending());
+        assert!(state.debug.snapshot.is_some());
+        assert!(!state.debug.can_command());
+        assert!(!state.debug.can_restart());
+        assert!(state.debug.can_refresh());
+
+        let refresh = state.debug.begin_command("refresh", None).unwrap();
+        assert_eq!(
+            apply_delivery(&mut state, &client, &command, Ok(fixture_envelope(2, 2, false, Value::Null)), None, false),
+            Acceptance::Ignored
+        );
+        assert!(state.debug.pending());
+        assert!(!state.debug.can_command());
+        assert_eq!(state.debug.envelope.as_ref().unwrap().revision, 1);
+        assert_eq!(
+            apply_delivery(&mut state, &client, &refresh, Ok(fixture_envelope(2, 2, false, Value::Null)), None, false),
+            Acceptance::Accepted
+        );
+        assert!(!state.debug.pending());
+        assert!(state.debug.can_command());
     }
 
     #[test]

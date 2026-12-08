@@ -502,15 +502,15 @@ impl CommandProcessor {
             return Ok(CommandResult { error: Some("cheatcodes are not available".to_string()), ..CommandResult::new() });
         }
         let generation = self.session.test_generation();
-        let different_session = generation != 0 && self.cheat_session_identity.as_ref()
-            .is_none_or(|identity| !Arc::ptr_eq(identity, self.session.identity()));
+        let different_session = self.cheat_session_identity.as_ref()
+            .is_some_and(|identity| !Arc::ptr_eq(identity, self.session.identity()));
         if self.cheat_test_generation != generation || different_session {
             if let Err(error) = self.cheats.as_mut().unwrap().reset_for_test() {
                 return Ok(CommandResult { error: Some(error), ..CommandResult::new() });
             }
             self.cheat_test_generation = generation;
-            self.cheat_session_identity = Some(Arc::clone(self.session.identity()));
         }
+        self.cheat_session_identity = Some(Arc::clone(self.session.identity()));
         let argstr = parsing::python_strip(argstr);
         let arg_texts = if argstr.is_empty() { Vec::new() } else { parsing::split_top_level(argstr) };
         let args: Vec<CheatArgument> = arg_texts.iter().map(|text| self.cheat_arg(text)).collect();
@@ -1000,19 +1000,34 @@ mod tests {
     }
 
     #[test]
+    fn generation_zero_session_replacement_resets_executor_once() {
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut processor = CommandProcessor::new(session());
+        processor.set_cheats(Some(Box::new(CountingExecutor(resets.clone()))));
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+        processor.session = session();
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn non_resettable_executor_fails_closed_after_session_replacement() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut processor = CommandProcessor::new(session());
         processor.set_cheats(Some(Box::new(NonResettableExecutor(calls.clone()))));
         assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
         processor.session = session();
-        assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        for _ in 0..2 {
+            assert_eq!(processor.cmd_cheat("vm.foo()").unwrap().error.as_deref(), Some("cheat executor cannot be reset for a fresh test"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         processor.session.reset_test_chain(Vec::new()).unwrap();
         for _ in 0..2 {
             assert!(processor.cmd_cheat("vm.foo()").unwrap().error.is_some());
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

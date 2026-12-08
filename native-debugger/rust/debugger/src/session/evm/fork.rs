@@ -134,3 +134,20 @@ impl LiveSession {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn non_fork_restart_does_not_stop_the_existing_engine() {
+        let project = crate::artifact::Project::new(BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), String::new());
+        let mut session = LiveSession::new(project, Vec::new(), false);
+        assert_eq!(session.restart_fork(true).unwrap_err(), "not a fork session");
+        session.engine().transact(chasm_revm_core::TransactionRequest::call(
+            chasm_revm_core::DEFAULT_CALLER, chasm_revm_core::DEFAULT_TARGET, Vec::new(),
+        )).unwrap();
+        assert!(matches!(session.engine().wait(std::time::Duration::from_secs(5)).unwrap(), chasm_revm_core::DebugEvent::Finished(_)));
+    }
+}

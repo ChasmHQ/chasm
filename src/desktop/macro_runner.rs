@@ -549,6 +549,106 @@ pub enum BundleOutcome {
     RevertUnconfirmed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawBundleError {
+    InvalidReport,
+    InvalidBundle,
+    UnsupportedSchema,
+}
+
+fn raw_bundle_block(value: &Value) -> Result<u64, RawBundleError> {
+    let fields = value.as_object().ok_or(RawBundleError::InvalidBundle)?;
+    if fields.len() != 1 {
+        return Err(RawBundleError::InvalidBundle);
+    }
+    fields.get("block").and_then(Value::as_u64).ok_or(RawBundleError::InvalidBundle)
+}
+
+fn read_raw_bundle_outcome(value: &Value, legacy: bool) -> Result<(Value, bool), RawBundleError> {
+    match value {
+        Value::Object(variants) if variants.len() == 1 => {
+            let (variant, payload) = variants.iter().next().ok_or(RawBundleError::InvalidBundle)?;
+            let block = raw_bundle_block(payload)?;
+            match variant.as_str() {
+                "mined" => Ok((json!({"mined": {"block": block}}), false)),
+                "revert_acknowledged_head_matched" if !legacy => {
+                    Ok((json!({"revert_acknowledged_head_matched": {"block": block}}), false))
+                }
+                "rolled_back" | "revert_acknowledged_head_matched" if legacy => {
+                    Ok((json!("revert_unconfirmed"), true))
+                }
+                _ => Err(RawBundleError::InvalidBundle),
+            }
+        }
+        Value::String(variant) => match variant.as_str() {
+            "mining_unconfirmed" | "revert_unconfirmed" => Ok((value.clone(), legacy)),
+            "rolled_back" | "rollback_failed" if legacy => Ok((json!("revert_unconfirmed"), true)),
+            _ => Err(RawBundleError::InvalidBundle),
+        },
+        _ => Err(RawBundleError::InvalidBundle),
+    }
+}
+
+fn raw_report_status(value: &Value) -> Result<&str, RawBundleError> {
+    let status = value.get("status").and_then(Value::as_str).ok_or(RawBundleError::InvalidReport)?;
+    if !matches!(status, "completed" | "preflight_complete" | "invalid_plan" | "failed"
+        | "unknown" | "cancelled" | "revert_acknowledged_unverified" | "rollback_failed") {
+        return Err(RawBundleError::InvalidReport);
+    }
+    Ok(status)
+}
+
+/// Converts legacy raw bundle reports to v2 without treating old rollback
+/// labels as proof that the revert and starting head were verified.
+pub fn convert_raw_bundle_report(raw: &Value) -> Result<Value, RawBundleError> {
+    let fields = raw.as_object().ok_or(RawBundleError::InvalidReport)?;
+    let Some(bundle) = fields.get("bundle") else {
+        return Ok(raw.clone());
+    };
+    raw_report_status(raw)?;
+    let (outcome, legacy) = if let Some(wrapper) = bundle.as_object().filter(|wrapper| wrapper.contains_key("schema")) {
+        let legacy = match wrapper.get("schema").and_then(Value::as_str) {
+            Some("chasm.macro-bundle.v1") => true,
+            Some("chasm.macro-bundle.v2") => false,
+            _ => return Err(RawBundleError::UnsupportedSchema),
+        };
+        if wrapper.len() != 2 {
+            return Err(RawBundleError::InvalidBundle);
+        }
+        (wrapper.get("outcome").ok_or(RawBundleError::InvalidBundle)?, legacy)
+    } else {
+        (bundle, true)
+    };
+    let (outcome, uncertain_outcome) = read_raw_bundle_outcome(outcome, legacy)?;
+    if !legacy {
+        return Ok(raw.clone());
+    }
+    let mut converted = raw.clone();
+    converted["bundle"] = json!({"schema": "chasm.macro-bundle.v2", "outcome": outcome});
+    if uncertain_outcome {
+        converted["status"] = json!("unknown");
+    }
+    Ok(converted)
+}
+
+/// Only these public fields cross the offline CLI boundary; raw report fields
+/// and evidence are not included or verified by this projection.
+pub fn convert_raw_bundle_projection(raw: &Value) -> Result<Value, RawBundleError> {
+    if raw.get("bundle").is_none() {
+        return Err(RawBundleError::InvalidBundle);
+    }
+    let converted = convert_raw_bundle_report(raw)?;
+    let status = raw_report_status(&converted)?;
+    let bundle = converted.get("bundle").ok_or(RawBundleError::InvalidBundle)?;
+    let outcome = bundle.get("outcome").ok_or(RawBundleError::InvalidBundle)?;
+    let status = if matches!(outcome.as_str(), Some("mining_unconfirmed" | "revert_unconfirmed")) {
+        "unknown"
+    } else {
+        status
+    };
+    Ok(json!({"schema": "chasm.macro-report-projection.v1", "status": status, "bundle": bundle}))
+}
+
 /// Progress reported to the run observer; tests assert on every field.
 #[derive(Clone, Debug)]
 #[allow(dead_code)]

@@ -3,7 +3,7 @@
 
 use super::OwnedNode;
 use serde_json::{json, Value};
-use std::{net::{Ipv4Addr, SocketAddr, SocketAddrV4}, sync::{atomic::Ordering, Arc}, time::Duration};
+use std::{future::Future, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, sync::{atomic::Ordering, Arc}, time::Duration};
 use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
 
 const MAX_REQUEST: usize = 1024 * 1024;
@@ -91,7 +91,7 @@ impl VerifiedChildRpc {
     pub(in crate::desktop) fn new(node: Arc<OwnedNode>) -> Self { Self { node } }
 
     pub(in crate::desktop) async fn call(&self, method: &str, params: Value) -> Result<Value, &'static str> {
-        timeout(DEADLINE, self.call_inner(method, params)).await.map_err(|_| "Child RPC deadline exceeded.")?
+        within_deadline(DEADLINE, self.call_inner(method, params)).await
     }
 
     async fn call_inner(&self, method: &str, params: Value) -> Result<Value, &'static str> {
@@ -146,10 +146,18 @@ impl VerifiedChildRpc {
             response.extend_from_slice(&chunk[..n]);
         }
         let result = parse_response(&response)?;
-        // A response accepted under the gate precedes revocation; a revoked
-        // capability cannot accept a late in-flight response.
-        with_active_write(&self.node, || result)
+        // EOF can follow child exit or listener loss. Neither permits accepting buffered bytes.
+        with_live_child_response(&self.node, || child_pid_if_live(&self.node).is_some(), result)
     }
+}
+
+async fn within_deadline<T>(duration: Duration, call: impl Future<Output = Result<T, &'static str>>) -> Result<T, &'static str> {
+    timeout(duration, call).await.map_err(|_| "Child RPC deadline exceeded.")?
+}
+
+fn with_live_child_response<T>(node: &OwnedNode, is_live: impl FnOnce() -> bool, result: T) -> Result<T, &'static str> {
+    with_active_write(node, || (is_live() && node.valid()).then_some(result)
+        .ok_or("Child RPC receiver could not be verified."))?
 }
 
 fn with_active_write<T>(node: &OwnedNode, operation: impl FnOnce() -> T) -> Result<T, &'static str> {
@@ -215,6 +223,75 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
 }
 
+struct UniqueJson(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueJsonVisitor)
+    }
+}
+
+struct UniqueJsonVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueJsonVisitor {
+    type Value = UniqueJson;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Bool(value)))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::from(value)))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::from(value)))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(value).map(|number| UniqueJson(Value::Number(number)))
+            .ok_or_else(|| E::custom("invalid JSON number"))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::String(value.to_owned())))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::String(value)))
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Null))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Null))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(UniqueJson(value)) = sequence.next_element()? {
+            values.push(value);
+        }
+        Ok(UniqueJson(Value::Array(values)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut values = serde_json::Map::new();
+        while let Some(key) = entries.next_key::<String>()? {
+            if values.contains_key(&key) { return Err(serde::de::Error::custom("duplicate JSON object key")); }
+            let UniqueJson(value) = entries.next_value()?;
+            values.insert(key, value);
+        }
+        Ok(UniqueJson(Value::Object(values)))
+    }
+}
+
 fn parse_response(response: &[u8]) -> Result<Value, &'static str> {
     use std::{borrow::Cow, collections::HashSet};
     if response.len() > MAX_RESPONSE { return Err("Child RPC response too large."); }
@@ -257,7 +334,7 @@ fn parse_response(response: &[u8]) -> Result<Value, &'static str> {
         if encoded.len() > MAX_BODY || length != Some(encoded.len()) { return Err("Invalid child RPC body length."); }
         Cow::Borrowed(encoded)
     };
-    let value: Value = serde_json::from_slice(&body).map_err(|_| "Invalid child RPC JSON.")?;
+    let UniqueJson(value) = serde_json::from_slice(&body).map_err(|_| "Invalid child RPC JSON.")?;
     if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || value.get("id") != Some(&json!(1)) {
         return Err("Invalid child RPC envelope.");
     }
@@ -278,22 +355,31 @@ struct ReceiverRow {
 fn receiver_matches(rows: &[ReceiverRow], pid: u32, client: SocketAddrV4, server: SocketAddrV4) -> bool {
     if pid == 0 || *client.ip() != Ipv4Addr::LOCALHOST || *server.ip() != Ipv4Addr::LOCALHOST
         || client.port() == 0 || server.port() == 0 { return false; }
-    let mut matches = rows.iter().filter(|r| r.established && r.local == server && r.remote == client);
-    matches.next().is_some_and(|row| row.pid == pid) && matches.next().is_none()
+    let mut matches = rows.iter().filter(|r| r.local == server && r.remote == client);
+    matches.next().is_some_and(|row| row.established && row.pid == pid) && matches.next().is_none()
 }
+
+#[cfg(windows)]
+fn child_pid_if_live(node: &OwnedNode) -> Option<u32> {
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::{GetProcessId, WaitForSingleObject}};
+    let handle = node.handle as _;
+    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT { return None; }
+    let pid = unsafe { GetProcessId(handle) };
+    (pid != 0 && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT).then_some(pid)
+}
+
+#[cfg(not(windows))]
+fn child_pid_if_live(_node: &OwnedNode) -> Option<u32> { None }
 
 #[cfg(windows)]
 fn verify_receiver(node: &OwnedNode, local: SocketAddr, remote: SocketAddr) -> bool {
     use windows_sys::Win32::{
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR, WAIT_TIMEOUT},
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
         NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS},
         Networking::WinSock::AF_INET,
-        System::Threading::{GetProcessId, WaitForSingleObject},
     };
     let (SocketAddr::V4(local), SocketAddr::V4(remote)) = (local, remote) else { return false; };
-    let handle = node.handle as _;
-    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT { return false; }
-    let pid = unsafe { GetProcessId(handle) };
+    let Some(pid) = child_pid_if_live(node) else { return false; };
     let mut length = 0u32;
     let status = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut length, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) };
     if status != ERROR_INSUFFICIENT_BUFFER || !(4..=16 * 1024 * 1024).contains(&length) { return false; }
@@ -312,8 +398,8 @@ fn verify_receiver(node: &OwnedNode, local: SocketAddr, remote: SocketAddr) -> b
             established: row.dwState == 5, // MIB_TCP_STATE_ESTAB
         }
     }).collect();
-    let matches = receiver_matches(&rows, pid, local, remote);
-    matches && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT && node.active.load(Ordering::Acquire)
+    receiver_matches(&rows, pid, local, remote) && child_pid_if_live(node) == Some(pid)
+        && node.active.load(Ordering::Acquire)
 }
 
 #[cfg(not(windows))]

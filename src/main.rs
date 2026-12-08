@@ -32,9 +32,27 @@ pub struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, value_name = "file")]
     control_token_file: Option<PathBuf>,
+    /// Offline: read one explicit raw Macro report (max 256 KiB) and print only
+    /// validated schema/status/bundle. Not chain verification or a full report converter.
+    #[arg(long, value_name = "FILE")]
+    convert_macro_report: Option<PathBuf>,
 }
 
 impl Cli {
+    fn report_conversion_allowed(&self, explicit_path: bool) -> bool {
+        !explicit_path
+            && self.debugger_python.is_none()
+            && !self.debugger_legacy_python
+            && self.debugger_example.is_none()
+            && !self.debugger_native
+            && {
+                #[cfg(debug_assertions)]
+                { self.control_token_file.is_none() }
+                #[cfg(not(debug_assertions))]
+                { true }
+            }
+    }
+
     /// Rust is the default. Python is selected only by an explicit compatibility option.
     fn uses_native_debugger(&self) -> bool {
         !self.debugger_legacy_python && self.debugger_python.is_none()
@@ -83,8 +101,9 @@ fn run_terminal_debugger(args: &[std::ffi::OsString]) -> i32 {
 
 #[cfg(test)]
 mod cli_tests {
-    use super::Cli;
-    use clap::Parser;
+    use super::{desktop, Cli};
+    use clap::{CommandFactory, Parser};
+    use serde_json::json;
 
     #[test]
     fn native_worker_is_default_and_python_is_explicit() {
@@ -107,6 +126,72 @@ mod cli_tests {
         assert!(explicit.native_worker.is_none());
         assert_eq!(explicit.python, std::path::PathBuf::from("legacy-python"));
     }
+
+    #[test]
+    fn offline_report_flag_rejects_workspace_and_debugger_modes() {
+        let matches = Cli::command().try_get_matches_from([
+            "desktop", "--convert-macro-report", "synthetic.json"
+        ]).unwrap();
+        assert_eq!(matches.value_source("path"), Some(clap::parser::ValueSource::DefaultValue));
+        let cli = Cli::try_parse_from(["desktop", "--convert-macro-report", "synthetic.json"]).unwrap();
+        assert!(cli.report_conversion_allowed(false));
+        assert!(Cli::try_parse_from(["desktop", "--convert-macro-report"]).is_err());
+        assert!(!cli.report_conversion_allowed(true));
+        let mixed = Cli::try_parse_from([
+            "desktop", "--convert-macro-report", "synthetic.json", "--debugger-native"
+        ]).unwrap();
+        assert!(!mixed.report_conversion_allowed(false));
+        let mixed = Cli::try_parse_from([
+            "desktop", "--convert-macro-report", "synthetic.json", "--debugger-example", "example.json"
+        ]).unwrap();
+        assert!(!mixed.report_conversion_allowed(false));
+        #[cfg(debug_assertions)]
+        {
+            let mixed = Cli::try_parse_from([
+                "desktop", "--convert-macro-report", "synthetic.json", "--control-token-file", "token.txt"
+            ]).unwrap();
+            assert!(!mixed.report_conversion_allowed(false));
+        }
+    }
+
+    #[test]
+    fn offline_report_bytes_are_bounded_and_select_public_fields() {
+        let raw = json!({
+            "status": "failed", "bundle": {"rolled_back": {"block": 7}},
+            "evidence": {"schema": "chasm.macro-evidence.v1"},
+            "extra": "synthetic-unselected"
+        }).to_string();
+        let output = desktop::convert_macro_report_bytes(raw.as_bytes()).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&output).unwrap(), json!({
+            "schema": "chasm.macro-report-projection.v1", "status": "unknown",
+            "bundle": {"schema": "chasm.macro-bundle.v2", "outcome": "revert_unconfirmed"}
+        }));
+        assert!(!output.contains("synthetic-unselected"));
+        let mut padded = raw.into_bytes();
+        padded.resize(256 * 1024, b' ');
+        assert!(desktop::convert_macro_report_bytes(&padded).is_ok());
+        padded.push(b' ');
+        assert_eq!(desktop::convert_macro_report_bytes(&padded), Err("Raw Macro report exceeds the 256 KiB limit."));
+        assert!(desktop::convert_macro_report_bytes(b"not JSON").is_err());
+    }
+
+    #[test]
+    fn offline_report_rejects_synthetic_symlink_when_supported() {
+        #[cfg(any(unix, windows))]
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let target = directory.path().join("synthetic-report.json");
+            std::fs::write(&target, br#"{"status":"unknown","bundle":"mining_unconfirmed"}"#).unwrap();
+            let link = directory.path().join("synthetic-link.json");
+            #[cfg(unix)]
+            let created = std::os::unix::fs::symlink(&target, &link);
+            #[cfg(windows)]
+            let created = std::os::windows::fs::symlink_file(&target, &link);
+            if created.is_ok() {
+                assert_eq!(desktop::convert_macro_report_file(&link), Err("Raw Macro report file could not be opened."));
+            }
+        }
+    }
 }
 
 fn main() {
@@ -117,6 +202,25 @@ fn main() {
     let matches = Cli::command().get_matches();
     let explicit_path = matches.value_source("path") == Some(clap::parser::ValueSource::CommandLine);
     let args = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let Some(file) = args.convert_macro_report.as_deref() {
+        if !args.report_conversion_allowed(explicit_path) {
+            eprintln!("Macro report conversion cannot be combined with a workspace path or debugger/control options.");
+            std::process::exit(2);
+        }
+        let output = match desktop::convert_macro_report_file(file) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        };
+        use std::io::Write;
+        if std::io::stdout().lock().write_all(format!("{output}\n").as_bytes()).is_err() {
+            eprintln!("Could not write the selected Macro report fields to stdout.");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Console::FreeConsole();

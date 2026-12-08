@@ -154,11 +154,47 @@ struct Envelope {
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct Operation {
+    id: String,
+    generation: u64,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TeardownStatus {
+    Killing,
+    Unconfirmed,
+}
+
+struct Teardown {
+    operation: Operation,
+    attempt: u64,
+    status: TeardownStatus,
+    cancelled: bool,
+    worker: Option<Arc<Worker>>,
+    #[cfg(windows)]
+    native_owner: bool,
+}
+
+impl From<&Envelope> for Operation {
+    fn from(envelope: &Envelope) -> Self {
+        Self {
+            id: envelope.id.clone(),
+            generation: envelope.generation,
+            sequence: envelope.sequence,
+        }
+    }
+}
+
 struct Session {
     owner: String,
     envelope: Envelope,
     active: bool,
     worker: Option<Arc<Worker>>,
+    spawning: bool,
+    operation: Option<u64>,
+    teardown: Option<Teardown>,
     requests: HashMap<String, u64>,
     events: VecDeque<Envelope>,
     event_bytes: usize,
@@ -182,13 +218,15 @@ pub struct Manager {
     probe_timed_out: std::sync::atomic::AtomicBool,
     events: broadcast::Sender<()>,
     build_admission: Arc<tokio::sync::Semaphore>,
+    #[cfg(windows)]
+    native_owners: Arc<worker::NativeOwners>,
     stopping: std::sync::atomic::AtomicBool,
 }
 
 /// Start a worker, ask for hello, then terminate it. No worker is retained when idle.
 /// Returns the unavailability reason and whether the probe only timed out.
-async fn probe(config: &Config, limit: std::time::Duration) -> (Option<String>, bool) {
-    match Worker::spawn(config, None) {
+async fn probe(config: &Config, limit: std::time::Duration, #[cfg(windows)] owners: &Arc<worker::NativeOwners>) -> (Option<String>, bool) {
+    match Worker::spawn(config, None, #[cfg(windows)] Arc::clone(owners)).await {
         Ok(worker) => {
             let answer = tokio::time::timeout(config.timeout.min(limit), worker.hello()).await;
             if let Err(error) = worker.killer.kill().await {
@@ -200,7 +238,13 @@ async fn probe(config: &Config, limit: std::time::Duration) -> (Option<String>, 
                 Err(_) => (Some("Debugger hello timed out; check the local debugger installation.".into()), true),
             }
         }
-        Err(error) => (Some(error.message), false),
+        Err(error) => {
+            #[cfg(windows)]
+            let retryable = error.message.contains("pipe connection timed out") && !owners.has_pending();
+            #[cfg(not(windows))]
+            let retryable = false;
+            (Some(error.message), retryable)
+        }
     }
 }
 
@@ -210,8 +254,13 @@ impl Manager {
     }
 
     async fn ensure_available(&self) -> Result<(), GatewayError> {
+        #[cfg(windows)]
+        if self.native_owners.has_unconfirmed() {
+            self.native_owners.retry().await?;
+            self.probe_timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if self.availability().is_some() && self.probe_timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-            let (reason, timed_out) = probe(&self.config, std::time::Duration::from_secs(30)).await;
+            let (reason, timed_out) = probe(&self.config, std::time::Duration::from_secs(30), #[cfg(windows)] &self.native_owners).await;
             *self.availability.lock().unwrap() = reason;
             self.probe_timed_out.store(timed_out, std::sync::atomic::Ordering::SeqCst);
         }
@@ -233,9 +282,11 @@ impl Manager {
         if resources_dir.is_none() {
             availability = Some("Could not create a private debugger resource directory.".into());
         }
+        #[cfg(windows)]
+        let native_owners = Arc::new(worker::NativeOwners::default());
         let mut timed_out = false;
         if availability.is_none() {
-            (availability, timed_out) = probe(&config, std::time::Duration::from_secs(10)).await;
+            (availability, timed_out) = probe(&config, std::time::Duration::from_secs(10), #[cfg(windows)] &native_owners).await;
         }
         let (events, _) = broadcast::channel(64);
         let manager = Arc::new(Self {
@@ -245,6 +296,8 @@ impl Manager {
             resources_dir,
             events,
             build_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(windows)]
+            native_owners,
             stopping: std::sync::atomic::AtomicBool::new(false),
             registry: Mutex::new(Registry {
                 owners: HashMap::new(),
@@ -344,33 +397,31 @@ impl Manager {
         Ok(info)
     }
 
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<(), GatewayError> {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
-        let worker = {
-            let mut registry = self.registry.lock().unwrap();
-            registry.session.as_mut().and_then(|session| {
-                begin_cancellation(session);
-                self.publish(session);
-                session.worker.clone()
-            })
+        let session = {
+            let registry = self.registry.lock().unwrap();
+            registry.session.as_ref().map(|s| (s.envelope.id.clone(), s.envelope.generation))
         };
-        let result = match worker {
-            Some(worker) => worker.killer.kill().await,
-            None => Ok(()),
-        };
-        let mut registry = self.registry.lock().unwrap();
-        if let Some(session) = registry.session.as_mut() {
-            session.active = result.is_err();
-            session.envelope.state = if result.is_ok() { "cancelled" } else { "failed" }.into();
-            session.envelope.busy = false;
-            session.envelope.error = result.err();
-            if !session.active {
-                session.worker = None;
-            }
-            session.envelope.revision += 1;
-            self.publish(session);
+        if let Some((id, generation)) = session {
+            cancel_session(self, &id, generation).await?;
         }
+        #[cfg(windows)]
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+            while self.native_owners.has_pending() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(GatewayError::worker("Debugger shutdown has an in-flight or unconfirmed worker."));
+                }
+                if self.native_owners.has_unconfirmed() {
+                    self.native_owners.retry().await?;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn cleanup_idle(&self) {
@@ -408,31 +459,53 @@ impl Manager {
                 .filter(|s| {
                     s.active
                         && !s.envelope.busy
+                        && s.teardown.is_none()
                         && s.last_activity.elapsed() > Duration::from_secs(10 * 60)
                 })
                 .map(|s| {
-                    s.envelope.state = "cancelling".into();
-                    s.envelope.busy = true;
+                    let operation = Operation::from(&s.envelope);
+                    let worker = s.worker.clone();
+                    if worker.is_some() {
+                        s.teardown = Some(Teardown {
+                            operation: operation.clone(), attempt: 1,
+                            status: TeardownStatus::Killing, cancelled: true,
+                            worker: worker.clone(),
+                            #[cfg(windows)] native_owner: false,
+                        });
+                    }
+                    begin_cancellation(s);
                     self.publish(s);
-                    (s.envelope.id.clone(), s.worker.clone())
+                    (operation, worker)
                 })
         };
-        if let Some((id, worker)) = expired {
-            let result = match worker {
+        if let Some((operation, worker)) = expired {
+            let mut guard = worker.as_ref().map(|worker| TeardownGuard::new(self, &operation, 1, Some(worker)));
+            let result = match &worker {
                 Some(worker) => worker.killer.kill().await,
-                None => Ok(()),
+                None => {
+                    #[cfg(windows)]
+                    { if self.native_owners.has_unconfirmed() { self.native_owners.retry().await } else { Ok(()) } }
+                    #[cfg(not(windows))]
+                    { Ok(()) }
+                }
             };
             let mut registry = self.registry.lock().unwrap();
-            if let Some(s) = registry.session.as_mut().filter(|s| s.envelope.id == id) {
-                s.active = result.is_err();
-                if !s.active {
-                    s.worker = None;
+            if let Some(s) = registry.session.as_mut().filter(|s| {
+                s.envelope.id == operation.id && s.envelope.generation == operation.generation
+                    && worker.as_ref().map_or(true, |worker| teardown_is_current(s, &operation, 1, Some(worker)))
+            }) {
+                if worker.is_some() {
+                    settle_teardown(s, result.is_ok());
                 }
+                s.active = result.is_err();
                 s.envelope.state = if result.is_ok() { "cancelled" } else { "failed" }.into();
                 s.envelope.error = result.err();
                 s.envelope.busy = false;
                 s.envelope.revision += 1;
                 self.publish(s);
+                if let Some(guard) = guard.as_mut() {
+                    guard.disarm();
+                }
             }
         }
     }
@@ -714,7 +787,7 @@ async fn start(
                     ));
                 }
             }
-            if session.active {
+            if session.active || session.worker.is_some() || session.teardown.is_some() {
                 return Err(GatewayError::conflict(
                     "Dispose the active debugger session before starting another.",
                 ));
@@ -832,7 +905,7 @@ async fn start(
         if manager.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(GatewayError::unavailable());
         }
-        if registry.session.as_ref().is_some_and(|s| s.active) {
+        if registry.session.as_ref().is_some_and(|s| s.active || s.worker.is_some() || s.spawning || s.teardown.is_some()) {
             return Err(GatewayError::conflict(
                 "A debugger session is already active.",
             ));
@@ -842,6 +915,9 @@ async fn start(
             owner: owner.0,
             active: true,
             worker: None,
+            spawning: true,
+            operation: None,
+            teardown: None,
             events: VecDeque::new(),
             event_bytes: 0,
             last_activity: Instant::now(),
@@ -859,53 +935,101 @@ async fn start(
             },
         };
         manager.publish(&mut session);
+        session.operation = Some(session.envelope.sequence);
         let envelope = session.envelope.clone();
         registry.session = Some(session);
         envelope
     };
     let task_manager = manager.clone();
-    let id = envelope.id.clone();
+    let operation = Operation::from(&envelope);
     tokio::spawn(async move {
-        run_start(task_manager, id, params, provider_env).await;
+        run_start(task_manager, operation, params, provider_env).await;
     });
     Ok((StatusCode::ACCEPTED, Json(envelope)))
 }
 
-async fn run_start(manager: Arc<Manager>, id: String, params: Value, provider_env: Option<String>) {
-    // Install the kill handle atomically with the active check before any await.
-    let worker = {
+async fn run_start(manager: Arc<Manager>, operation: Operation, params: Value, provider_env: Option<String>) {
+    let worker = Worker::spawn(&manager.config, provider_env.as_deref(), #[cfg(windows)] Arc::clone(&manager.native_owners)).await;
+    let mut cancelling = None;
+    let mut published = false;
+    {
         let mut registry = manager.registry.lock().unwrap();
-        let Some(session) = registry
-            .session
-            .as_mut()
-            .filter(|s| s.envelope.id == id && s.active && s.envelope.state != "cancelling")
-        else {
-            return;
-        };
-        match Worker::spawn(&manager.config, provider_env.as_deref()) {
-            Ok(worker) => {
-                session.worker = Some(worker.clone());
-                Ok(worker)
+        if let Some(session) = registry.session.as_mut().filter(|s| {
+            s.envelope.id == operation.id && s.envelope.generation == operation.generation && s.spawning
+        }) {
+            session.spawning = false;
+            if let Some(teardown) = session.teardown.as_mut().filter(|t| {
+                t.status == TeardownStatus::Killing && t.cancelled && t.worker.is_none()
+            }) {
+                if let Ok(worker) = &worker {
+                    session.worker = Some(worker.clone());
+                    teardown.worker = Some(worker.clone());
+                }
+                cancelling = Some((teardown.operation.clone(), teardown.attempt));
+                manager.publish(session);
+            } else if operation_is_current(session, &operation, "start", None) && session.worker.is_none() {
+                if let Ok(worker) = &worker {
+                    session.worker = Some(worker.clone());
+                }
+                published = true;
             }
-            Err(error) => Err(error),
         }
-    };
+    }
+    if let Some((teardown_operation, attempt)) = cancelling {
+        let mut guard = TeardownGuard::new(&manager, &teardown_operation, attempt, worker.as_ref().ok());
+        let cleanup = match &worker {
+            Ok(worker) => worker.killer.kill().await,
+            Err(_) => {
+                #[cfg(windows)]
+                { if manager.native_owners.has_pending() { manager.native_owners.retry().await } else { Ok(()) } }
+                #[cfg(not(windows))]
+                { Ok(()) }
+            }
+        };
+        let mut registry = manager.registry.lock().unwrap();
+        if let Some(session) = registry.session.as_mut().filter(|s| {
+            teardown_is_current(s, &teardown_operation, attempt, worker.as_ref().ok())
+        }) {
+            #[cfg(windows)]
+            if worker.is_err() && cleanup.is_err() && manager.native_owners.has_unconfirmed() {
+                session.teardown.as_mut().unwrap().native_owner = true;
+            }
+            settle_teardown(session, cleanup.is_ok());
+            session.active = cleanup.is_err();
+            session.envelope.state = if cleanup.is_ok() { "cancelled" } else { "failed" }.into();
+            session.envelope.busy = false;
+            session.envelope.error = cleanup.err();
+            session.envelope.revision += 1;
+            manager.publish(session);
+            guard.disarm();
+        }
+        return;
+    }
+    if !published {
+        if let Ok(worker) = worker {
+            if let Err(error) = worker.killer.kill().await {
+                *manager.availability.lock().unwrap() = Some(error.message);
+                manager.probe_timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        return;
+    }
     match worker {
         Ok(worker) => {
-            let operation = async {
+            let request = async {
                 worker.hello().await?;
                 worker.request("start", params).await
             };
-            let result = deadline(&manager, operation).await;
-            finish(&manager, &id, "start", result, worker).await;
+            let result = deadline(&manager, request).await;
+            finish(&manager, &operation, "start", result, worker).await;
         }
         Err(error) => {
             let mut registry = manager.registry.lock().unwrap();
-            if let Some(session) = registry
-                .session
-                .as_mut()
-                .filter(|s| s.envelope.id == id && s.active && s.envelope.state != "cancelling")
-            {
+            if let Some(session) = registry.session.as_mut().filter(|s| {
+                s.envelope.id == operation.id && s.envelope.generation == operation.generation
+                    && session_start_failed(s, &operation)
+            }) {
+                session.operation = None;
                 session.envelope.busy = false;
                 session.envelope.state = "failed".into();
                 session.envelope.revision += 1;
@@ -914,6 +1038,10 @@ async fn run_start(manager: Arc<Manager>, id: String, params: Value, provider_en
             }
         }
     }
+}
+
+fn session_start_failed(session: &Session, operation: &Operation) -> bool {
+    session.operation == Some(operation.sequence) && session.teardown.is_none() && session.worker.is_none()
 }
 
 async fn deadline<F>(manager: &Manager, operation: F) -> Result<Value, GatewayError>
@@ -938,19 +1066,140 @@ fn begin_cancellation(session: &mut Session) {
     if session.envelope.busy && session.envelope.state != "cancelling" {
         clear_session_snapshot(session);
     }
+    session.operation = None;
+    if let Some(teardown) = session.teardown.as_mut() {
+        teardown.cancelled = true;
+    }
     session.envelope.state = "cancelling".into();
     session.envelope.busy = true;
 }
 
-fn operation_is_current(session: &Session, id: &str) -> bool {
-    session.envelope.id == id
-        && session.active
-        && session.envelope.busy
-        && matches!(session.envelope.state.as_str(), "preparing" | "running")
+fn same_worker<T>(current: Option<&Arc<T>>, worker: &Arc<T>) -> bool {
+    current.is_some_and(|current| Arc::ptr_eq(current, worker))
 }
 
-fn invalidate_session(session: &mut Session, id: &str, error: &GatewayError) -> bool {
-    if !operation_is_current(session, id) {
+fn operation_is_current(
+    session: &Session,
+    operation: &Operation,
+    method: &str,
+    worker: Option<&Arc<Worker>>,
+) -> bool {
+    session.envelope.id == operation.id
+        && session.envelope.generation == operation.generation
+        && session.operation == Some(operation.sequence)
+        && session.teardown.is_none()
+        && session.active
+        && session.envelope.busy
+        && session.envelope.state == (if method == "start" { "preparing" } else { "running" })
+        && worker.map_or(true, |worker| same_worker(session.worker.as_ref(), worker))
+}
+
+fn claim_teardown(
+    session: &mut Session,
+    operation: &Operation,
+    method: &str,
+    worker: Option<&Arc<Worker>>,
+) -> bool {
+    if !operation_is_current(session, operation, method, worker) {
+        return false;
+    }
+    session.teardown = Some(Teardown {
+        operation: operation.clone(),
+        attempt: 1,
+        status: TeardownStatus::Killing,
+        cancelled: false,
+        worker: worker.cloned(),
+        #[cfg(windows)] native_owner: false,
+    });
+    true
+}
+
+fn teardown_is_current(
+    session: &Session,
+    operation: &Operation,
+    attempt: u64,
+    worker: Option<&Arc<Worker>>,
+) -> bool {
+    session.envelope.id == operation.id
+        && session.envelope.generation == operation.generation
+        && session.teardown.as_ref().is_some_and(|teardown| {
+            teardown.operation == *operation
+                && teardown.attempt == attempt
+                && teardown.status == TeardownStatus::Killing
+        })
+        && worker.map_or(true, |worker| {
+            same_worker(session.worker.as_ref(), worker)
+                && same_worker(session.teardown.as_ref().and_then(|t| t.worker.as_ref()), worker)
+        })
+}
+
+fn settle_teardown(session: &mut Session, successful: bool) -> bool {
+    let cancelled = session.teardown.as_ref().unwrap().cancelled;
+    if successful {
+        session.worker = None;
+        session.teardown = None;
+    } else {
+        session.teardown.as_mut().unwrap().status = TeardownStatus::Unconfirmed;
+    }
+    cancelled
+}
+
+struct TeardownGuard<'a> {
+    manager: &'a Manager,
+    operation: Operation,
+    attempt: u64,
+    worker: Option<Arc<Worker>>,
+    armed: bool,
+}
+
+impl<'a> TeardownGuard<'a> {
+    fn new(manager: &'a Manager, operation: &Operation, attempt: u64, worker: Option<&Arc<Worker>>) -> Self {
+        Self {
+            manager,
+            operation: operation.clone(),
+            attempt,
+            worker: worker.cloned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TeardownGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(mut registry) = self.manager.registry.lock() else { return; };
+        let Some(session) = registry.session.as_mut().filter(|s| {
+            teardown_is_current(s, &self.operation, self.attempt, self.worker.as_ref())
+        }) else { return; };
+        if session.envelope.busy && session.envelope.state != "cancelling" {
+            clear_session_snapshot(session);
+        }
+        settle_teardown(session, false);
+        session.operation = None;
+        session.active = true;
+        session.envelope.busy = false;
+        session.envelope.state = "failed".into();
+        session.envelope.error = Some(GatewayError::worker("Debugger cleanup unconfirmed; termination task stopped before confirmation."));
+        session.envelope.result = None;
+        session.envelope.revision += 1;
+        self.manager.publish(session);
+    }
+}
+
+fn invalidate_session(
+    session: &mut Session,
+    operation: &Operation,
+    method: &str,
+    worker: Option<&Arc<Worker>>,
+    error: &GatewayError,
+) -> bool {
+    if !operation_is_current(session, operation, method, worker) {
         return false;
     }
     clear_session_snapshot(session);
@@ -970,48 +1219,81 @@ fn apply_failure(envelope: &mut Envelope, error: GatewayError, fatal: bool) {
 
 async fn finish(
     manager: &Manager,
-    id: &str,
+    operation: &Operation,
     method: &str,
     mut result: Result<Value, GatewayError>,
     worker: Arc<Worker>,
 ) {
     let invalid = result.as_ref().err().is_some_and(|e| e.code == "session_invalid");
-    if invalid {
-        let mut registry = manager.registry.lock().unwrap();
-        if let Some(session) = registry.session.as_mut() {
-            if invalidate_session(session, id, result.as_ref().unwrap_err()) {
-                manager.publish(session);
-            }
-        }
-    }
     let fatal =
         result.as_ref().err().is_some_and(|e| e.fatal) || (method == "start" && result.is_err());
-    let cleanup_failed = if fatal {
-        match worker.killer.kill().await {
-            Ok(()) => false,
-            Err(error) => {
-                if invalid {
-                    if let Err(original) = &mut result {
-                        original.message = format!("Worker cleanup unconfirmed. {}", original.message)
-                            .chars().take(2048).collect();
-                    }
-                } else {
-                    result = Err(error);
+    if !fatal {
+        complete(manager, operation, method, result, false, false, Some(&worker));
+        return;
+    }
+    {
+        let mut registry = manager.registry.lock().unwrap();
+        let Some(session) = registry.session.as_mut() else { return; };
+        if !operation_is_current(session, operation, method, Some(&worker)) {
+            return;
+        }
+        if invalid && invalidate_session(session, operation, method, Some(&worker), result.as_ref().unwrap_err()) {
+            manager.publish(session);
+        }
+        if !claim_teardown(session, operation, method, Some(&worker)) {
+            return;
+        }
+    }
+    let mut guard = TeardownGuard::new(manager, operation, 1, Some(&worker));
+    let cleanup = worker.killer.kill().await;
+    let mut registry = manager.registry.lock().unwrap();
+    let Some(session) = registry.session.as_mut().filter(|s| teardown_is_current(s, operation, 1, Some(&worker))) else {
+        return;
+    };
+    let cancelled = settle_teardown(session, cleanup.is_ok());
+    session.operation = None;
+    session.envelope.busy = false;
+    session.envelope.revision += 1;
+    if cancelled {
+        session.active = cleanup.is_err();
+        session.envelope.state = if cleanup.is_ok() { "cancelled" } else { "failed" }.into();
+        session.envelope.error = cleanup.err();
+        session.envelope.result = None;
+    } else {
+        if let Err(error) = cleanup {
+            if invalid {
+                if let Err(original) = &mut result {
+                    original.message = format!("Worker cleanup unconfirmed. {}", original.message)
+                        .chars().take(2048).collect();
                 }
-                true
+            } else {
+                result = Err(error);
             }
         }
-    } else {
-        false
-    };
+        apply_failure(&mut session.envelope, result.unwrap_err(), true);
+    }
+    manager.publish(session);
+    guard.disarm();
+}
+
+fn complete(
+    manager: &Manager,
+    operation: &Operation,
+    method: &str,
+    result: Result<Value, GatewayError>,
+    fatal: bool,
+    cleanup_failed: bool,
+    worker: Option<&Arc<Worker>>,
+) -> bool {
     let mut registry = manager.registry.lock().unwrap();
     let Some(session) = registry
         .session
         .as_mut()
-        .filter(|s| operation_is_current(s, id))
+        .filter(|s| operation_is_current(s, operation, method, worker))
     else {
-        return;
+        return false;
     };
+    session.operation = None;
     session.envelope.busy = false;
     session.envelope.revision += 1;
     match result {
@@ -1044,6 +1326,7 @@ async fn finish(
         session.worker = None;
     }
     manager.publish(session);
+    true
 }
 
 fn envelope_bytes(envelope: &Envelope) -> usize {
@@ -1102,6 +1385,21 @@ fn owned_session<'a>(
         .as_ref()
         .filter(|s| s.envelope.id == id && s.owner == owner.0)
         .ok_or_else(GatewayError::missing)
+}
+
+fn owned_generation<'a>(
+    registry: &'a Registry,
+    owner: &Owner,
+    id: &str,
+    generation: u64,
+) -> Result<&'a Session, GatewayError> {
+    owned_session(registry, owner, id).and_then(|session| {
+        if session.envelope.generation == generation {
+            Ok(session)
+        } else {
+            Err(GatewayError::missing())
+        }
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1189,7 +1487,7 @@ async fn command(
                 "requestId was already used for a different request.",
             ));
         }
-        if !session.active || session.envelope.state == "failed" {
+        if !session.active || session.envelope.state == "failed" || session.teardown.is_some() {
             return Err(GatewayError::conflict(
                 "Debugger session must be disposed and restarted.",
             ));
@@ -1220,12 +1518,14 @@ async fn command(
         session.envelope.result = None;
         session.envelope.error = None;
         manager.publish(session);
+        session.operation = Some(session.envelope.sequence);
         (worker, session.envelope.clone())
     };
     let task_manager = manager.clone();
+    let operation = Operation::from(&envelope);
     tokio::spawn(async move {
         let result = deadline(&task_manager, worker.request(&body.method, body.params)).await;
-        finish(&task_manager, &id, &body.method, result, worker).await;
+        finish(&task_manager, &operation, &body.method, result, worker).await;
     });
     Ok((StatusCode::ACCEPTED, Json(envelope)))
 }
@@ -1235,48 +1535,170 @@ async fn dispose(
     Extension(owner): Extension<Owner>,
     Path(id): Path<String>,
 ) -> Result<Json<Envelope>, GatewayError> {
-    let worker = {
-        let mut registry = manager.registry.lock().unwrap();
-        let session = registry
-            .session
-            .as_mut()
-            .filter(|s| s.envelope.id == id && s.owner == owner.0)
-            .ok_or_else(GatewayError::missing)?;
-        if !session.active {
-            return Ok(Json(session.envelope.clone()));
-        }
-        begin_cancellation(session);
-        manager.publish(session);
-        session.worker.clone()
+    let generation = {
+        let registry = manager.registry.lock().unwrap();
+        owned_session(&registry, &owner, &id)?.envelope.generation
     };
-    // Run cancellation in its own task so disconnecting the DELETE cannot leave a half-disposed session.
     let cleanup = manager.clone();
     tokio::spawn(async move {
-        let result = match worker {
-            Some(worker) => worker.killer.kill().await,
-            None => Ok(()),
+        cancel_session(&cleanup, &id, generation).await.map(Json)
+    })
+    .await
+    .map_err(|_| GatewayError::worker("Debugger cancellation failed."))?
+}
+
+async fn cancel_session(manager: &Manager, id: &str, generation: u64) -> Result<Envelope, GatewayError> {
+    cancel_session_until(manager, id, generation, tokio::time::Instant::now() + Duration::from_secs(7)).await
+}
+
+async fn cleanup_before_deadline(
+    deadline: tokio::time::Instant,
+    cleanup: impl std::future::Future<Output = Result<(), GatewayError>>,
+) -> Result<(), GatewayError> {
+    tokio::time::timeout_at(deadline, cleanup).await.unwrap_or_else(|_| {
+        Err(GatewayError::worker("Debugger cleanup deadline elapsed; termination is unconfirmed."))
+    })
+}
+
+async fn cancel_session_until(
+    manager: &Manager,
+    id: &str,
+    generation: u64,
+    cleanup_deadline: tokio::time::Instant,
+) -> Result<Envelope, GatewayError> {
+    let mut receiver = manager.events.subscribe();
+    let mut waiting: Option<(Operation, u64)> = None;
+    loop {
+        let cleanup = {
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut()
+                .filter(|s| s.envelope.id == id && s.envelope.generation == generation)
+                .ok_or_else(GatewayError::missing)?;
+            if !session.active {
+                return Ok(session.envelope.clone());
+            }
+            if tokio::time::Instant::now() >= cleanup_deadline {
+                return Err(GatewayError::worker("Debugger cleanup deadline elapsed; termination is unconfirmed."));
+            }
+            if let Some((operation, attempt)) = &waiting {
+                if !session.teardown.as_ref().is_some_and(|t| {
+                    t.operation == *operation && t.attempt == *attempt && t.status == TeardownStatus::Killing
+                }) {
+                    return Err(session.envelope.error.clone().unwrap_or_else(|| GatewayError::worker(
+                        "Debugger cleanup unconfirmed; termination owner changed before confirmation.")));
+                }
+            }
+            if session.spawning {
+                if session.teardown.is_none() {
+                    let operation = Operation::from(&session.envelope);
+                    session.teardown = Some(Teardown {
+                        operation, attempt: 1, status: TeardownStatus::Killing,
+                        cancelled: true, worker: None,
+                        #[cfg(windows)] native_owner: false,
+                    });
+                }
+                if session.envelope.state != "cancelling" {
+                    begin_cancellation(session);
+                    manager.publish(session);
+                }
+                let teardown = session.teardown.as_ref().unwrap();
+                waiting = Some((teardown.operation.clone(), teardown.attempt));
+                None
+            } else if session.teardown.as_ref().is_some_and(|t| t.status == TeardownStatus::Killing) {
+                if waiting.is_none() {
+                    let teardown = session.teardown.as_ref().unwrap();
+                    waiting = Some((teardown.operation.clone(), teardown.attempt));
+                }
+                if session.envelope.state != "cancelling" {
+                    begin_cancellation(session);
+                    manager.publish(session);
+                }
+                None
+            } else {
+                if session.teardown.as_ref().is_some_and(|teardown| {
+                    teardown.status == TeardownStatus::Unconfirmed
+                        && !session.worker.as_ref().is_some_and(|worker| {
+                            teardown.worker.as_ref().is_some_and(|claimed| Arc::ptr_eq(claimed, worker))
+                        })
+                        && {
+                            #[cfg(windows)]
+                            { !teardown.native_owner }
+                            #[cfg(not(windows))]
+                            { true }
+                        }
+                }) {
+                    return Err(GatewayError::worker("Debugger cleanup unconfirmed; worker ownership cannot be verified."));
+                }
+                begin_cancellation(session);
+                let worker = session.worker.clone();
+                #[cfg(windows)]
+                let native_owner = session.teardown.as_ref().is_some_and(|t| t.native_owner)
+                    || (session.teardown.is_none() && manager.native_owners.has_unconfirmed());
+                #[cfg(not(windows))]
+                let native_owner = false;
+                let claim = (worker.is_some() || native_owner).then(|| {
+                    if let Some(teardown) = session.teardown.as_mut() {
+                        teardown.attempt += 1;
+                        teardown.status = TeardownStatus::Killing;
+                        (teardown.operation.clone(), teardown.attempt)
+                    } else {
+                        let operation = Operation::from(&session.envelope);
+                        session.teardown = Some(Teardown {
+                            operation: operation.clone(), attempt: 1,
+                            status: TeardownStatus::Killing, cancelled: true,
+                            worker: worker.clone(),
+                            #[cfg(windows)] native_owner: worker.is_none() && manager.native_owners.has_unconfirmed(),
+                        });
+                        (operation, 1)
+                    }
+                });
+                manager.publish(session);
+                Some((worker, claim))
+            }
         };
-        let mut registry = cleanup.registry.lock().unwrap();
-        let session = registry
-            .session
-            .as_mut()
-            .filter(|s| s.envelope.id == id)
+        let Some((worker, claim)) = cleanup else {
+            match tokio::time::timeout_at(cleanup_deadline, receiver.recv()).await {
+                Ok(Ok(())) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => return Err(GatewayError::worker("Debugger cancellation interrupted; cleanup is unconfirmed.")),
+                Err(_) => return Err(GatewayError::worker("Debugger cleanup unconfirmed; termination did not finish before the wait deadline.")),
+            }
+        };
+        let mut guard = claim.as_ref().map(|(operation, attempt)|
+            TeardownGuard::new(manager, operation, *attempt, worker.as_ref()));
+        let result = match &worker {
+            Some(worker) => cleanup_before_deadline(cleanup_deadline, worker.killer.kill()).await,
+            None => {
+                #[cfg(windows)]
+                { if manager.native_owners.has_pending() {
+                    cleanup_before_deadline(cleanup_deadline, manager.native_owners.retry()).await
+                } else { Ok(()) } }
+                #[cfg(not(windows))]
+                { Ok(()) }
+            }
+        };
+        let mut registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_mut()
+            .filter(|s| s.envelope.id == id && s.envelope.generation == generation)
             .ok_or_else(GatewayError::missing)?;
-        session.active = result.is_err();
-        if !session.active {
-            session.worker = None;
+        if let Some((operation, attempt)) = &claim {
+            if !teardown_is_current(session, operation, *attempt, worker.as_ref()) {
+                return Err(GatewayError::conflict("Debugger cleanup ownership changed."));
+            }
+            settle_teardown(session, result.is_ok());
         }
+        session.active = result.is_err();
         session.envelope.busy = false;
         session.envelope.state = if result.is_ok() { "cancelled" } else { "failed" }.into();
         session.envelope.error = result.as_ref().err().cloned();
         session.envelope.result = None;
         session.envelope.revision += 1;
-        cleanup.publish(session);
+        manager.publish(session);
+        if let Some(guard) = guard.as_mut() {
+            guard.disarm();
+        }
         result?;
-        Ok::<_, GatewayError>(Json(session.envelope.clone()))
-    })
-    .await
-    .map_err(|_| GatewayError::worker("Debugger cancellation failed."))?
+        return Ok(session.envelope.clone());
+    }
 }
 
 #[derive(Deserialize)]
@@ -1291,12 +1713,12 @@ async fn events(
     Query(query): Query<EventQuery>,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, GatewayError> {
-    {
+    let generation = {
         let registry = manager.registry.lock().unwrap();
-        owned_session(&registry, &owner, &id)?;
-    }
+        owned_session(&registry, &owner, &id)?.envelope.generation
+    };
     Ok(websocket.on_upgrade(move |socket| {
-        event_socket(socket, manager, owner, id, query.after.or(query.sequence))
+        event_socket(socket, manager, owner, id, generation, query.after.or(query.sequence))
     }))
 }
 
@@ -1305,12 +1727,13 @@ async fn event_socket(
     manager: Arc<Manager>,
     owner: Owner,
     id: String,
+    generation: u64,
     after: Option<u64>,
 ) {
     let mut receiver = manager.events.subscribe();
     let initial = {
         let registry = manager.registry.lock().unwrap();
-        match owned_session(&registry, &owner, &id) {
+        match owned_generation(&registry, &owner, &id, generation) {
             Ok(session) => {
                 let missed: Vec<_> = after
                     .filter(|n| {
@@ -1360,7 +1783,7 @@ async fn event_socket(
                     Err(broadcast::error::RecvError::Closed) => return,
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let registry = manager.registry.lock().unwrap();
-                        match owned_session(&registry, &owner, &id) { Ok(s) => s.envelope.clone(), Err(_) => return }
+                        match owned_generation(&registry, &owner, &id, generation) { Ok(s) => s.envelope.clone(), Err(_) => return }
                     }
                 };
                 if envelope.sequence <= last { continue; }
@@ -1395,8 +1818,8 @@ mod invalid_session_tests {
         };
         Session {
             owner: "owner".into(), events: VecDeque::from([envelope.clone()]),
-            event_bytes: envelope_bytes(&envelope), envelope, active: true, worker: None,
-            requests: HashMap::new(), last_activity: Instant::now(),
+            event_bytes: envelope_bytes(&envelope), envelope, active: true, worker: None, spawning: false,
+            operation: Some(1), teardown: None, requests: HashMap::new(), last_activity: Instant::now(),
         }
     }
 
@@ -1418,8 +1841,174 @@ mod invalid_session_tests {
             probe_timed_out: std::sync::atomic::AtomicBool::new(false),
             events,
             build_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(windows)]
+            native_owners: Arc::new(worker::NativeOwners::default()),
             stopping: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[cfg(windows)]
+    fn preparing_mock_manager() -> (Arc<Manager>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = synthetic_manager(synthetic_session());
+        let config = &mut Arc::get_mut(&mut manager).unwrap().config;
+        config.native_worker = Some(PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+        config.worker_script = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/debugger/mock_native_worker.ps1"));
+        config.service_dir = dir.path().to_path_buf();
+        let mut registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_mut().unwrap();
+        session.envelope.state = "preparing".into();
+        session.spawning = true;
+        drop(registry);
+        (manager, dir)
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_native_spawn(manager: &Manager) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !manager.native_owners.has_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dispose_during_suspended_spawn_waits_for_job_cleanup() {
+        let (manager, _dir) = preparing_mock_manager();
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move {
+            run_start(task_manager, Operation { id: "synthetic".into(), generation: 1, sequence: 1 }, json!({}), None).await;
+        });
+        wait_for_native_spawn(&manager).await;
+        let cancel_manager = manager.clone();
+        let cancellation = tokio::spawn(async move {
+            dispose(State(cancel_manager), Extension(Owner("owner".into())), Path("synthetic".into())).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!cancellation.is_finished(), "dispose returned before suspended spawn settled");
+        let Json(envelope) = cancellation.await.unwrap().unwrap();
+        task.await.unwrap();
+        assert_eq!(envelope.state, "cancelled");
+        assert!(!manager.native_owners.has_pending());
+        assert!(manager.registry.lock().unwrap().session.as_ref().unwrap().teardown.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancel_during_spawn_retains_unconfirmed_owner_for_retry() {
+        let (manager, _dir) = preparing_mock_manager();
+        manager.native_owners.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move {
+            run_start(task_manager, Operation { id: "synthetic".into(), generation: 1, sequence: 1 }, json!({}), None).await;
+        });
+        wait_for_native_spawn(&manager).await;
+        let error = match cancel_session_until(&manager, "synthetic", 1,
+            tokio::time::Instant::now() + Duration::from_secs(6)).await {
+            Ok(_) => panic!("unconfirmed cleanup was reported as cancelled"),
+            Err(error) => error,
+        };
+        task.await.unwrap();
+        assert!(error.message.contains("unconfirmed"));
+        {
+            let registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_ref().unwrap();
+            assert_eq!(session.teardown.as_ref().unwrap().status, TeardownStatus::Unconfirmed);
+            assert!(session.worker.is_some());
+        }
+        manager.native_owners.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        let envelope = cancel_session(&manager, "synthetic", 1).await.unwrap();
+        assert_eq!(envelope.state, "cancelled");
+        assert!(!manager.native_owners.has_pending());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_spawn_without_worker_retries_and_allows_new_start() {
+        let (mut manager, dir) = preparing_mock_manager();
+        let capture = dir.path().join("capture.json");
+        std::fs::write(&capture, "{}").unwrap();
+        let config = &mut Arc::get_mut(&mut manager).unwrap().config;
+        config.native_worker = Some(std::env::current_exe().unwrap());
+        config.worker_script = Some(PathBuf::from("test-assign-failure"));
+        config.example = capture;
+        manager.native_owners.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move {
+            run_start(task_manager, Operation { id: "synthetic".into(), generation: 1, sequence: 1 }, json!({}), None).await;
+        });
+        wait_for_native_spawn(&manager).await;
+        let first = dispose(State(manager.clone()), Extension(Owner("owner".into())), Path("synthetic".into())).await;
+        assert!(first.err().unwrap().message.contains("unconfirmed"));
+        task.await.unwrap();
+        assert!(manager.native_owners.has_unconfirmed());
+        let retry = dispose(State(manager.clone()), Extension(Owner("owner".into())), Path("synthetic".into())).await;
+        assert!(retry.err().unwrap().message.contains("unconfirmed"));
+        {
+            let registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_ref().unwrap();
+            assert!(session.active);
+            assert!(session.worker.is_none());
+            assert_eq!(session.teardown.as_ref().unwrap().status, TeardownStatus::Unconfirmed);
+            assert!(session.teardown.as_ref().unwrap().native_owner);
+        }
+        manager.native_owners.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        let Json(cancelled) = dispose(State(manager.clone()), Extension(Owner("owner".into())), Path("synthetic".into())).await.unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(!manager.native_owners.has_pending());
+        assert!(manager.registry.lock().unwrap().session.as_ref().unwrap().teardown.is_none());
+        let body: Start = serde_json::from_value(json!({"requestId":"next", "mode":"offline", "captureId":"synthetic"})).unwrap();
+        let (status, Json(started)) = start(State(manager.clone()), Extension(Owner("owner".into())), Json(body)).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !manager.registry.lock().unwrap().session.as_ref().unwrap().spawning { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        cancel_session(&manager, &started.id, started.generation).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_pipe_timeout_is_reprobed_after_confirmed_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(dir.path().to_path_buf(), None, None, None);
+        config.native_worker = Some(std::env::current_exe().unwrap());
+        config.worker_script = Some(PathBuf::from("test-probe-timeout"));
+        config.service_dir = dir.path().to_path_buf();
+        config.providers.clear();
+        let manager = Manager::new(config).await;
+        assert!(manager.probe_timed_out.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!manager.native_owners.has_pending());
+        let start = tokio::time::Instant::now();
+        let error = manager.ensure_available().await.unwrap_err();
+        assert!(error.message.contains("pipe connection timed out"));
+        assert!(start.elapsed() >= Duration::from_millis(80), "probe was not retried");
+        assert!(manager.probe_timed_out.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!manager.native_owners.has_pending());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn late_spawn_after_replaced_session_retains_failed_cleanup_for_retry() {
+        let (manager, _dir) = preparing_mock_manager();
+        manager.native_owners.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let task_manager = manager.clone();
+        let task = tokio::spawn(async move {
+            run_start(task_manager, Operation { id: "synthetic".into(), generation: 1, sequence: 1 }, json!({}), None).await;
+        });
+        wait_for_native_spawn(&manager).await;
+        manager.registry.lock().unwrap().session = None;
+        task.await.unwrap();
+        assert!(manager.native_owners.has_pending());
+        assert!(manager.availability().unwrap().contains("unconfirmed"));
+        manager.native_owners.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        manager.native_owners.retry().await.unwrap();
+        assert!(!manager.native_owners.has_pending());
     }
 
     #[tokio::test]
@@ -1427,7 +2016,7 @@ mod invalid_session_tests {
         for shutdown in [false, true] {
             let manager = synthetic_manager(synthetic_session());
             if shutdown {
-                manager.shutdown().await;
+                manager.shutdown().await.unwrap();
             } else {
                 let Json(envelope) = dispose(
                     State(manager.clone()), Extension(Owner("owner".into())),
@@ -1445,7 +2034,8 @@ mod invalid_session_tests {
             assert!(session.events.iter().all(|event| event.snapshot.is_none() && event.result.is_none()));
             let before = serde_json::to_value(&session.envelope).unwrap();
             let error = GatewayError::service("session_invalid", "late");
-            assert!(!invalidate_session(session, "synthetic", &error));
+            let operation = Operation::from(&session.envelope);
+            assert!(!invalidate_session(session, &operation, "command", None, &error));
             assert_eq!(serde_json::to_value(&session.envelope).unwrap(), before);
         }
     }
@@ -1454,8 +2044,9 @@ mod invalid_session_tests {
     fn invalid_session_drops_snapshot_result_and_replay_history() {
         let mut session = synthetic_session();
         let error = GatewayError::service("session_invalid", "restart required");
+        let operation = Operation::from(&session.envelope);
         assert!(error.fatal);
-        assert!(invalidate_session(&mut session, "synthetic", &error));
+        assert!(invalidate_session(&mut session, &operation, "command", None, &error));
         assert!(session.envelope.snapshot.is_none());
         assert!(session.envelope.result.is_none());
         assert!(session.events.is_empty());
@@ -1501,6 +2092,7 @@ mod invalid_session_tests {
     fn late_invalid_completion_cannot_modify_cancelled_or_replaced_session() {
         let error = GatewayError::service("session_invalid", "restart required");
         let mut session = synthetic_session();
+        let operation = Operation::from(&session.envelope);
         begin_cancellation(&mut session);
         for (state, active, busy) in [
             ("cancelling", true, true),
@@ -1512,18 +2104,327 @@ mod invalid_session_tests {
             session.envelope.busy = busy;
             let before = serde_json::to_value(&session.envelope).unwrap();
             let revision = session.envelope.revision;
-            assert!(!operation_is_current(&session, "synthetic"));
-            assert!(!invalidate_session(&mut session, "synthetic", &error));
+            assert!(!operation_is_current(&session, &operation, "command", None));
+            assert!(!invalidate_session(&mut session, &operation, "command", None, &error));
             assert_eq!(serde_json::to_value(&session.envelope).unwrap(), before);
             assert_eq!(session.envelope.revision, revision);
         }
         let mut replacement = synthetic_session();
         replacement.envelope.id = "replacement".into();
         let before = serde_json::to_value(&replacement.envelope).unwrap();
-        assert!(!operation_is_current(&replacement, "synthetic"));
-        assert!(!invalidate_session(&mut replacement, "synthetic", &error));
+        assert!(!operation_is_current(&replacement, &operation, "command", None));
+        assert!(!invalidate_session(&mut replacement, &operation, "command", None, &error));
         assert_eq!(serde_json::to_value(&replacement.envelope).unwrap(), before);
         assert_eq!(replacement.events.len(), 1);
+    }
+
+    #[test]
+    fn stale_completion_after_cancel_or_timeout_does_not_publish() {
+        for error in [
+            GatewayError::worker("timed out"),
+            GatewayError::service("session_invalid", "late"),
+        ] {
+            let manager = synthetic_manager(synthetic_session());
+            let operation = {
+                let mut registry = manager.registry.lock().unwrap();
+                let session = registry.session.as_mut().unwrap();
+                let operation = Operation::from(&session.envelope);
+                begin_cancellation(session);
+                manager.publish(session);
+                operation
+            };
+            let before = {
+                let registry = manager.registry.lock().unwrap();
+                serde_json::to_value(&registry.session.as_ref().unwrap().envelope).unwrap()
+            };
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            assert!(!invalidate_session(session, &operation, "command", None, &error));
+            drop(registry);
+            assert!(!complete(&manager, &operation, "command", Err(error), true, false, None));
+            let registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_ref().unwrap();
+            assert_eq!(serde_json::to_value(&session.envelope).unwrap(), before);
+            assert_eq!(session.events.len(), 1);
+        }
+    }
+
+    #[test]
+    fn stale_operation_and_replaced_generation_cannot_mutate_or_replay() {
+        let manager = synthetic_manager(synthetic_session());
+        let old = {
+            let registry = manager.registry.lock().unwrap();
+            Operation::from(&registry.session.as_ref().unwrap().envelope)
+        };
+        {
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            session.envelope.sequence += 1;
+            session.operation = Some(session.envelope.sequence);
+        }
+        assert!(!complete(&manager, &old, "command", Ok(json!({"status": "finished"})), false, false, None));
+        {
+            let mut registry = manager.registry.lock().unwrap();
+            let mut replacement = synthetic_session();
+            replacement.envelope.generation = 2;
+            replacement.events = VecDeque::from([replacement.envelope.clone()]);
+            replacement.event_bytes = envelope_bytes(&replacement.envelope);
+            registry.generation = 2;
+            registry.session = Some(replacement);
+        }
+        let owner = Owner("owner".into());
+        let before = {
+            let registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_ref().unwrap();
+            assert!(owned_generation(&registry, &owner, "synthetic", old.generation).is_err());
+            assert!(owned_generation(&registry, &owner, "synthetic", 2).is_ok());
+            serde_json::to_value(&session.envelope).unwrap()
+        };
+        let error = GatewayError::service("session_invalid", "late");
+        {
+            let mut registry = manager.registry.lock().unwrap();
+            assert!(!invalidate_session(registry.session.as_mut().unwrap(), &old, "command", None, &error));
+        }
+        assert!(!complete(&manager, &old, "command", Err(error), true, false, None));
+        let registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert_eq!(serde_json::to_value(&session.envelope).unwrap(), before);
+        assert_eq!(session.events.len(), 1);
+        assert_eq!(session.operation, Some(1));
+    }
+
+    #[test]
+    fn teardown_identity_excludes_reused_id_and_different_worker() {
+        let worker = Arc::new(());
+        let other = Arc::new(());
+        assert!(same_worker(Some(&worker), &worker));
+        assert!(!same_worker(Some(&other), &worker));
+        let mut session = synthetic_session();
+        let old = Operation::from(&session.envelope);
+        session.envelope.sequence += 1;
+        session.operation = Some(session.envelope.sequence);
+        assert!(!claim_teardown(&mut session, &old, "command", None));
+        session.envelope.generation += 1;
+        session.envelope.sequence = old.sequence;
+        session.operation = Some(old.sequence);
+        assert!(!claim_teardown(&mut session, &old, "command", None));
+        assert!(session.teardown.is_none());
+    }
+
+    #[test]
+    fn teardown_claim_is_exclusive_and_unconfirmed_cleanup_keeps_lease() {
+        let mut session = synthetic_session();
+        let operation = Operation::from(&session.envelope);
+        let mut kills = 0;
+        if claim_teardown(&mut session, &operation, "command", None) {
+            kills += 1;
+        }
+        assert_eq!(kills, 1);
+        assert!(!claim_teardown(&mut session, &operation, "command", None));
+        begin_cancellation(&mut session);
+        assert!(teardown_is_current(&session, &operation, 1, None));
+        assert!(settle_teardown(&mut session, false));
+        assert_eq!(session.teardown.as_ref().unwrap().status, TeardownStatus::Unconfirmed);
+        assert!(!claim_teardown(&mut session, &operation, "command", None));
+        let teardown = session.teardown.as_mut().unwrap();
+        teardown.attempt += 1;
+        teardown.status = TeardownStatus::Killing;
+        assert!(!teardown_is_current(&session, &operation, 1, None));
+        assert!(teardown_is_current(&session, &operation, 2, None));
+        kills += 1;
+        assert!(settle_teardown(&mut session, true));
+        assert!(session.teardown.is_none());
+        assert_eq!(kills, 2);
+    }
+
+    #[tokio::test]
+    async fn teardown_claim_blocks_rearm_during_cancel_race() {
+        let manager = synthetic_manager(synthetic_session());
+        let operation = {
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            let operation = Operation::from(&session.envelope);
+            assert!(claim_teardown(session, &operation, "command", None));
+            operation
+        };
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let task_manager = manager.clone();
+        let task_operation = operation.clone();
+        let cleanup = tokio::spawn(async move {
+            started_tx.send(()).unwrap();
+            resume_rx.await.unwrap();
+            let mut registry = task_manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            assert!(teardown_is_current(session, &task_operation, 1, None));
+            assert!(settle_teardown(session, true));
+            session.active = false;
+            session.envelope.busy = false;
+            session.envelope.state = "cancelled".into();
+            task_manager.publish(session);
+        });
+        started_rx.await.unwrap();
+        {
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            begin_cancellation(session);
+            manager.publish(session);
+            assert!(session.envelope.busy);
+            assert!(session.active);
+            assert!(!claim_teardown(session, &operation, "command", None));
+            assert!(teardown_is_current(session, &operation, 1, None));
+        }
+        resume_tx.send(()).unwrap();
+        cleanup.await.unwrap();
+        let registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert!(session.teardown.is_none());
+        assert!(!session.active);
+    }
+
+    #[tokio::test]
+    async fn killing_wait_has_absolute_deadline_and_late_owner_can_finish() {
+        let manager = synthetic_manager(synthetic_session());
+        let operation = {
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            let operation = Operation::from(&session.envelope);
+            assert!(claim_teardown(session, &operation, "command", None));
+            operation
+        };
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let owner_manager = manager.clone();
+        let owner_operation = operation.clone();
+        let owner_kills = kills.clone();
+        let owner = tokio::spawn(async move {
+            let mut guard = TeardownGuard::new(&owner_manager, &owner_operation, 1, None);
+            owner_kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            let mut registry = owner_manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            assert!(teardown_is_current(session, &owner_operation, 1, None));
+            settle_teardown(session, true);
+            session.active = false;
+            session.envelope.busy = false;
+            session.envelope.state = "cancelled".into();
+            owner_manager.publish(session);
+            guard.disarm();
+        });
+        entered_rx.await.unwrap();
+        let wake_manager = manager.clone();
+        let wake = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                let _ = wake_manager.events.send(());
+            }
+        });
+        let result = cancel_session_until(&manager, "synthetic", 1, tokio::time::Instant::now() + Duration::from_millis(25)).await;
+        assert_eq!(result.err().unwrap().code, "worker_failed");
+        wake.await.unwrap();
+        {
+            let registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_ref().unwrap();
+            assert!(session.active);
+            assert!(session.envelope.busy);
+            assert_eq!(session.teardown.as_ref().unwrap().status, TeardownStatus::Killing);
+            assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        release_tx.send(()).unwrap();
+        owner.await.unwrap();
+        let registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert!(!session.active);
+        assert!(session.teardown.is_none());
+    }
+
+    #[tokio::test]
+    async fn aborted_cleanup_owner_marks_claim_unconfirmed_without_releasing_it() {
+        let manager = synthetic_manager(synthetic_session());
+        let operation = {
+            let mut registry = manager.registry.lock().unwrap();
+            let session = registry.session.as_mut().unwrap();
+            let operation = Operation::from(&session.envelope);
+            assert!(claim_teardown(session, &operation, "command", None));
+            operation
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let owner_manager = manager.clone();
+        let owner = tokio::spawn(async move {
+            let _guard = TeardownGuard::new(&owner_manager, &operation, 1, None);
+            entered_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        entered_rx.await.unwrap();
+        owner.abort();
+        assert!(owner.await.is_err());
+        let registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert!(session.active);
+        assert!(!session.envelope.busy);
+        assert_eq!(session.envelope.state, "failed");
+        assert_eq!(session.envelope.error.as_ref().unwrap().code, "worker_failed");
+        assert_eq!(session.teardown.as_ref().unwrap().status, TeardownStatus::Unconfirmed);
+        assert!(session.envelope.snapshot.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_unconfirmed_claim_without_unverified_retry() {
+        let mut session = synthetic_session();
+        let operation = Operation::from(&session.envelope);
+        assert!(claim_teardown(&mut session, &operation, "command", None));
+        assert!(!settle_teardown(&mut session, false));
+        session.operation = None;
+        session.envelope.busy = false;
+        session.envelope.state = "failed".into();
+        let manager = synthetic_manager(session);
+        let before = {
+            let registry = manager.registry.lock().unwrap();
+            serde_json::to_value(&registry.session.as_ref().unwrap().envelope).unwrap()
+        };
+        let error = manager.shutdown().await.err().unwrap();
+        assert_eq!(error.code, "worker_failed");
+        let registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert!(session.active);
+        assert_eq!(session.teardown.as_ref().unwrap().status, TeardownStatus::Unconfirmed);
+        assert_eq!(session.teardown.as_ref().unwrap().attempt, 1);
+        assert_eq!(serde_json::to_value(&session.envelope).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn total_cleanup_deadline_cancels_pending_kill_future() {
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_release, pending) = tokio::sync::oneshot::channel::<()>();
+        let flag = dropped.clone();
+        let result = cleanup_before_deadline(tokio::time::Instant::now() + Duration::from_millis(20), async move {
+            let _guard = DropFlag(flag);
+            pending.await.map_err(|_| GatewayError::worker("Synthetic cleanup was interrupted."))?;
+            Ok(())
+        }).await;
+        assert_eq!(result.err().unwrap().code, "worker_failed");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn expired_total_deadline_does_not_claim_or_publish() {
+        let manager = synthetic_manager(synthetic_session());
+        let result = cancel_session_until(&manager, "synthetic", 1, tokio::time::Instant::now() - Duration::from_millis(1)).await;
+        assert_eq!(result.err().unwrap().code, "worker_failed");
+        let registry = manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert!(session.active);
+        assert!(session.envelope.busy);
+        assert!(session.teardown.is_none());
+        assert_eq!(session.events.len(), 1);
     }
 
     #[test]

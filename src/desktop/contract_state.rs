@@ -1,10 +1,15 @@
 use super::call_result::CallResult;
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct ArtifactId(pub String);
 
 impl ArtifactId {
+    pub fn is_valid(&self) -> bool {
+        self.0.len() == 64 && self.0.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
     pub fn from_parts(parts: &serde_json::Value) -> Self {
         fn canonical(value: &serde_json::Value) -> serde_json::Value {
             match value {

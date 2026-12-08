@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::future::Future;
 
 const BLACK_TITHE: &str = r#"
 [profile.default]
@@ -554,17 +555,17 @@ async fn trust_gate_does_not_need_a_valid_workspace_or_compiler() {
     let error = build(&review, false, CancellationToken::new())
         .await
         .unwrap_err();
-    assert!(error.contains("trust"));
+    assert!(error.to_string().contains("trust"));
     let cancel = CancellationToken::new();
     cancel.cancel();
     let error = build(&review, true, cancel).await.unwrap_err();
-    assert!(error.contains("cancelled"));
+    assert!(error.to_string().contains("cancelled"));
     let mut forged = review.clone();
     forged.source_manifest[0].keccak256 = "0x00".into();
     let error = build(&forged, true, CancellationToken::new())
         .await
         .unwrap_err();
-    assert!(error.contains("changed after review"));
+    assert!(error.to_string().contains("changed after review"));
 }
 
 #[cfg(windows)]
@@ -612,6 +613,61 @@ async fn windows_job_terminate_kills_and_reaps_child() {
 }
 
 #[tokio::test]
+async fn real_inert_child_survives_collection_panic_until_explicit_cleanup() {
+    for during_collection in [false, true] {
+        let temp = Arc::new(tempfile::tempdir().unwrap());
+        let marker = temp.path().join("retained");
+        fs::write(&marker, b"inert").unwrap();
+        #[cfg(windows)]
+        let mut command = {
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            let system_root = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is required"));
+            let mut command = Command::new(system_root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+            command.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]);
+            command.creation_flags(CREATE_NO_WINDOW);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let mut owner = PendingCleanup::for_test(child, temp.clone()).unwrap();
+        assert!(owner.child.as_mut().unwrap().try_wait().unwrap().is_none());
+        let failure = catch_process_panic(async {
+            if during_collection {
+                let cancel = CancellationToken::new();
+                let mut collection = Box::pin(collect_process(
+                    owner.child.as_mut().unwrap(), &cancel, Duration::from_secs(30), OUTPUT_LIMIT,
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(collection.as_mut().poll(cx).is_pending());
+                    panic!("injected collection panic");
+                    #[allow(unreachable_code)]
+                    std::task::Poll::Ready(())
+                }).await;
+            } else {
+                panic!("injected post-spawn panic");
+            }
+        }).await;
+        assert!(failure.is_err());
+        assert!(owner.child.as_mut().unwrap().try_wait().unwrap().is_none());
+        drop(temp);
+        assert!(marker.exists());
+        let original = "Foundry build worker failed unexpectedly.";
+        let mut pending = cleanup_interrupted(original.into(), owner);
+        assert!(pending.message.starts_with(original));
+        pending.pending.as_mut().unwrap().retry().await.unwrap();
+        assert!(pending.pending.as_mut().unwrap().child.as_mut().unwrap().try_wait().unwrap().is_some());
+        drop(pending);
+        assert!(!marker.exists());
+    }
+}
+
+#[tokio::test]
 async fn bounded_pipe_counts_combined_output() {
     let used = AtomicUsize::new(0);
     let (mut writer, reader) = tokio::io::duplex(32);
@@ -626,6 +682,192 @@ async fn bounded_pipe_counts_combined_output() {
         read_pipe(reader, &used, 8).await.unwrap_err(),
         ProcessError::TooLarge
     );
+}
+
+#[test]
+fn synthetic_kill_failures_are_reported_without_retry() {
+    use std::collections::VecDeque;
+
+    struct SyntheticStop {
+        exits: VecDeque<io::Result<bool>>,
+        kill: io::Result<()>,
+        attempts: usize,
+    }
+
+    impl StopTarget for SyntheticStop {
+        fn try_exited(&mut self) -> io::Result<bool> {
+            self.exits.pop_front().expect("unexpected exit check")
+        }
+
+        fn start_kill(&mut self) -> io::Result<()> {
+            self.attempts += 1;
+            std::mem::replace(&mut self.kill, Ok(()))
+        }
+    }
+
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "synthetic kill failure");
+    let mut stop = SyntheticStop {
+        exits: VecDeque::from([Ok(false), Ok(false)]),
+        kill: Err(denied()),
+        attempts: 0,
+    };
+    let error = request_termination(&mut stop).unwrap_err();
+    assert!(process_error(error).contains("Foundry cleanup is unconfirmed:"));
+    assert_eq!(stop.attempts, 1);
+    assert!(stop.exits.is_empty());
+
+    let mut exited = SyntheticStop {
+        exits: VecDeque::from([Ok(false), Ok(true)]),
+        kill: Err(denied()),
+        attempts: 0,
+    };
+    assert_eq!(request_termination(&mut exited).unwrap(), true);
+    assert_eq!(exited.attempts, 1);
+
+    let mut requested = SyntheticStop {
+        exits: VecDeque::from([Ok(false)]),
+        kill: Ok(()),
+        attempts: 0,
+    };
+    assert_eq!(request_termination(&mut requested).unwrap(), false);
+    assert_eq!(requested.attempts, 1);
+
+    let mut recheck_failed = SyntheticStop {
+        exits: VecDeque::from([Ok(false), Err(denied())]),
+        kill: Err(denied()),
+        attempts: 0,
+    };
+    let error = process_error(request_termination(&mut recheck_failed).unwrap_err());
+    assert!(error.contains("Cannot kill Forge"), "{error}");
+    assert!(error.contains("cannot inspect its exit"), "{error}");
+    assert_eq!(recheck_failed.attempts, 1);
+
+    let mut inspect_failed = SyntheticStop {
+        exits: VecDeque::from([Err(denied())]),
+        kill: Ok(()),
+        attempts: 0,
+    };
+    assert!(
+        process_error(request_termination(&mut inspect_failed).unwrap_err())
+            .contains("Cannot inspect Forge exit")
+    );
+    assert_eq!(inspect_failed.attempts, 0);
+}
+
+#[test]
+fn synthetic_retry_is_explicit_and_rechecks_exit() {
+    use std::collections::VecDeque;
+
+    struct SyntheticStop {
+        exits: VecDeque<io::Result<bool>>,
+        attempts: usize,
+    }
+    impl StopTarget for SyntheticStop {
+        fn try_exited(&mut self) -> io::Result<bool> {
+            self.exits.pop_front().expect("unexpected exit check")
+        }
+        fn start_kill(&mut self) -> io::Result<()> {
+            self.attempts += 1;
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "synthetic denial"))
+        }
+    }
+    let mut stopped = SyntheticStop {
+        exits: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+        attempts: 0,
+    };
+    let first = request_termination(&mut stopped).unwrap_err();
+    assert!(process_error(first).contains("synthetic denial"));
+    assert_eq!(stopped.attempts, 1);
+    assert_eq!(request_termination(&mut stopped).unwrap(), true);
+    assert_eq!(stopped.attempts, 1);
+
+    let mut running = SyntheticStop {
+        exits: VecDeque::from([Ok(false), Ok(false), Ok(false), Ok(false)]),
+        attempts: 0,
+    };
+    assert!(request_termination(&mut running).is_err());
+    assert_eq!(running.attempts, 1);
+    assert!(request_termination(&mut running).is_err());
+    assert_eq!(running.attempts, 2);
+}
+
+#[test]
+fn typed_failure_does_not_discard_original_error() {
+    let failure = BuildFailure::from("Forge exited with synthetic compiler error".to_owned());
+    assert!(failure.pending.is_none());
+    assert_eq!(failure.to_string(), "Forge exited with synthetic compiler error");
+    let retry = format!("{}; retry: synthetic wait failure", failure);
+    assert!(retry.contains("Forge exited with synthetic compiler error"));
+    assert!(retry.contains("synthetic wait failure"));
+}
+
+#[cfg(windows)]
+#[test]
+fn synthetic_success_gate_requires_reaped_child_and_empty_assigned_job() {
+    assert!(contained_cleanup_confirmed(true, true, false));
+    assert!(!contained_cleanup_confirmed(true, false, false));
+    assert!(!contained_cleanup_confirmed(false, true, false));
+    assert!(!contained_cleanup_confirmed(true, true, true));
+}
+
+#[tokio::test]
+async fn synthetic_reap_failure_and_timeout_remain_unconfirmed() {
+    let error = await_termination(
+        async {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                "synthetic wait failure",
+            ))
+        },
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err();
+    let error = process_error(error);
+    assert!(error.contains("cleanup is unconfirmed"), "{error}");
+    assert!(error.contains("synthetic wait failure"), "{error}");
+
+    let error = await_termination(std::future::pending::<io::Result<()>>(), Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(process_error(error).contains("Timed out reaping Forge"));
+}
+
+#[tokio::test]
+async fn process_deadline_drops_synthetic_work_without_confirming_process_cleanup() {
+    use std::sync::atomic::AtomicBool;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    for cancelled in [false, true] {
+        let cancel = CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let work = {
+            let flag = DropFlag(dropped.clone());
+            async move {
+                let _flag = flag;
+                std::future::pending::<()>().await
+            }
+        };
+        let result = process_deadline(work, &cancel, Duration::ZERO).await;
+        assert_eq!(
+            result.unwrap_err(),
+            if cancelled {
+                ProcessError::Cancelled
+            } else {
+                ProcessError::Timeout
+            }
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
 
 #[tokio::test]

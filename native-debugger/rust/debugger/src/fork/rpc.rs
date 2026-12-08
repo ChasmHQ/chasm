@@ -26,6 +26,24 @@ pub trait Rpc {
     fn call(&mut self, method: &str, params: Json) -> ForkResult<Json>;
 }
 
+pub(super) struct CapabilityRpc(pub chasm_revm_core::ForkRpcCapability);
+
+impl Rpc for CapabilityRpc {
+    fn call(&mut self, method: &str, params: Json) -> ForkResult<Json> {
+        if !METHODS.contains(&method) {
+            return fail("RPC method is not permitted by the metadata reader");
+        }
+        let params = serde_json::from_str(&params.dumps_sorted())
+            .map_err(|_| super::validation::ForkError("invalid metadata RPC parameters".to_string()))?;
+        let result = self.0.call(method, params, Duration::from_secs(30))
+            .map_err(|_| super::validation::ForkError(format!("metadata RPC {method} failed (provider details redacted)")))?;
+        if result.is_null() {
+            return fail(format!("metadata RPC {method} returned no result"));
+        }
+        Ok(Json::from(&result))
+    }
+}
+
 pub struct MetadataRpc {
     url: String,
     client: reqwest::blocking::Client,
@@ -77,5 +95,30 @@ impl Rpc for MetadataRpc {
             Some(Json::Null) | None => fail(format!("metadata RPC {method} returned no result")),
             Some(result) => Ok(result.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    #[test]
+    fn capability_metadata_allowlist_and_errors() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&count);
+        let mut rpc = CapabilityRpc(chasm_revm_core::ForkRpcCapability::new(move |method, params, timeout| {
+            called.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(method, "eth_chainId");
+            assert_eq!(params, serde_json::json!([]));
+            assert_eq!(timeout, Duration::from_secs(30));
+            Err(chasm_revm_core::ForkError("http://127.0.0.1:1/secret".into()))
+        }));
+        assert!(rpc.call("eth_sendTransaction", Json::Arr(vec![])).is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let error = rpc.call("eth_chainId", Json::Arr(vec![])).unwrap_err().0;
+        assert!(error.contains("redacted"));
+        assert!(!error.contains("127.0.0.1"));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 }

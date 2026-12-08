@@ -24,6 +24,23 @@ fn accepts_complete_chunked_json_with_mixed_hex_and_case() {
 }
 
 #[test]
+fn chunked_framing_does_not_bypass_response_identity() {
+    for body in [
+        &br#"{"jsonrpc":"2.0","id":2,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":2,"id":1,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":1,"id":1,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":1,"result":[{"key":1,"key":2}]}"#[..],
+        &br#"{"jsonrpc":"2.0","id":1,"error":null,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":1}"#[..],
+    ] {
+        let mut encoded = format!("{:x}\r\n", body.len()).into_bytes();
+        encoded.extend_from_slice(body);
+        encoded.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(parse_response(&response("Transfer-Encoding: chunked\r\n", &encoded)).is_err());
+    }
+}
+
+#[test]
 fn rejects_ambiguous_or_invalid_headers() {
     let end = b"0\r\n\r\n";
     for headers in [

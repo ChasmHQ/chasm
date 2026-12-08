@@ -184,7 +184,6 @@ impl FoundryBuildReport {
                 .iter()
                 .any(|artifact| artifact.id == artifact_id && artifact.deployable())
     }
-
 }
 
 #[cfg(test)]
@@ -1207,35 +1206,289 @@ impl WindowsJob {
         }
         Ok(())
     }
+
+    fn active_processes(&self) -> io::Result<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(accounting.ActiveProcesses)
+    }
 }
 
-async fn terminate(child: &mut tokio::process::Child) -> Result<(), ProcessError> {
-    if child
-        .try_wait()
-        .map_err(|e| ProcessError::Io(e.to_string()))?
-        .is_some()
-    {
-        return Ok(());
+pub(crate) struct BuildFailure {
+    pub message: String,
+    pub pending: Option<PendingCleanup>,
+}
+
+impl std::fmt::Debug for BuildFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuildFailure")
+            .field("message", &self.message)
+            .field("pending", &self.pending.is_some())
+            .finish()
     }
-    if let Err(error) = child.start_kill() {
-        if child
-            .try_wait()
-            .map_err(|e| ProcessError::Io(e.to_string()))?
-            .is_some()
-        {
+}
+
+impl std::fmt::Display for BuildFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message.fmt(f)
+    }
+}
+
+impl From<String> for BuildFailure {
+    fn from(message: String) -> Self {
+        Self { message, pending: None }
+    }
+}
+
+impl From<&str> for BuildFailure {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn contained_cleanup_confirmed(child_exited: bool, job_empty: bool, uncontained: bool) -> bool {
+    child_exited && job_empty && !uncontained
+}
+
+pub(crate) struct PendingCleanup {
+    child: Option<tokio::process::Child>,
+    #[cfg(windows)]
+    job: Option<WindowsJob>,
+    #[cfg(windows)]
+    job_stopped: bool,
+    #[cfg(windows)]
+    uncontained: bool,
+    #[cfg(windows)]
+    job_empty: bool,
+    child_kill_requested: bool,
+    _temp_dir: Arc<tempfile::TempDir>,
+}
+
+impl PendingCleanup {
+    fn new(
+        child: tokio::process::Child,
+        #[cfg(windows)] job: Option<WindowsJob>,
+        temp_dir: Arc<tempfile::TempDir>,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            #[cfg(windows)]
+            job_stopped: job.is_none(),
+            #[cfg(windows)]
+            uncontained: job.is_none(),
+            #[cfg(windows)]
+            job_empty: false,
+            #[cfg(windows)]
+            job,
+            child_kill_requested: false,
+            _temp_dir: temp_dir,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(child: tokio::process::Child, temp: Arc<tempfile::TempDir>) -> io::Result<Self> {
+        #[cfg(windows)]
+        let job = {
+            let job = WindowsJob::new()?;
+            job.assign(&child)?;
+            job
+        };
+        Ok(Self::new(child, #[cfg(windows)] Some(job), temp))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_running_for_test(&mut self) -> io::Result<bool> {
+        self.child.as_mut().expect("child retained").try_wait().map(|status| status.is_none())
+    }
+
+    pub(crate) async fn retry(&mut self) -> Result<(), String> {
+        self.attempt().await.map_err(process_error)
+    }
+
+    async fn attempt(&mut self) -> Result<(), ProcessError> {
+        let mut problems = Vec::new();
+        #[cfg(windows)]
+        if !self.job_stopped {
+            match self.job.as_ref().expect("assigned job retained").terminate() {
+                Ok(()) => self.job_stopped = true,
+                Err(error) => problems.push(format!("Cannot terminate Forge process job: {error}")),
+            }
+        }
+        let child = self.child.as_mut().expect("child retained until cleanup");
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if !self.child_kill_requested {
+                    match request_termination(child) {
+                        Ok(true) => {}
+                        Ok(false) => self.child_kill_requested = true,
+                        Err(error) => problems.push(process_error(error).trim_start_matches("Foundry cleanup is unconfirmed: ").to_owned()),
+                    }
+                }
+                if self.child_kill_requested {
+                    if let Err(error) = await_termination(
+                        async { child.wait().await.map(|_| ()) },
+                        Duration::from_secs(5),
+                    ).await {
+                        problems.push(process_error(error).trim_start_matches("Foundry cleanup is unconfirmed: ").to_owned());
+                    }
+                }
+            }
+            Err(error) => problems.push(format!("Cannot inspect Forge exit: {error}")),
+        }
+        let child_exited = match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                problems.push(format!("Cannot confirm Forge exit: {error}"));
+                false
+            }
+        };
+        #[cfg(windows)]
+        if child_exited && !self.uncontained && !self.job_empty {
+            let job = self.job.as_ref().expect("assigned job retained");
+            match tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if job.active_processes()? == 0 {
+                        return Ok::<(), io::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await {
+                Ok(Ok(())) => self.job_empty = true,
+                Ok(Err(error)) => problems.push(format!("Cannot inspect Forge process job: {error}")),
+                Err(_) => problems.push("Timed out waiting for the Forge process job to empty".into()),
+            }
+        }
+        #[cfg(windows)]
+        let confirmed = contained_cleanup_confirmed(child_exited, self.job_empty, self.uncontained);
+        #[cfg(not(windows))]
+        let confirmed = child_exited;
+        if confirmed {
             return Ok(());
         }
-        return Err(ProcessError::Io(format!("Cannot kill Forge: {error}")));
-    }
-    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(error)) => Err(ProcessError::Io(format!("Cannot reap Forge: {error}"))),
-        Err(_) => Err(ProcessError::Io(
-            "Timed out reaping Forge after termination.".into(),
-        )),
+        #[cfg(windows)]
+        if self.uncontained {
+            problems.push("Forge was never contained in a Windows job; descendants cannot be verified".into());
+        }
+        if problems.is_empty() {
+            problems.push("Forge has not exited".into());
+        }
+        Err(ProcessError::Io(format!("Foundry cleanup is unconfirmed: {}", problems.join("; "))))
     }
 }
 
+pub(crate) async fn catch_process_panic<F: std::future::Future>(work: F) -> Result<F::Output, ()> {
+    let mut work = Box::pin(work);
+    std::future::poll_fn(move |cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Ready(result)) => std::task::Poll::Ready(Ok(result)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(_) => std::task::Poll::Ready(Err(())),
+        }
+    })
+    .await
+}
+
+pub(crate) fn cleanup_interrupted(original: String, pending: PendingCleanup) -> BuildFailure {
+    BuildFailure {
+        message: format!("{original}; Foundry cleanup is unconfirmed: cleanup worker stopped unexpectedly."),
+        pending: Some(pending),
+    }
+}
+
+async fn cleanup_after_failure(original: String, mut pending: PendingCleanup) -> BuildFailure {
+    match catch_process_panic(pending.attempt()).await {
+        Ok(Ok(())) => BuildFailure::from(original),
+        Ok(Err(cleanup)) => BuildFailure {
+            message: format!("{original}; {}", process_error(cleanup)),
+            pending: Some(pending),
+        },
+        Err(()) => cleanup_interrupted(original, pending),
+    }
+}
+
+fn cleanup_error(detail: impl std::fmt::Display) -> ProcessError {
+    ProcessError::Io(format!("Foundry cleanup is unconfirmed: {detail}"))
+}
+
+trait StopTarget {
+    fn try_exited(&mut self) -> io::Result<bool>;
+    fn start_kill(&mut self) -> io::Result<()>;
+}
+
+impl StopTarget for tokio::process::Child {
+    fn try_exited(&mut self) -> io::Result<bool> {
+        self.try_wait().map(|status| status.is_some())
+    }
+
+    fn start_kill(&mut self) -> io::Result<()> {
+        tokio::process::Child::start_kill(self)
+    }
+}
+
+fn request_termination(target: &mut impl StopTarget) -> Result<bool, ProcessError> {
+    if target
+        .try_exited()
+        .map_err(|error| cleanup_error(format!("Cannot inspect Forge exit: {error}")))?
+    {
+        return Ok(true);
+    }
+    if let Err(kill_error) = target.start_kill() {
+        match target.try_exited() {
+            Ok(true) => return Ok(true),
+            Ok(false) => return Err(cleanup_error(format!("Cannot kill Forge: {kill_error}"))),
+            Err(wait_error) => {
+                return Err(cleanup_error(format!(
+                    "Cannot kill Forge: {kill_error}; cannot inspect its exit: {wait_error}"
+                )))
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn await_termination(
+    wait: impl std::future::Future<Output = io::Result<()>>,
+    duration: Duration,
+) -> Result<(), ProcessError> {
+    match tokio::time::timeout(duration, wait).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(cleanup_error(format!("Cannot reap Forge: {error}"))),
+        Err(_) => Err(cleanup_error("Timed out reaping Forge after termination.")),
+    }
+}
+
+#[cfg(test)]
+async fn terminate(child: &mut tokio::process::Child) -> Result<(), ProcessError> {
+    if request_termination(child)? {
+        return Ok(());
+    }
+    await_termination(
+        async { child.wait().await.map(|_| ()) },
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn terminate_tree(
     child: &mut tokio::process::Child,
     #[cfg(windows)] job: &WindowsJob,
@@ -1245,10 +1498,13 @@ async fn terminate_tree(
     let child_result = terminate(child).await;
     #[cfg(windows)]
     if let Err(error) = job_result {
-        child_result?;
-        return Err(ProcessError::Io(format!(
-            "Cannot terminate Forge process job: {error}"
-        )));
+        return Err(match child_result {
+            Ok(()) => cleanup_error(format!("Cannot terminate Forge process job: {error}")),
+            Err(child_error) => cleanup_error(format!(
+                "Cannot terminate Forge process job: {error}; {}",
+                process_error(child_error)
+            )),
+        });
     }
     child_result
 }
@@ -1267,22 +1523,13 @@ async fn process_deadline<F: std::future::Future>(
 
 async fn collect_process(
     child: &mut tokio::process::Child,
-    #[cfg(windows)] job: &WindowsJob,
     cancel: &CancellationToken,
     timeout: Duration,
     limit: usize,
 ) -> Result<(String, String), ProcessError> {
     let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
         (Some(stdout), Some(stderr)) => (stdout, stderr),
-        _ => {
-            terminate_tree(
-                child,
-                #[cfg(windows)]
-                job,
-            )
-            .await?;
-            return Err(ProcessError::Io("Missing Forge output pipes.".into()));
-        }
+        _ => return Err(ProcessError::Io("Missing Forge output pipes.".into())),
     };
     let used = AtomicUsize::new(0);
     let result = {
@@ -1312,23 +1559,15 @@ async fn collect_process(
             Err(error) => Err(error),
         }
     };
-    if result.is_err() {
-        terminate_tree(
-            child,
-            #[cfg(windows)]
-            job,
-        )
-        .await?;
-    }
     result
 }
 
 fn process_error(error: ProcessError) -> String {
     match error {
-        ProcessError::Cancelled => "Foundry build cancelled; Forge was terminated.".into(),
-        ProcessError::Timeout => "Foundry build exceeded 120 seconds; Forge was terminated.".into(),
+        ProcessError::Cancelled => "Foundry build cancelled.".into(),
+        ProcessError::Timeout => "Foundry build exceeded 120 seconds.".into(),
         ProcessError::TooLarge => {
-            "Foundry output exceeded the combined 1 MiB limit; Forge was terminated.".into()
+            "Foundry output exceeded the combined 1 MiB limit.".into()
         }
         ProcessError::Io(error) | ProcessError::Exit(error) => error,
     }
@@ -1781,11 +2020,11 @@ fn artifact_summaries(
     Ok((summaries, warnings))
 }
 
-pub async fn build(
+pub(crate) async fn build(
     review: &FoundryPreflight,
     trusted: bool,
     cancel: CancellationToken,
-) -> Result<FoundryBuildReport, String> {
+) -> Result<FoundryBuildReport, BuildFailure> {
     if !trusted {
         return Err("Explicit workspace trust is required before running Forge.".into());
     }
@@ -1829,68 +2068,79 @@ pub async fn build(
     let plan = command_plan(review, &temp_cli, &solc);
     #[cfg(windows)]
     let job = WindowsJob::new().map_err(|e| format!("Cannot create Forge process job: {e}"))?;
-    let mut child = into_command(&plan)
+    let child = into_command(&plan)
         .spawn()
         .map_err(|e| format!("Cannot start local Forge: {e}"))?;
-    #[cfg(windows)]
-    if let Err(error) = job.assign(&child) {
-        return match terminate(&mut child).await {
-            Ok(()) => Err(format!(
-                "Cannot contain Forge in a Windows process job: {error}"
-            )),
-            Err(cleanup) => Err(format!(
-                "Cannot contain Forge in a Windows process job: {error}; {}",
-                process_error(cleanup)
-            )),
-        };
-    }
-    let (stdout, stderr) = collect_process(
-        &mut child,
+    let mut owner = PendingCleanup::new(child, #[cfg(windows)] Some(job), temp_dir.clone());
+    let output = catch_process_panic(async {
         #[cfg(windows)]
-        &job,
-        &cancel,
-        BUILD_TIMEOUT,
-        OUTPUT_LIMIT,
-    )
-    .await
-    .map_err(process_error)?;
+        {
+            owner.uncontained = true;
+            owner.job.as_ref().expect("job retained").assign(owner.child.as_ref().expect("child retained"))
+                .map_err(|error| format!("Cannot contain Forge in a Windows process job: {error}"))?;
+            owner.uncontained = false;
+        }
+        collect_process(owner.child.as_mut().expect("child retained"), &cancel, BUILD_TIMEOUT, OUTPUT_LIMIT)
+            .await
+            .map_err(process_error)
+    }).await;
+    let (stdout, stderr) = match output {
+        Ok(Ok(output)) => output,
+        Ok(Err(original)) => return Err(cleanup_after_failure(original, owner).await),
+        Err(()) => return Err(cleanup_after_failure("Foundry build worker failed unexpectedly.".into(), owner).await),
+    };
     #[cfg(windows)]
-    drop(job);
-    if cancel.is_cancelled() {
-        return Err("Foundry build cancelled.".into());
+    match catch_process_panic(owner.attempt()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(cleanup)) => return Err(BuildFailure {
+            message: format!("Forge exited but its process job remained active or could not be inspected; {}", process_error(cleanup)),
+            pending: Some(owner),
+        }),
+        Err(()) => return Err(cleanup_interrupted(
+            "Forge exited but its process job could not be inspected.".into(), owner,
+        )),
     }
-    let after = preflight(&review.workspace)?;
-    if after.digest != review.digest || after.settings != review.settings {
-        return Err(
-            "Workspace changed while building. Discard the output and review again.".into(),
-        );
+    let report = catch_process_panic(async {
+        if cancel.is_cancelled() {
+            return Err("Foundry build cancelled.".into());
+        }
+        let after = preflight(&review.workspace)?;
+        if after.digest != review.digest || after.settings != review.settings {
+            return Err(
+                "Workspace changed while building. Discard the output and review again.".into(),
+            );
+        }
+        let path = build_info_file(&temp_cli.join("build-info"))?;
+        let bytes = read_bounded(&path, BUILD_INFO_LIMIT)?;
+        let build_info: Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid build-info JSON: {e}"))?;
+        if !build_info.is_object() {
+            return Err("Build-info must be a JSON object.".into());
+        }
+        let mut warnings = settings_warnings(&build_info, &review.settings);
+        let settings_verified = warnings.is_empty();
+        let source_warnings = source_warnings(&build_info, &review.source_manifest, &review.workspace);
+        let sources_verified = source_warnings.is_empty();
+        warnings.extend(source_warnings);
+        let (artifacts, artifact_warnings) = artifact_summaries(&build_info, &review.digest)?;
+        warnings.extend(artifact_warnings);
+        Ok(FoundryBuildReport {
+            workspace: review.workspace.clone(),
+            preflight_digest: review.digest.clone(),
+            settings: review.settings.clone(),
+            artifacts,
+            build_info_path: path,
+            build_info,
+            warnings,
+            settings_verified,
+            sources_verified,
+            stdout,
+            stderr,
+            temp_dir,
+        })
+    }).await;
+    match report {
+        Ok(result) => result,
+        Err(()) => Err(cleanup_after_failure("Foundry build worker failed unexpectedly.".into(), owner).await),
     }
-    let path = build_info_file(&temp_cli.join("build-info"))?;
-    let bytes = read_bounded(&path, BUILD_INFO_LIMIT)?;
-    let build_info: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid build-info JSON: {e}"))?;
-    if !build_info.is_object() {
-        return Err("Build-info must be a JSON object.".into());
-    }
-    let mut warnings = settings_warnings(&build_info, &review.settings);
-    let settings_verified = warnings.is_empty();
-    let source_warnings = source_warnings(&build_info, &review.source_manifest, &review.workspace);
-    let sources_verified = source_warnings.is_empty();
-    warnings.extend(source_warnings);
-    let (artifacts, artifact_warnings) = artifact_summaries(&build_info, &review.digest)?;
-    warnings.extend(artifact_warnings);
-    Ok(FoundryBuildReport {
-        workspace: review.workspace.clone(),
-        preflight_digest: review.digest.clone(),
-        settings: review.settings.clone(),
-        artifacts,
-        build_info_path: path,
-        build_info,
-        warnings,
-        settings_verified,
-        sources_verified,
-        stdout,
-        stderr,
-        temp_dir,
-    })
 }

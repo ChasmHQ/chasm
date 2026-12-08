@@ -226,7 +226,7 @@ async fn bootstrap_and_security_boundaries() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let (status, _) = h.call("GET", "/sessions/not-found/events", json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST); // No WebSocket upgrade headers.
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -307,7 +307,7 @@ async fn async_start_revision_dedupe_results_and_export() {
             .count(),
         1
     );
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -417,7 +417,7 @@ async fn resource_ownership_paths_and_size() {
         .cmd(&e, "unsafe", "command", json!({"path":"/tmp/secret"}))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -498,7 +498,7 @@ async fn cancellation_remains_responsive_and_kills_process_tree() {
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -528,7 +528,7 @@ async fn timeout_unknown_worker_error_and_bounded_stdout() {
     assert_eq!(status, StatusCode::CONFLICT);
     h.call("DELETE", &format!("/sessions/{id}"), json!({}))
         .await;
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
     // Oversized-output framing must not race the intentionally short timeout above.
     let h = Harness::new(Duration::from_secs(10)).await;
     let (status, e) = h
@@ -552,7 +552,106 @@ async fn timeout_unknown_worker_error_and_bounded_stdout() {
     let envelope = h.idle(e["id"].as_str().unwrap()).await;
     assert_eq!(envelope["state"], "failed");
     assert_eq!(envelope["error"]["code"], "worker_failed");
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn fatal_start_unconfirmed_cleanup_blocks_new_start_until_dispose() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    let h = Harness::new(Duration::from_secs(15)).await;
+    std::fs::write(&h.manager.config.example, r#"{"mockStartFailure":true}"#).unwrap();
+    h.manager.native_owners.1.store(true, Ordering::SeqCst);
+    let (status, first) = h.call("POST", "/sessions", json!({
+        "requestId":"fatal-start", "mode":"offline", "captureId":"synthetic"
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let old_id = first["id"].as_str().unwrap();
+    let failed = h.idle(old_id).await;
+    assert_eq!(first["generation"], 1);
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["error"]["code"], "worker_failed");
+    assert!(failed["error"]["message"].as_str().unwrap().contains("unconfirmed"));
+    let old_pid = h.records().iter().find(|r| r["method"] == "start")
+        .unwrap()["workerPid"].as_u64().unwrap() as u32;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, old_pid) };
+    assert!(!process.is_null(), "failed worker must remain owned until cleanup");
+    let mut exit_code = 0;
+    assert_ne!(unsafe { GetExitCodeProcess(process, &mut exit_code) }, 0);
+    assert_eq!(exit_code, STILL_ACTIVE as u32, "unconfirmed worker exited early");
+    let old_worker = {
+        let registry = h.manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        assert_eq!(session.teardown.as_ref().unwrap().status, TeardownStatus::Unconfirmed);
+        assert_eq!(registry.generation, 1);
+        session.worker.as_ref().unwrap().clone()
+    };
+    let (status, blocked) = h.call("POST", "/sessions", json!({
+        "requestId":"blocked-start", "mode":"offline", "captureId":"synthetic"
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    let (status, unconfirmed) = h.call("DELETE", &format!("/sessions/{old_id}"), json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{unconfirmed}");
+    assert_eq!(unconfirmed["error"]["code"], "worker_failed");
+    let (status, blocked) = h.call("POST", "/sessions", json!({
+        "requestId":"still-blocked", "mode":"offline", "captureId":"synthetic"
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    assert_eq!(h.records().iter().filter(|r| r["method"] == "start").count(), 1);
+    assert_eq!(h.manager.registry.lock().unwrap().generation, 1);
+
+    h.manager.native_owners.1.store(false, Ordering::SeqCst);
+    let (status, cancelled) = h.call("DELETE", &format!("/sessions/{old_id}"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["generation"], first["generation"]);
+    assert_ne!(unsafe { GetExitCodeProcess(process, &mut exit_code) }, 0);
+    assert_ne!(exit_code, STILL_ACTIVE as u32, "old worker survived confirmed cleanup");
+    unsafe { CloseHandle(process) };
+
+    std::fs::write(&h.manager.config.example, r#"{"mockHoldStart":true}"#).unwrap();
+    let (status, next) = h.call("POST", "/sessions", json!({
+        "requestId":"next-start", "mode":"offline", "captureId":"synthetic"
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{next}");
+    assert_eq!(next["generation"].as_u64(), Some(first["generation"].as_u64().unwrap() + 1));
+    assert_ne!(next["id"], first["id"]);
+    let new_id = next["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.records().iter().filter(|r| r["method"] == "start").count() != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("new worker did not reach synthetic start");
+    let (status, preparing) = h.call("GET", &format!("/sessions/{new_id}"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preparing["state"], "preparing");
+    assert_eq!(preparing["busy"], true);
+    assert!(!Arc::ptr_eq(h.manager.registry.lock().unwrap().session.as_ref()
+        .unwrap().worker.as_ref().unwrap(), &old_worker));
+    let old_operation = Operation {
+        id: old_id.into(), generation: first["generation"].as_u64().unwrap(),
+        sequence: first["sequence"].as_u64().unwrap(),
+    };
+    assert!(!complete(&h.manager, &old_operation, "start", Ok(json!({
+        "status":{"state":"finished"}, "pc":999
+    })), false, false, Some(&old_worker)));
+    let (status, after_stale) = h.call("GET", &format!("/sessions/{new_id}"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_stale, preparing);
+    std::fs::write(h.script.with_extension("release"), "").unwrap();
+    let settled = h.idle(new_id).await;
+    assert_eq!(settled["state"], "paused");
+    assert_eq!(settled["snapshot"]["workerPid"].as_u64(), Some(h.records().iter()
+        .filter(|r| r["method"] == "start").last().unwrap()["workerPid"].as_u64().unwrap()));
+    assert_ne!(settled["snapshot"]["workerPid"].as_u64(), Some(old_pid as u64));
+    let (status, _) = h.call("GET", &format!("/sessions/{old_id}"), json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -565,7 +664,7 @@ async fn missing_native_worker_does_not_fall_back_to_python() {
     assert!(reason.contains("native debugger worker"), "{reason}");
     let error = manager.ensure_available().await.unwrap_err();
     assert!(error.message.contains("native debugger worker"), "{}", error.message);
-    manager.shutdown().await;
+    manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -693,7 +792,7 @@ async fn real_offline_gateway_roundtrip(use_native: bool) {
         .call("DELETE", &format!("/sessions/{id}"), json!({}))
         .await;
     assert_eq!(cancelled["state"], "cancelled");
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 /// Exercises the actual native worker and trusted, read-only Foundry launch through the
@@ -747,13 +846,13 @@ async fn real_rust_foundry_gateway_roundtrip() {
     }
     let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
     assert_eq!(cancelled["state"], "cancelled");
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 /// The Python fixture is only a synthetic loopback RPC server. The native worker gets
 /// an empty PATH and a nonexistent Python executable, so it cannot use the legacy worker.
 #[tokio::test]
-#[ignore = "requires the native worker and the local synthetic RPC fixture"]
+#[ignore = "set CHASM_TEST_NATIVE_WORKER to an absolute offline-built native worker path; requires local synthetic RPC fixture"]
 async fn real_rust_fork_and_replay_gateway_roundtrip() {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
@@ -799,7 +898,9 @@ async fn real_rust_fork_and_replay_gateway_roundtrip() {
     let mut config = Config::new(workspace.path().to_path_buf(), None, None, None);
     config.python = workspace.path().join("missing-python");
     config.worker_path = Some(workspace.path().to_path_buf());
-    assert_eq!(config.native_worker.as_ref(), Some(&crate::native_payload::worker().unwrap()));
+    let native = PathBuf::from(std::env::var_os("CHASM_TEST_NATIVE_WORKER").expect("set CHASM_TEST_NATIVE_WORKER"));
+    assert!(native.is_absolute() && native.is_file());
+    config.native_worker = Some(native);
     config.providers.clear();
     config.providers.insert("synthetic".to_string(), variable.clone());
     let manager = Manager::new(config).await;
@@ -943,7 +1044,7 @@ async fn real_rust_fork_and_replay_gateway_roundtrip() {
     assert!(!failed.to_string().contains(&endpoint), "provider endpoint leaked in error");
     let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
     assert_eq!(cancelled["state"], "cancelled");
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1019,7 +1120,7 @@ async fn websocket_ownership_origin_reconnect_and_resync() {
     assert_eq!(envelope["state"], "finished");
     socket.close(None).await.unwrap();
     server.abort();
-    h.manager.shutdown().await;
+    h.manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]

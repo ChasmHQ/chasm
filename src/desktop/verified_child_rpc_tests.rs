@@ -26,6 +26,27 @@ fn submission_timeout_or_revocation_after_write_has_unknown_outcome() {
     }
 }
 
+#[tokio::test]
+async fn deadline_drops_a_pending_synthetic_future() {
+    struct DropFlag<'a>(&'a std::cell::Cell<bool>);
+    impl Drop for DropFlag<'_> {
+        fn drop(&mut self) { self.0.set(true); }
+    }
+    let started = std::cell::Cell::new(false);
+    let dropped = std::cell::Cell::new(false);
+    let guard = DropFlag(&dropped);
+    let started_ref = &started;
+    let call = async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+        started_ref.set(true);
+        Ok::<(), &'static str>(())
+    };
+    assert_eq!(within_deadline(Duration::ZERO, call).await, Err("Child RPC deadline exceeded."));
+    assert!(dropped.get());
+    assert!(!started.get());
+}
+
 #[test]
 fn submission_accepts_only_a_verified_response_after_write() {
     let mut state = SubmissionState::new();
@@ -97,6 +118,16 @@ fn revoked_generation_stays_revoked_when_a_new_capability_is_created() {
 }
 
 #[test]
+fn late_response_requires_a_live_child_and_unrevoked_capability() {
+    let node = OwnedNode::from_child_handle(0, 0);
+    assert_eq!(with_live_child_response(&node, || false, json!(1)), Err("Child RPC receiver could not be verified."));
+    assert_eq!(with_live_child_response(&node, || true, json!(1)), Err("Child RPC receiver could not be verified."));
+    node.revoke();
+    assert_eq!(with_live_child_response(&node, || panic!("revoked response must not be inspected"), json!(1)),
+        Err("Child RPC capability unavailable."));
+}
+
+#[test]
 fn receiver_requires_unique_established_reverse_tuple_and_owner() {
     let client = address(40000);
     let server = address(8545);
@@ -107,8 +138,13 @@ fn receiver_requires_unique_established_reverse_tuple_and_owner() {
     assert!(!receiver_matches(&[row], 42, client, address(8546)));
     assert!(!receiver_matches(&[ReceiverRow { established: false, ..row }], 42, client, server));
     assert!(!receiver_matches(&[row, row], 42, client, server));
+    assert!(!receiver_matches(&[row, ReceiverRow { established: false, ..row }], 42, client, server));
+    assert!(!receiver_matches(&[row, ReceiverRow { pid: 43, ..row }], 42, client, server));
     assert!(!receiver_matches(&[row], 0, client, server));
     assert!(!receiver_matches(&[row], 42, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 40000), server));
+    assert!(!receiver_matches(&[row], 42, client, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8545)));
+    assert!(!receiver_matches(&[row], 42, address(0), server));
+    assert!(!receiver_matches(&[row], 42, client, address(0)));
 }
 
 #[test]
@@ -123,6 +159,25 @@ fn response_parser_requires_exact_bounded_framing_and_envelope() {
     assert!(parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n").is_err());
     assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n").is_err());
     assert!(parse_response(&vec![b'x'; MAX_HEADER + 4]).is_err());
+}
+
+#[test]
+fn content_length_response_rejects_duplicate_json_keys_recursively() {
+    for body in [
+        &br#"{"jsonrpc":"2.0","id":1,"id":1,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":2,"id":1,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":1,"id":2,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":2,"\u0069d":1,"result":true}"#[..],
+        &br#"{"jsonrpc":"2.0","id":1,"result":{"items":[{"key":1,"key":2}]}}"#[..],
+    ] {
+        let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        wire.extend_from_slice(body);
+        assert_eq!(parse_response(&wire), Err("Invalid child RPC JSON."), "accepted {body:?}");
+    }
+    let body = br#"{"jsonrpc":"2.0","id":1,"result":{"items":[{"key":1},{"key":2}]}}"#;
+    let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    wire.extend_from_slice(body);
+    assert_eq!(parse_response(&wire), Ok(json!({"items":[{"key":1},{"key":2}]})));
 }
 
 #[cfg(windows)]
@@ -313,6 +368,24 @@ mod windows {
     }
 
     #[test]
+    fn live_child_without_its_port_zero_listener_cannot_supply_a_late_response() {
+        let mut server = Server::start("listener-lost");
+        let node = server.node();
+        assert!(node.valid());
+        let calling = node.clone();
+        let worker = std::thread::spawn(move || call(calling));
+        assert!(server.observation(0) > 0, "request was not received: {}", server.metadata(0));
+        wait_file(&server.dir.path().join("listener-closed"));
+        assert!(!node.valid(), "closed listener must revoke endpoint ownership");
+        fs::write(server.dir.path().join("release-response"), b"release").unwrap();
+        wait_file(&server.dir.path().join("response-sent"));
+        let result = worker.join().unwrap();
+        assert!(server.child.try_wait().unwrap().is_none(), "child exited before response acceptance");
+        assert_eq!(result, Err("Child RPC receiver could not be verified."));
+        fs::write(server.dir.path().join("release-child"), b"release").unwrap();
+    }
+
+    #[test]
     fn invalid_http_framing_is_rejected_over_verified_socket() {
         for response in ["duplicate-length", "trailing", "chunked"] {
             let server = Server::start(response);
@@ -454,10 +527,11 @@ mod windows {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         publish(&dir, "port", listener.local_addr().unwrap().port().to_string());
+        let mut listener = Some(listener);
         let deadline = Instant::now() + Duration::from_secs(25);
         let mut index = 0;
         while Instant::now() < deadline {
-            let (mut stream, peer) = match listener.accept() {
+            let (mut stream, peer) = match listener.as_ref().unwrap().accept() {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -491,12 +565,12 @@ mod windows {
             publish(&dir, &format!("observation-{index}"), request.len().to_string());
             index += 1;
             if request.is_empty() { continue; }
-            if response == "held" {
-                let deadline = Instant::now() + LIMIT;
-                while !dir.join("release-response").is_file() {
-                    assert!(Instant::now() < deadline, "response release timed out");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+            if response == "listener-lost" {
+                drop(listener.take());
+                publish(&dir, "listener-closed", "yes".into());
+            }
+            if response == "held" || response == "listener-lost" {
+                wait_file(&dir.join("release-response"));
             }
             let body = br#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
             let headers = match response.as_str() {
@@ -507,6 +581,12 @@ mod windows {
             let _ = stream.write_all(headers.as_bytes());
             let _ = stream.write_all(body);
             if response == "trailing" { let _ = stream.write_all(b" "); }
+            if response == "listener-lost" {
+                drop(stream);
+                publish(&dir, "response-sent", "yes".into());
+                wait_file(&dir.join("release-child"));
+                return;
+            }
         }
     }
 }

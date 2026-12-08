@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock, Weak},
+    time::Duration,
 };
 
 #[cfg(test)]
@@ -38,6 +39,14 @@ pub enum FoundryPhase {
     Failed,
     Stale,
     Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundryCleanupStatus {
+    Clean,
+    Running,
+    Returned,
+    Unconfirmed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +172,162 @@ struct StoredReport {
     report: FoundryBuildReport,
 }
 
+struct PendingBuild {
+    runtime: Option<tokio::runtime::Runtime>,
+    cleanup: Option<foundry_build::PendingCleanup>,
+    original: String,
+}
+
+type RetainedBuild = Arc<Mutex<PendingBuild>>;
+
+enum CleanupOwnership {
+    None,
+    Retrying(RetainedBuild),
+    Pending(RetainedBuild),
+}
+
+struct Worker {
+    generation: u64,
+    done: watch::Receiver<bool>,
+    completed: Arc<AtomicBool>,
+    cleanup_error: Arc<Mutex<Option<String>>>,
+    cleanup: Arc<Mutex<CleanupOwnership>>,
+}
+
+struct WorkerPermit {
+    done: watch::Sender<bool>,
+    completed: Arc<AtomicBool>,
+    cleanup_error: Arc<Mutex<Option<String>>>,
+    cleanup: Arc<Mutex<CleanupOwnership>>,
+}
+
+impl WorkerPermit {
+    fn retain(&self, runtime: tokio::runtime::Runtime, failure: foundry_build::BuildFailure) -> String {
+        let foundry_build::BuildFailure { message, pending } = failure;
+        if let Some(cleanup) = pending {
+            *self.cleanup.lock().unwrap_or_else(|error| error.into_inner()) =
+                CleanupOwnership::Pending(Arc::new(Mutex::new(PendingBuild {
+                    runtime: Some(runtime),
+                    cleanup: Some(cleanup),
+                    original: message.split("; Foundry cleanup is unconfirmed:").next().unwrap_or(&message).to_owned(),
+                })));
+            *self.cleanup_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(message.clone());
+        }
+        message
+    }
+
+    fn record_error(&self, error: &str) {
+        if error.starts_with("Foundry cleanup is unconfirmed:") {
+            *self
+                .cleanup_error
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(error.into());
+        }
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.record_error("Foundry cleanup is unconfirmed: the worker panicked before cleanup could be verified.");
+        }
+        self.done.send_modify(|done| *done = true);
+        self.completed.store(true, Ordering::Release);
+    }
+}
+
+struct RetryGuard {
+    ownership: Arc<Mutex<CleanupOwnership>>,
+    error_slot: Arc<Mutex<Option<String>>>,
+    retained: RetainedBuild,
+    original: String,
+    finished: bool,
+}
+
+impl RetryGuard {
+    fn finish(mut self, result: Result<(), String>) -> Result<(), String> {
+        let result = result.map_err(|detail| format!("{}; retry: {detail}", self.original));
+        *self.error_slot.lock().unwrap_or_else(|error| error.into_inner()) =
+            result.as_ref().err().cloned();
+        *self.ownership.lock().unwrap_or_else(|error| error.into_inner()) = if result.is_ok() {
+            CleanupOwnership::None
+        } else {
+            CleanupOwnership::Pending(self.retained.clone())
+        };
+        self.finished = true;
+        result
+    }
+}
+
+impl Drop for RetryGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let error = format!("{}; Foundry cleanup retry worker stopped unexpectedly; cleanup is unconfirmed.", self.original);
+            *self.error_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+            *self.ownership.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                CleanupOwnership::Pending(self.retained.clone());
+        }
+    }
+}
+
+fn worker_pair(generation: u64) -> (Worker, WorkerPermit) {
+    let (done, receiver) = watch::channel(false);
+    let completed = Arc::new(AtomicBool::new(false));
+    let cleanup_error = Arc::new(Mutex::new(None));
+    let cleanup = Arc::new(Mutex::new(CleanupOwnership::None));
+    (
+        Worker {
+            generation,
+            done: receiver,
+            completed: completed.clone(),
+            cleanup_error: cleanup_error.clone(),
+            cleanup: cleanup.clone(),
+        },
+        WorkerPermit {
+            done,
+            completed,
+            cleanup_error,
+            cleanup,
+        },
+    )
+}
+
+fn worker_finished(state: &State) -> bool {
+    state
+        .worker
+        .as_ref()
+        .map_or(true, |worker| *worker.done.borrow())
+}
+
+fn worker_cleanup_error(state: &State) -> Option<String> {
+    state.worker.as_ref().and_then(|worker| {
+        worker
+            .cleanup_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    })
+}
+
+fn settle_worker(state: &mut State, generation: u64) -> bool {
+    if state
+        .worker
+        .as_ref()
+        .is_some_and(|worker| worker.generation == generation)
+        && worker_finished(state)
+        && worker_cleanup_error(state).is_none()
+        && state.worker.as_ref().is_some_and(|worker| matches!(
+            &*worker.cleanup.lock().unwrap_or_else(|error| error.into_inner()),
+            CleanupOwnership::None
+        ))
+    {
+        state.worker = None;
+        state.cancel = None;
+        return true;
+    }
+    false
+}
+
 #[derive(Default)]
 struct State {
     phase: FoundryPhase,
@@ -172,6 +337,7 @@ struct State {
     review: Option<FoundryPreflight>,
     trusted_digest: Option<String>,
     cancel: Option<CancellationToken>,
+    worker: Option<Worker>,
     report: Option<StoredReport>,
     message: String,
 }
@@ -226,7 +392,7 @@ impl FoundryController {
 
     /// An explicit UI action. No caller-provided workspace path is accepted.
     pub fn request_review(self: &Arc<Self>) -> Result<u64, String> {
-        let ticket = self.begin_review()?;
+        let (ticket, permit) = self.begin_review()?;
         self.changed();
         let generation = ticket.generation;
         let weak = Arc::downgrade(self);
@@ -234,6 +400,7 @@ impl FoundryController {
             let worker_controller = weak.clone();
             let worker_ticket = ticket.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 if !worker_controller.upgrade().is_some_and(|controller| {
                     controller.operation_is_current(&worker_ticket, FoundryPhase::Reviewing)
                 }) {
@@ -250,7 +417,7 @@ impl FoundryController {
         Ok(generation)
     }
 
-    fn begin_review(&self) -> Result<Ticket, String> {
+    fn begin_review(&self) -> Result<(Ticket, WorkerPermit), String> {
         let session = self
             .session
             .upgrade()
@@ -264,10 +431,13 @@ impl FoundryController {
             .map_err(|_| "The Foundry controller is unavailable.")?;
         reconcile(&session, &mut state);
         require_action(&session, &state)?;
-        if matches!(
-            state.phase,
-            FoundryPhase::Reviewing | FoundryPhase::Building | FoundryPhase::Cancelling
-        ) {
+        if state.worker.is_some()
+            || state.cancel.is_some()
+            || matches!(
+                state.phase,
+                FoundryPhase::Reviewing | FoundryPhase::Building | FoundryPhase::Cancelling
+            )
+        {
             return Err("Wait for the current Foundry operation or cancel it first.".into());
         }
         let workspace = current_workspace(&session).ok_or("Open a project first.")?;
@@ -280,10 +450,15 @@ impl FoundryController {
         state.report = None;
         state.phase = FoundryPhase::Reviewing;
         state.message = "Reviewing the selected workspace. Forge has not been started.".into();
-        Ok(Ticket {
-            generation,
-            workspace,
-        })
+        let (worker, permit) = worker_pair(generation);
+        state.worker = Some(worker);
+        Ok((
+            Ticket {
+                generation,
+                workspace,
+            },
+            permit,
+        ))
     }
 
     fn finish_review(&self, ticket: &Ticket, result: Result<FoundryPreflight, String>) {
@@ -296,13 +471,19 @@ impl FoundryController {
         };
         if !ticket_is_current(&session, &state, ticket, FoundryPhase::Reviewing) {
             let changed = reconcile(&session, &mut state);
+            let returned = settle_worker(&mut state, ticket.generation);
+            if returned && state.phase == FoundryPhase::Cancelling {
+                state.phase = FoundryPhase::Cancelled;
+                state.message = "Foundry review cancelled; its result was discarded.".into();
+            }
             drop(state);
             drop(session);
-            if changed {
+            if changed || returned {
                 self.changed();
             }
             return;
         }
+        settle_worker(&mut state, ticket.generation);
         match result {
             Ok(review) if review.workspace == ticket.workspace.path => {
                 state.review_generation = Some(ticket.generation);
@@ -359,7 +540,7 @@ impl FoundryController {
 
     /// Starts Forge only after a local confirmation for this exact review.
     pub fn request_build(self: &Arc<Self>, generation: u64, digest: &str) -> Result<u64, String> {
-        let (ticket, review, cancel) = self.begin_build(generation, digest)?;
+        let (ticket, review, cancel, permit) = self.begin_build(generation, digest)?;
         self.changed();
         let build_generation = ticket.generation;
         let weak = Arc::downgrade(self);
@@ -367,17 +548,21 @@ impl FoundryController {
             let worker_controller = weak.clone();
             let worker_ticket = ticket.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let may_start = worker_controller
                     .upgrade()
                     .is_some_and(|controller| controller.may_start_build(&worker_ticket));
                 if !may_start {
-                    return Err("Foundry build cancelled before starting.".into());
+                    return Err("Foundry build cancelled before starting.".to_owned());
                 }
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|error| format!("Cannot start the local Foundry worker: {error}"))?;
-                runtime.block_on(foundry_build::build(&review, true, cancel))
+                match runtime.block_on(foundry_build::build(&review, true, cancel)) {
+                    Ok(report) => Ok(report),
+                    Err(failure) => Err(_permit.retain(runtime, failure)),
+                }
             })
             .await
             .unwrap_or_else(|error| Err(format!("The Foundry build worker failed: {error}")));
@@ -392,7 +577,7 @@ impl FoundryController {
         &self,
         generation: u64,
         digest: &str,
-    ) -> Result<(Ticket, FoundryPreflight, CancellationToken), String> {
+    ) -> Result<(Ticket, FoundryPreflight, CancellationToken, WorkerPermit), String> {
         let session = self
             .session
             .upgrade()
@@ -417,7 +602,9 @@ impl FoundryController {
         let workspace = state.workspace.clone().ok_or("Open a project first.")?;
         let generation = next_generation(&mut state)?;
         let cancel = CancellationToken::new();
+        let (worker, permit) = worker_pair(generation);
         state.trusted_digest = None;
+        state.worker = Some(worker);
         state.cancel = Some(cancel.clone());
         state.report = None;
         state.phase = FoundryPhase::Building;
@@ -429,6 +616,7 @@ impl FoundryController {
             },
             review,
             cancel,
+            permit,
         ))
     }
 
@@ -488,15 +676,16 @@ impl FoundryController {
             || ticket_is_current(&session, &state, ticket, FoundryPhase::Cancelling);
         if !current {
             let changed = reconcile(&session, &mut state);
+            let worker_returned = settle_worker(&mut state, ticket.generation);
             drop(state);
             drop(session);
-            if changed {
+            if changed || worker_returned {
                 self.changed();
             }
             return;
         }
         let cancelling = state.phase == FoundryPhase::Cancelling;
-        state.cancel = None;
+        settle_worker(&mut state, ticket.generation);
         if cancelling {
             match result {
                 Ok(_) => {
@@ -589,37 +778,183 @@ impl FoundryController {
         Ok(())
     }
 
-    /// Cancel an active build and wait for the worker to return before tearing
-    /// down the runtime or admitting work in a replacement workspace.
-    pub async fn cancel_and_wait(&self) -> Result<(), String> {
-        let mut changes = self.subscribe();
-        loop {
-            let view = self.view()?;
-            match view.phase {
-                FoundryPhase::Building => {
-                    if self.cancel(view.generation).is_err() {
-                        continue;
-                    }
-                }
-                FoundryPhase::Cancelling => {}
-                FoundryPhase::Reviewing => {
-                    let _ = self.cancel(view.generation);
-                    return Ok(());
-                }
-                _ => return Ok(()),
+    /// Advisory UI state; retry_cleanup rechecks ownership before acting.
+    /// None means a lock is busy, not that cleanup was confirmed.
+    pub fn cleanup_retry_available(&self) -> Result<Option<bool>, String> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("The Foundry controller is unavailable.".into());
             }
-            changes
-                .changed()
-                .await
-                .map_err(|_| "The Foundry worker stopped without a completion notification.")?;
+        };
+        let Some(worker) = &state.worker else {
+            return Ok(Some(false));
+        };
+        if !worker.completed.load(Ordering::Acquire) {
+            return Ok(Some(false));
         }
+        let ownership = match worker.cleanup.try_lock() {
+            Ok(ownership) => ownership,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("The Foundry cleanup state is unavailable.".into());
+            }
+        };
+        Ok(Some(matches!(&*ownership, CleanupOwnership::Pending(_))))
+    }
+
+    /// Reports worker completion separately from confirmation of process cleanup.
+    pub fn cleanup_status(&self) -> Result<FoundryCleanupStatus, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "The Foundry controller is unavailable.")?;
+        let Some(worker) = &state.worker else {
+            return Ok(FoundryCleanupStatus::Clean);
+        };
+        if !*worker.done.borrow() || matches!(
+            &*worker.cleanup.lock().unwrap_or_else(|error| error.into_inner()),
+            CleanupOwnership::Retrying(_)
+        ) {
+            return Ok(FoundryCleanupStatus::Running);
+        }
+        Ok(match worker_cleanup_error(&state) {
+            Some(error) => FoundryCleanupStatus::Unconfirmed(error),
+            None => FoundryCleanupStatus::Returned,
+        })
+    }
+
+    /// One explicit retry observes the retained child and job before requesting
+    /// termination again. An unsuccessful retry keeps both and the worker runtime.
+    pub async fn retry_cleanup(&self) -> Result<(), String> {
+        let (generation, ownership, error_slot, retained, original) = {
+            let state = self.state.lock().map_err(|_| "The Foundry controller is unavailable.")?;
+            let worker = state.worker.as_ref().ok_or("There is no pending Foundry cleanup.")?;
+            if !*worker.done.borrow() {
+                return Err("The Foundry worker is still running; wait for it first.".into());
+            }
+            let ownership = worker.cleanup.clone();
+            let error_slot = worker.cleanup_error.clone();
+            let mut owner = ownership.lock().unwrap_or_else(|error| error.into_inner());
+            let retained = match &*owner {
+                CleanupOwnership::Pending(retained) => retained.clone(),
+                CleanupOwnership::Retrying(_) => return Err("A Foundry cleanup retry is already running.".into()),
+                CleanupOwnership::None => return Err("There is no pending Foundry process to retry.".into()),
+            };
+            let original = retained.lock().unwrap_or_else(|error| error.into_inner()).original.clone();
+            *owner = CleanupOwnership::Retrying(retained.clone());
+            (worker.generation, ownership.clone(), error_slot, retained, original)
+        };
+        let fallback_slot = error_slot.clone();
+        let guard = RetryGuard { ownership, error_slot, retained: retained.clone(), original: original.clone(), finished: false };
+        let result = tokio::task::spawn_blocking(move || {
+            let mut pending = retained.lock().unwrap_or_else(|error| error.into_inner());
+            let PendingBuild { runtime, cleanup, .. } = &mut *pending;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.as_ref().expect("worker runtime retained")
+                    .block_on(cleanup.as_mut().expect("cleanup retained").retry())
+            }))
+            .unwrap_or_else(|_| Err("Foundry cleanup is unconfirmed: cleanup retry worker stopped unexpectedly.".into()));
+            if result.is_ok() {
+                pending.cleanup = None;
+            }
+            drop(pending);
+            (guard.finish(result), original)
+        }).await.map_err(|error| fallback_slot.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| format!("Foundry cleanup retry worker failed: {error}")))?;
+        if result.0.is_ok() {
+            let mut state = self.state.lock().map_err(|_| "The Foundry controller is unavailable.")?;
+            if settle_worker(&mut state, generation) {
+                state.message = format!("Foundry cleanup confirmed after retry. {}", result.1);
+            }
+            drop(state);
+            self.changed();
+        }
+        result.0
+    }
+
+    /// On timeout the controller and its runtime must remain alive for a later
+    /// wait; synchronous mutex acquisition is not preempted by this deadline.
+    pub async fn cancel_and_wait(&self) -> Result<(), String> {
+        self.cancel_and_wait_for(Duration::from_secs(30)).await
+    }
+
+    async fn cancel_and_wait_for(&self, duration: Duration) -> Result<(), String> {
+        tokio::time::timeout(duration, async {
+            let (generation, mut done) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "The Foundry controller is unavailable.")?;
+                let Some(worker) = &state.worker else {
+                    return Ok(());
+                };
+                let generation = worker.generation;
+                let done = worker.done.clone();
+                if let Some(cancel) = &state.cancel {
+                    cancel.cancel();
+                }
+                if matches!(
+                    state.phase,
+                    FoundryPhase::Building | FoundryPhase::Reviewing
+                ) {
+                    state.phase = FoundryPhase::Cancelling;
+                    state.message =
+                        "Cancelling the Foundry worker. Waiting for cleanup to finish.".into();
+                }
+                drop(state);
+                self.changed();
+                (generation, done)
+            };
+            while !*done.borrow_and_update() {
+                done.changed().await.map_err(|_| {
+                    "The Foundry worker stopped without a completion notification.".to_owned()
+                })?;
+            }
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "The Foundry controller is unavailable.")?;
+            if state.generation != generation {
+                return Err(
+                    "The Foundry operation changed before worker cleanup was confirmed.".into(),
+                );
+            }
+            if let Some(error) = worker_cleanup_error(&state) {
+                return Err(error);
+            }
+            if state.worker.as_ref().is_some_and(|worker| !matches!(
+                &*worker.cleanup.lock().unwrap_or_else(|error| error.into_inner()),
+                CleanupOwnership::None
+            )) {
+                return Err("Foundry cleanup retry is still running; cleanup is unconfirmed.".into());
+            }
+            if settle_worker(&mut state, generation) {
+                if state.phase == FoundryPhase::Cancelling {
+                    state.phase = FoundryPhase::Cancelled;
+                    state.message =
+                        "The Foundry worker returned after cancellation; its output was discarded."
+                            .into();
+                }
+                drop(state);
+                self.changed();
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            "Timed out waiting for the Foundry worker; cleanup is unconfirmed.".to_owned()
+        })?
     }
 
     /// After cancel_and_wait, call before the desktop marks a workspace inactive
     /// or replaces it. Drop also requests cancellation, but cannot await cleanup.
     pub fn shutdown(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if let Some(cancel) = state.cancel.take() {
+            if let Some(cancel) = &state.cancel {
                 cancel.cancel();
             }
             state.review = None;
@@ -668,6 +1003,8 @@ impl FoundryController {
             review,
             report,
             can_review: available
+                && state.worker.is_none()
+                && state.cancel.is_none()
                 && !matches!(
                     state.phase,
                     FoundryPhase::Reviewing | FoundryPhase::Building | FoundryPhase::Cancelling
@@ -678,10 +1015,12 @@ impl FoundryController {
                 state.phase,
                 FoundryPhase::Reviewing | FoundryPhase::Building
             ),
-            can_close_or_replace_workspace: !matches!(
-                state.phase,
-                FoundryPhase::Building | FoundryPhase::Cancelling
-            ),
+            can_close_or_replace_workspace: state.worker.is_none()
+                && state.cancel.is_none()
+                && !matches!(
+                    state.phase,
+                    FoundryPhase::Building | FoundryPhase::Cancelling
+                ),
         };
         drop(state);
         drop(session);
@@ -960,7 +1299,7 @@ fn reconcile(session: &DesktopState, state: &mut State) -> bool {
     if !stale {
         return false;
     }
-    if let Some(cancel) = state.cancel.take() {
+    if let Some(cancel) = &state.cancel {
         cancel.cancel();
     }
     state.workspace = None;

@@ -280,7 +280,7 @@ impl DebugSession {
         if incoming.state == Phase::Paused && incoming.snapshot.is_none() {
             return Err("Paused debugger envelope has no current snapshot.".into());
         }
-        if let Some(current) = &self.envelope {
+        let generation_changed = if let Some(current) = &self.envelope {
             if incoming.id != current.id
                 || incoming.generation < current.generation
                 || (incoming.generation == current.generation
@@ -289,8 +289,15 @@ impl DebugSession {
             {
                 return Ok(Acceptance::Ignored);
             }
+            incoming.generation > current.generation
         } else if ticket.id.is_some() {
             return Ok(Acceptance::Ignored);
+        } else {
+            false
+        };
+        if generation_changed {
+            self.snapshot = None;
+            self.result = None;
         }
         let invalid = incoming.state == Phase::Failed
             || incoming.error.as_ref().is_some_and(|error| error.code == "session_invalid")
@@ -712,6 +719,57 @@ mod tests {
         session.accept(&session.ticket(), &cancelled).unwrap();
         assert!(session.snapshot.is_none());
         assert!(!session.current_snapshot);
+    }
+
+    #[test]
+    fn new_generation_discards_old_snapshot_and_result() {
+        let mut session = DebugSession::default();
+        let start = session.begin_start().unwrap();
+        let mut first = envelope("a", 7, "paused");
+        first["result"] = json!({"generation": 1});
+        session.accept(&start, &first).unwrap();
+
+        let ticket = session.begin_command("navigate", Some("restart")).unwrap();
+        let mut next = envelope("a", 1, "running");
+        next["generation"] = json!(2);
+        next["snapshot"] = Value::Null;
+        assert_eq!(session.accept(&ticket, &next).unwrap(), Acceptance::Accepted);
+        assert!(session.snapshot.is_none());
+        assert!(session.result.is_none());
+        assert!(!session.can_command());
+
+        let mut stale = envelope("a", 99, "paused");
+        stale["result"] = json!({"generation": 1});
+        assert_eq!(session.accept(&ticket, &stale).unwrap(), Acceptance::Ignored);
+        assert!(session.snapshot.is_none());
+        assert!(session.result.is_none());
+        assert_eq!(session.envelope.as_ref().unwrap().generation, 2);
+
+        let mut settled = envelope("a", 2, "paused");
+        settled["generation"] = json!(2);
+        settled["snapshot"]["status"]["pc"] = json!(84);
+        session.accept(&ticket, &settled).unwrap();
+        assert_eq!(session.snapshot.as_ref().unwrap().status["pc"], 84);
+        assert!(session.result.is_none());
+        assert!(session.can_command());
+    }
+
+    #[test]
+    fn new_generation_replaces_snapshot_without_retaining_old_result() {
+        let mut session = DebugSession::default();
+        let start = session.begin_start().unwrap();
+        let mut first = envelope("a", 1, "paused");
+        first["result"] = json!({"old": true});
+        session.accept(&start, &first).unwrap();
+
+        let ticket = session.begin_command("navigate", Some("restart")).unwrap();
+        let mut next = envelope("a", 1, "paused");
+        next["generation"] = json!(2);
+        next["snapshot"]["status"]["pc"] = json!(84);
+        session.accept(&ticket, &next).unwrap();
+        assert_eq!(session.snapshot.as_ref().unwrap().status["pc"], 84);
+        assert!(session.result.is_none());
+        assert!(session.can_command());
     }
 
     #[test]

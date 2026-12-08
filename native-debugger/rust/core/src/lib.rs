@@ -3,7 +3,7 @@ mod fork;
 mod protocol;
 
 pub use fork::{
-    ForkAnchor, ForkBlock, ForkConfig, ForkError, ForkWitness, RemoteDb, transaction_from_json,
+    ForkAnchor, ForkBlock, ForkConfig, ForkError, ForkRpcCapability, ForkWitness, RemoteDb, transaction_from_json,
 };
 
 pub use engine::{

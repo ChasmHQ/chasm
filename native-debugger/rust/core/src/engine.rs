@@ -1,4 +1,4 @@
-use crate::fork::{ForkConfig, RemoteDb, transaction_from_json};
+use crate::fork::{ForkConfig, ForkRpcCapability, RemoteDb, transaction_from_json};
 use crate::protocol::{
     ChainConfig, CommandValue, DebugCommand, DebugEvent, Evaluation, Finished, FrameContext,
     FrameKind, HostCall, LogEntry, OpcodeExecution, PauseReason, PrankConfig, SessionConfig,
@@ -230,6 +230,12 @@ impl ChasmInspector {
 
         let mut gas_changed = false;
         while let Ok(command) = self.commands.recv() {
+            if self.shutdown.load(Ordering::Acquire) {
+                self.abort_requested = true;
+                interpreter.halt(InstructionResult::Stop);
+                let _ = command.reply.send(Err(SessionError::EngineStopped));
+                return gas_changed;
+            }
             let mut resume = false;
             let result = match command.action {
                 EngineCommand::Debug(DebugCommand::Snapshot) => Ok(CommandValue::Snapshot(
@@ -406,6 +412,11 @@ impl ChasmInspector {
         }
 
         while let Ok(command) = self.commands.recv() {
+            if self.shutdown.load(Ordering::Acquire) {
+                self.abort_requested = true;
+                let _ = command.reply.send(Err(SessionError::EngineStopped));
+                return call_result(inputs, Bytes::new(), true);
+            }
             let response = match command.action {
                 EngineCommand::Debug(DebugCommand::RespondHost { output, revert }) => {
                     let _ = command.reply.send(Ok(CommandValue::None));
@@ -1087,6 +1098,7 @@ pub struct DebugEngine {
     events: Receiver<DebugEvent>,
     state: Arc<AtomicU8>,
     shutdown: Arc<AtomicBool>,
+    admitted: AtomicBool,
     commit_gate: Arc<Mutex<()>>,
     admission_gate: Arc<Mutex<()>>,
     worker: Option<JoinHandle<()>>,
@@ -1120,6 +1132,13 @@ impl DebugEngine {
     pub fn fork(config: ForkConfig) -> Result<Self, SessionError> {
         let invalid = |error: crate::ForkError| SessionError::InvalidCommand(error.to_string());
         let backing = RemoteDb::new(&config).map_err(invalid)?;
+        let block = config.block_env().map_err(invalid)?;
+        Ok(Self::spawn(ChainConfig::default(), backing, Some(block)))
+    }
+
+    pub fn fork_with_rpc(config: ForkConfig, capability: ForkRpcCapability) -> Result<Self, SessionError> {
+        let invalid = |error: crate::ForkError| SessionError::InvalidCommand(error.to_string());
+        let backing = RemoteDb::with_rpc(&config, capability).map_err(invalid)?;
         let block = config.block_env().map_err(invalid)?;
         Ok(Self::spawn(ChainConfig::default(), backing, Some(block)))
     }
@@ -1194,6 +1213,7 @@ impl DebugEngine {
             events: event_rx,
             state,
             shutdown,
+            admitted: AtomicBool::new(false),
             commit_gate,
             admission_gate,
             worker: Some(worker),
@@ -1350,14 +1370,54 @@ impl DebugEngine {
         self.command(EngineCommand::Debug(command), Admission::Paused)
     }
 
+    /// Close an unused engine's admission before waiting for its worker to exit.
+    pub fn shutdown_unused_timeout(&mut self, timeout: Duration) -> Result<(), SessionError> {
+        let guard = self.admission_gate.try_lock().map_err(|_| SessionError::InvalidCommand("engine admission is busy".to_owned()))?;
+        if self.admitted.load(Ordering::Acquire) || self.state.load(Ordering::Acquire) != STATE_IDLE {
+            return Err(SessionError::InvalidCommand("engine has already admitted a command or stopped".to_owned()));
+        }
+        self.shutdown.store(true, Ordering::Release);
+        drop(guard);
+        self.shutdown_timeout(timeout)
+    }
+
+    /// Requests shutdown and waits up to `timeout` for the worker to exit.
+    /// Timeout retains the worker; neither cleanup nor an in-flight commit is confirmed.
+    pub fn shutdown_timeout(&mut self, timeout: Duration) -> Result<(), SessionError> {
+        self.shutdown.store(true, Ordering::Release);
+        let (reply, _) = bounded(1);
+        let started = std::time::Instant::now();
+        let _ = self.commands.try_send(Command { action: EngineCommand::Abort, reply });
+        loop {
+            match self.worker.as_ref() {
+                None => return Ok(()),
+                Some(worker) if worker.is_finished() => {
+                    return self.worker.take().unwrap().join().map_err(|_| SessionError::EngineStopped);
+                }
+                Some(_) => {}
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(SessionError::Timeout(timeout));
+            }
+            std::thread::park_timeout(remaining.min(Duration::from_millis(1)));
+        }
+    }
+
     fn request_shutdown(&self) {
         let _guard = self.commit_gate.lock().unwrap_or_else(|error| error.into_inner());
         self.shutdown.store(true, Ordering::Release);
     }
 
     fn command(&self, action: EngineCommand, admission: Admission) -> Result<CommandValue, SessionError> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(SessionError::EngineStopped);
+        }
         let reply_rx = {
             let _guard = self.admission_gate.lock().unwrap_or_else(|error| error.into_inner());
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(SessionError::EngineStopped);
+            }
             let state = self.state.load(Ordering::Acquire);
             match admission {
                 Admission::Transaction if state == STATE_IDLE => {
@@ -1392,6 +1452,7 @@ impl DebugEngine {
                 self.state.store(STATE_STOPPED, Ordering::Release);
                 return Err(SessionError::EngineStopped);
             }
+            self.admitted.store(true, Ordering::Release);
             reply_rx
         };
         match reply_rx.recv_timeout(COMMAND_TIMEOUT) {
@@ -1482,6 +1543,10 @@ fn run_worker(
     let mut evm = context.build_mainnet_with_inspector(inspector);
 
     while let Ok(command) = commands.recv() {
+        if shutdown.load(Ordering::Acquire) {
+            let _ = command.reply.send(Err(SessionError::EngineStopped));
+            break;
+        }
         let action = match command.action {
             EngineCommand::Transact(transaction) => {
                 let commit = transaction.commit;
@@ -1621,6 +1686,79 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn unused_shutdown_rejects_direct_engine_admission_without_stopping_it() {
+        let mut engine = DebugEngine::new(ChainConfig::default());
+        engine.set_breakpoints(Vec::new()).unwrap();
+        assert!(matches!(engine.shutdown_unused_timeout(Duration::from_secs(5)), Err(SessionError::InvalidCommand(_))));
+        assert!(!engine.shutdown.load(Ordering::Acquire));
+        start_transaction(&engine);
+        assert!(matches!(engine.wait(Duration::from_secs(5)).unwrap(), DebugEvent::Finished(_)));
+    }
+
+    #[test]
+    fn unused_shutdown_confirms_join_before_returning() {
+        let mut engine = DebugEngine::new(ChainConfig::default());
+        engine.shutdown_unused_timeout(Duration::from_secs(5)).unwrap();
+        assert!(engine.worker.is_none());
+        assert!(matches!(engine.transact(TransactionRequest::call(DEFAULT_CALLER, DEFAULT_TARGET, Bytes::new())), Err(SessionError::EngineStopped)));
+    }
+
+    #[test]
+    fn bounded_shutdown_retains_blocked_worker_and_closes_admission() {
+        let (step, reached, release) = barrier();
+        let mut engine = engine_with_hooks(TestHooks { step: Some(step), ..Default::default() });
+        start_transaction(&engine);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(engine.shutdown_timeout(Duration::ZERO), Err(SessionError::Timeout(_))));
+        assert!(engine.worker.is_some());
+        assert!(matches!(engine.transact(TransactionRequest::call(DEFAULT_CALLER, DEFAULT_TARGET, Bytes::new())), Err(SessionError::EngineStopped)));
+        release.send(()).unwrap();
+        engine.shutdown_timeout(Duration::from_secs(5)).unwrap();
+        assert!(engine.worker.is_none());
+    }
+
+    #[test]
+    fn bounded_shutdown_does_not_wait_for_gates_or_channel_capacity() {
+        let (commands, received) = bounded(1);
+        let (reply, _) = bounded(1);
+        commands.send(Command { action: EngineCommand::Abort, reply }).unwrap();
+        let (_events_tx, events) = unbounded();
+        let (release, blocked) = bounded::<()>(1);
+        let worker = std::thread::spawn(move || { let _ = blocked.recv(); });
+        let mut engine = DebugEngine {
+            commands,
+            events,
+            state: Arc::new(AtomicU8::new(STATE_IDLE)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            admitted: AtomicBool::new(false),
+            commit_gate: Arc::new(Mutex::new(())),
+            admission_gate: Arc::new(Mutex::new(())),
+            worker: Some(worker),
+            backing: RemoteDb::default(),
+        };
+        let commit_gate = Arc::clone(&engine.commit_gate);
+        let admission_gate = Arc::clone(&engine.admission_gate);
+        let _commit = commit_gate.lock().unwrap();
+        let _admission = admission_gate.lock().unwrap();
+        assert!(matches!(engine.shutdown_timeout(Duration::ZERO), Err(SessionError::Timeout(_))));
+        assert!(engine.worker.is_some());
+        std::thread::scope(|scope| {
+            let (result_tx, result_rx) = bounded(1);
+            let engine_ref = &engine;
+            scope.spawn(move || {
+                let result = engine_ref.transact(TransactionRequest::call(DEFAULT_CALLER, DEFAULT_TARGET, Bytes::new()));
+                let _ = result_tx.send(result);
+            });
+            let result = result_rx.recv_timeout(Duration::from_secs(1));
+            drop(_admission);
+            assert!(matches!(result, Ok(Err(SessionError::EngineStopped))));
+        });
+        received.recv().unwrap();
+        release.send(()).unwrap();
+        engine.shutdown_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
     fn shutdown_is_seen_during_transaction_without_an_abort_command() {
         let (step, reached, release) = barrier();
         let engine = engine_with_hooks(TestHooks { step: Some(step), ..Default::default() });
@@ -1671,6 +1809,7 @@ mod lifecycle_tests {
             events,
             state: Arc::new(AtomicU8::new(STATE_IDLE)),
             shutdown: Arc::new(AtomicBool::new(false)),
+            admitted: AtomicBool::new(false),
             commit_gate: Arc::new(Mutex::new(())),
             admission_gate: Arc::new(Mutex::new(())),
             worker: None,
@@ -1787,6 +1926,7 @@ mod lifecycle_tests {
                 events,
                 state,
                 shutdown: Arc::new(AtomicBool::new(false)),
+                admitted: AtomicBool::new(false),
                 commit_gate: Arc::new(Mutex::new(())),
                 admission_gate: Arc::new(Mutex::new(())),
                 worker: None,

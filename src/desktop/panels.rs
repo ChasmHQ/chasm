@@ -704,7 +704,21 @@ fn wire_host(ui: &MainWindow, registry: &Hosts, host: Option<PaneId>) {
         let weak = Rc::downgrade(registry);
         ui.window().on_close_requested(move || {
             if let Some(registry) = weak.upgrade() {
-                dock_panel(&registry, &id.stable_key(), -1);
+                let state = registry.borrow().state.clone();
+                let unavailable = {
+                    let mut state = state.lock().unwrap();
+                    if unavailable(&state, &id) {
+                        state.notice = "This panel cannot return to the main window yet. Finish the pending operation and try again.".into();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if unavailable {
+                    refresh_all();
+                } else {
+                    dock_panel(&registry, &id.stable_key(), -1);
+                }
             }
             slint::CloseRequestResponse::KeepWindowShown
         });

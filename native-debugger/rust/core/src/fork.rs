@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    cell::Cell,
     fmt,
-    io::Read,
+    io::{self, Read, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -91,6 +92,115 @@ impl std::error::Error for ForkError {}
 impl DBErrorMarker for ForkError {}
 fn error(message: &str) -> ForkError {
     ForkError(message.to_owned())
+}
+
+thread_local! {
+    static IN_FORK_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CallbackGuard;
+
+impl CallbackGuard {
+    fn enter() -> Result<Self, ForkError> {
+        IN_FORK_CALLBACK.with(|active| {
+            if active.replace(true) {
+                Err(error("fork RPC callback reentrancy is not supported"))
+            } else {
+                Ok(Self)
+            }
+        })
+    }
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        IN_FORK_CALLBACK.with(|active| active.set(false));
+    }
+}
+
+fn check_callback_reentry() -> Result<(), ForkError> {
+    IN_FORK_CALLBACK.with(|active| {
+        if active.get() {
+            Err(error("fork RPC callback reentrancy is not supported"))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+struct JsonSizeLimit {
+    remaining: u64,
+}
+
+impl Write for JsonSizeLimit {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::other("JSON size limit exceeded"));
+        }
+        self.remaining -= bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_json_size(value: &Value, message: &str) -> Result<(), ForkError> {
+    serde_json::to_writer(&mut JsonSizeLimit { remaining: MAX_RESPONSE_BYTES }, value)
+        .map_err(|_| error(message))
+}
+
+/// Caller must verify its receiver and enforce timeouts; a blocked callback cannot be interrupted here.
+#[derive(Clone)]
+pub struct ForkRpcCapability(
+    Arc<dyn Fn(&str, Value, Duration) -> Result<Value, ForkError> + Send + Sync>,
+);
+
+impl ForkRpcCapability {
+    pub fn new(
+        call: impl Fn(&str, Value, Duration) -> Result<Value, ForkError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(call))
+    }
+
+    pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, ForkError> {
+        if !matches!(
+            method,
+            "eth_chainId"
+                | "eth_getBlockByNumber"
+                | "eth_getBlockByHash"
+                | "eth_getTransactionByHash"
+                | "eth_getTransactionReceipt"
+                | "eth_getBalance"
+                | "eth_getTransactionCount"
+                | "eth_getCode"
+                | "eth_getStorageAt"
+        ) {
+            return Err(error("RPC method is not read-only allowlisted"));
+        }
+        if timeout.is_zero() {
+            return Err(error("fork RPC deadline exceeded"));
+        }
+        check_json_size(&params, "fork RPC request exceeds size limit")?;
+        let _guard = CallbackGuard::enter()?;
+        let started = Instant::now();
+        let result = (self.0)(method, params, timeout)?;
+        if started.elapsed() >= timeout {
+            return Err(error("fork RPC deadline exceeded"));
+        }
+        check_json_size(&result, "fork RPC response exceeds size limit")?;
+        if result.is_null() {
+            return Err(error("fork RPC missing result"));
+        }
+        Ok(result)
+    }
+}
+
+impl fmt::Debug for ForkRpcCapability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ForkRpcCapability")
+    }
 }
 
 pub fn quantity(value: &str) -> Result<U256, ForkError> {
@@ -303,6 +413,7 @@ impl ForkWitness {
 struct Remote {
     endpoint: Option<String>,
     client: Option<Client>,
+    capability: Option<ForkRpcCapability>,
     witness: Mutex<ForkWitness>,
     next_id: AtomicU64,
 }
@@ -323,7 +434,19 @@ impl fmt::Debug for RemoteDb {
 }
 impl RemoteDb {
     pub fn new(config: &ForkConfig) -> Result<Self, ForkError> {
+        Self::with_transport(config, None)
+    }
+    pub fn with_rpc(config: &ForkConfig, capability: ForkRpcCapability) -> Result<Self, ForkError> {
+        if config.rpc_url.is_some() {
+            return Err(error("capability-backed fork cannot include an RPC URL"));
+        }
+        Self::with_transport(config, Some(capability))
+    }
+    fn with_transport(config: &ForkConfig, capability: Option<ForkRpcCapability>) -> Result<Self, ForkError> {
         config.validate()?;
+        if config.rpc_url.is_none() && capability.is_none() && config.witness.is_none() {
+            return Err(error("fork requires an RPC transport or saved witness"));
+        }
         let mut witness = config.witness.clone().unwrap_or_else(|| ForkWitness {
             version: 1,
             anchor: config.anchor.clone(),
@@ -352,6 +475,7 @@ impl RemoteDb {
             remote: Some(Arc::new(Remote {
                 endpoint: config.rpc_url.clone(),
                 client,
+                capability,
                 witness: Mutex::new(witness),
                 next_id: AtomicU64::new(1),
             })),
@@ -365,6 +489,7 @@ impl RemoteDb {
         self.deadline = None;
     }
     fn check_budget(&self) -> Result<(), ForkError> {
+        check_callback_reentry()?;
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -374,16 +499,12 @@ impl RemoteDb {
         Ok(())
     }
     pub fn export(&self) -> Result<String, ForkError> {
+        check_callback_reentry()?;
         let remote = self
             .remote
             .as_ref()
             .ok_or_else(|| error("not a fork session"))?;
-        serde_json::to_string(
-            &*remote
-                .witness
-                .lock()
-                .map_err(|_| error("fork witness lock unavailable"))?,
-        )
+        serde_json::to_string(&*remote.lock_witness()?)
         .map_err(|_| error("could not serialize fork witness"))
     }
     pub fn is_fork(&self) -> bool {
@@ -391,6 +512,15 @@ impl RemoteDb {
     }
 }
 impl Remote {
+    fn lock_witness(&self) -> Result<MutexGuard<'_, ForkWitness>, ForkError> {
+        // A callback can wait on another thread; that thread must not wait for this lock.
+        if self.capability.is_some() {
+            self.witness.try_lock().map_err(|_| error("fork witness lock unavailable"))
+        } else {
+            self.witness.lock().map_err(|_| error("fork witness lock unavailable"))
+        }
+    }
+
     fn rpc(
         &self,
         method: &str,
@@ -416,6 +546,18 @@ impl Remote {
                 | "eth_getBlockByHash"
         ) {
             return Err(error("RPC method is not read-only allowlisted"));
+        }
+        if let Some(capability) = &self.capability {
+            return capability
+                .call(method, params, timeout)
+                .map_err(|_| error("fork RPC transport failed"))
+                .and_then(|result| {
+                    if result.is_null() {
+                        Err(error("fork RPC missing result"))
+                    } else {
+                        Ok(result)
+                    }
+                });
         }
         let client = self
             .client
@@ -485,10 +627,7 @@ impl DatabaseRef for RemoteDb {
             return Ok(None);
         };
         let key = format!("{addr:#x}");
-        let mut witness = remote
-            .witness
-            .lock()
-            .map_err(|_| error("fork witness lock unavailable"))?;
+        let mut witness = remote.lock_witness()?;
         if let Some(account) = witness.accounts.get(&key) {
             return account_info(account).map(Some);
         }
@@ -511,14 +650,12 @@ impl DatabaseRef for RemoteDb {
         Ok(Some(info))
     }
     fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, ForkError> {
+        check_callback_reentry()?;
         if code_hash == revm::primitives::KECCAK_EMPTY || code_hash == B256::ZERO {
             return Ok(Bytecode::default());
         }
         if let Some(remote) = &self.remote {
-            let witness = remote
-                .witness
-                .lock()
-                .map_err(|_| error("fork witness lock unavailable"))?;
+            let witness = remote.lock_witness()?;
             for account in witness.accounts.values() {
                 let info = account_info(account)?;
                 if info.code_hash == code_hash {
@@ -535,10 +672,7 @@ impl DatabaseRef for RemoteDb {
         };
         let key = format!("{addr:#x}");
         let slot = format!("0x{index:x}");
-        let mut witness = remote
-            .witness
-            .lock()
-            .map_err(|_| error("fork witness lock unavailable"))?;
+        let mut witness = remote.lock_witness()?;
         if let Some(value) = witness.storage.get(&key).and_then(|slots| slots.get(&slot)) {
             return quantity(value);
         }
@@ -564,10 +698,7 @@ impl DatabaseRef for RemoteDb {
         let Some(remote) = &self.remote else {
             return Ok(B256::ZERO);
         };
-        let mut witness = remote
-            .witness
-            .lock()
-            .map_err(|_| error("fork witness lock unavailable"))?;
+        let mut witness = remote.lock_witness()?;
         if number > witness.anchor.number || witness.anchor.number - number > 256 {
             return Err(error("block hash outside anchored window"));
         }
@@ -668,6 +799,129 @@ mod tests {
         assert!(base.basic_ref(Address::ZERO).unwrap().is_none());
         speculative.clear_read_limit();
         assert!(speculative.basic_ref(Address::ZERO).unwrap().is_none());
+    }
+
+    fn synthetic_config() -> ForkConfig {
+        ForkConfig::from_json(&json!({
+            "rpc_url": null,
+            "anchor": {
+                "chain_id": 1,
+                "number": 20_000_000,
+                "hash": format!("0x{}", "11".repeat(32)),
+                "genesis_hash": "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"
+            },
+            "block": {
+                "number": 20_000_001,
+                "timestamp": 1_720_000_000,
+                "beneficiary": format!("0x{}", "22".repeat(20)),
+                "gas_limit": 30_000_000,
+                "base_fee": "0x1",
+                "prevrandao": format!("0x{}", "33".repeat(32)),
+                "excess_blob_gas": 0
+            },
+            "strict": true,
+            "witness": null
+        }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn callback_fork_reads_state_without_an_endpoint() {
+        let config = synthetic_config();
+        let called = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::clone(&called);
+        let rpc = ForkRpcCapability::new(move |method, _, timeout| {
+            assert!(timeout > Duration::ZERO && timeout <= RPC_TIMEOUT);
+            calls.lock().unwrap().push(method.to_owned());
+            Ok(json!(match method {
+                "eth_getBalance" => "0x1".to_owned(),
+                "eth_getTransactionCount" => "0x0".to_owned(),
+                "eth_getCode" => "0x".to_owned(),
+                "eth_getStorageAt" => format!("0x{}", "00".repeat(32)),
+                _ => panic!("unexpected fork RPC method"),
+            }))
+        });
+        let db = RemoteDb::with_rpc(&config, rpc.clone()).unwrap();
+        assert_eq!(db.basic_ref(Address::ZERO).unwrap().unwrap().balance, U256::from(1));
+        assert_eq!(db.storage_ref(Address::ZERO, U256::ZERO).unwrap(), U256::ZERO);
+        assert_eq!(db.block_hash_ref(config.anchor.number).unwrap(), hash(&config.anchor.hash).unwrap());
+        assert_eq!(called.lock().unwrap().as_slice(), ["eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt"]);
+        assert!(db.export().unwrap().contains("accounts"));
+        let mut with_url = config;
+        with_url.rpc_url = Some("http://127.0.0.1:1/secret".to_owned());
+        assert!(RemoteDb::with_rpc(&with_url, rpc).unwrap_err().0.contains("cannot include an RPC URL"));
+    }
+
+    #[test]
+    fn callback_rejects_disallowed_methods_and_oversized_values() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&calls);
+        let rpc = ForkRpcCapability::new(move |_, _, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(json!("x".repeat(MAX_RESPONSE_BYTES as usize)))
+        });
+        assert!(rpc.call("eth_sendTransaction", json!([]), RPC_TIMEOUT).unwrap_err().0.contains("allowlisted"));
+        assert!(rpc.call("eth_getBalance", json!([]), Duration::ZERO).unwrap_err().0.contains("deadline"));
+        assert!(rpc.call("eth_getBalance", json!(["x".repeat(MAX_RESPONSE_BYTES as usize)]), RPC_TIMEOUT).unwrap_err().0.contains("request exceeds size limit"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(rpc.call("eth_getBalance", json!([]), RPC_TIMEOUT).unwrap_err().0.contains("response exceeds size limit"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn callback_deadline_rejects_late_result_without_claiming_interruption() {
+        let rpc = ForkRpcCapability::new(|_, _, _| {
+            std::thread::sleep(Duration::from_millis(3));
+            Ok(json!("0x1"))
+        });
+        assert!(rpc.call("eth_chainId", json!([]), Duration::from_millis(1)).unwrap_err().0.contains("deadline"));
+    }
+
+    #[test]
+    fn missing_transport_requires_an_explicit_offline_witness() {
+        let config = synthetic_config();
+        assert!(RemoteDb::new(&config).unwrap_err().0.contains("transport or saved witness"));
+        let mut offline = config.clone();
+        offline.witness = Some(ForkWitness {
+            version: 1,
+            anchor: config.anchor.clone(),
+            accounts: BTreeMap::new(),
+            storage: BTreeMap::new(),
+            block_hashes: BTreeMap::new(),
+            headers: BTreeMap::new(),
+        });
+        let db = RemoteDb::new(&offline).unwrap();
+        assert!(db.basic_ref(Address::ZERO).unwrap_err().0.contains("missing offline witness data"));
+        assert!(RemoteDb::with_rpc(&config, ForkRpcCapability::new(|_, _, _| Ok(json!("0x1")))).is_ok());
+    }
+
+    #[test]
+    fn callback_reentry_fails_before_blocking_on_witness() {
+        let slot = Arc::new(Mutex::new(None::<std::sync::Weak<RemoteDb>>));
+        let held = Arc::clone(&slot);
+        let rpc = ForkRpcCapability::new(move |method, _, _| {
+            if method == "eth_getBalance" {
+                let db = held.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+                assert!(db.basic_ref(Address::ZERO).unwrap_err().0.contains("reentrancy"));
+                assert!(db.export().unwrap_err().0.contains("reentrancy"));
+                assert!(db.code_by_hash_ref(B256::ZERO).unwrap_err().0.contains("reentrancy"));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let in_thread = std::thread::spawn(move || {
+                    tx.send(db.storage_ref(Address::ZERO, U256::ZERO).unwrap_err()).unwrap();
+                });
+                assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().0.contains("lock unavailable"));
+                in_thread.join().unwrap();
+            }
+            Ok(json!(match method {
+                "eth_getBalance" => "0x1",
+                "eth_getTransactionCount" => "0x0",
+                "eth_getCode" => "0x",
+                _ => panic!("unexpected callback method"),
+            }))
+        });
+        let db = Arc::new(RemoteDb::with_rpc(&synthetic_config(), rpc).unwrap());
+        *slot.lock().unwrap() = Some(Arc::downgrade(&db));
+        assert_eq!(db.basic_ref(Address::ZERO).unwrap().unwrap().balance, U256::from(1));
+        assert!(db.export().is_ok());
     }
 }
 

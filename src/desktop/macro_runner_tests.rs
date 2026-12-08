@@ -1881,6 +1881,158 @@ async fn bundle_report_json_versions_its_outcome_without_changing_legacy_evidenc
     assert!(serde_json::to_value(plain).unwrap().get("bundle").is_none());
 }
 
+#[test]
+fn raw_legacy_bundle_rollback_stays_unknown_and_preserves_v1_evidence() {
+    let raw = json!({
+        "status": "failed",
+        "bundle": {"rolled_back": {"block": 10}},
+        "evidence": {"schema": "chasm.macro-evidence.v1", "status": "unknown"},
+        "digest": {"algorithm": "keccak256", "value": "synthetic"}
+    });
+    let converted = convert_raw_bundle_report(&raw).unwrap();
+    assert_eq!(converted["bundle"], json!({
+        "schema": "chasm.macro-bundle.v2", "outcome": "revert_unconfirmed"
+    }));
+    assert_eq!(converted["status"], "unknown");
+    assert_eq!(converted["evidence"], raw["evidence"]);
+    assert_eq!(converted["digest"], raw["digest"]);
+    assert_eq!(raw["bundle"], json!({"rolled_back": {"block": 10}}));
+    assert_eq!(convert_raw_bundle_report(&converted).unwrap(), converted);
+
+    let wrapped = json!({"status": "unknown", "bundle": {
+        "schema": "chasm.macro-bundle.v1", "outcome": {"rolled_back": {"block": 10}}
+    }});
+    assert_eq!(convert_raw_bundle_report(&wrapped).unwrap()["bundle"], converted["bundle"]);
+    let unit = json!({"status": "completed", "bundle": "rolled_back"});
+    assert_eq!(convert_raw_bundle_report(&unit).unwrap()["status"], "unknown");
+    assert_eq!(convert_raw_bundle_report(&unit).unwrap()["bundle"], converted["bundle"]);
+}
+
+#[test]
+fn raw_legacy_rollback_failed_is_unconfirmed_in_both_bundle_shapes() {
+    for bundle in [
+        json!("rollback_failed"),
+        json!({"schema": "chasm.macro-bundle.v1", "outcome": "rollback_failed"}),
+    ] {
+        for status in ["rollback_failed", "unknown"] {
+            let raw = json!({
+                "status": status, "bundle": bundle.clone(),
+                "evidence": {"schema": "chasm.macro-evidence.v1"}
+            });
+            let converted = convert_raw_bundle_report(&raw).unwrap();
+            assert_eq!(converted["status"], "unknown");
+            assert_eq!(converted["bundle"], json!({
+                "schema": "chasm.macro-bundle.v2", "outcome": "revert_unconfirmed"
+            }));
+            assert_eq!(converted["evidence"], raw["evidence"]);
+            assert_eq!(convert_raw_bundle_projection(&raw).unwrap(), json!({
+                "schema": "chasm.macro-report-projection.v1", "status": "unknown",
+                "bundle": {"schema": "chasm.macro-bundle.v2", "outcome": "revert_unconfirmed"}
+            }));
+        }
+    }
+    let v2 = json!({"status": "unknown", "bundle": {
+        "schema": "chasm.macro-bundle.v2", "outcome": "rollback_failed"
+    }});
+    assert_eq!(convert_raw_bundle_report(&v2), Err(RawBundleError::InvalidBundle));
+}
+
+#[test]
+fn raw_bundle_reader_accepts_legacy_mined_and_preserves_unknown_outcomes() {
+    let mined = json!({"status": "completed", "bundle": {"mined": {"block": 11}}});
+    let converted = convert_raw_bundle_report(&mined).unwrap();
+    assert_eq!(converted["status"], "completed");
+    assert_eq!(converted["bundle"], json!({
+        "schema": "chasm.macro-bundle.v2", "outcome": {"mined": {"block": 11}}
+    }));
+    for outcome in ["mining_unconfirmed", "revert_unconfirmed"] {
+        let raw = json!({"status": "completed", "bundle": outcome});
+        let converted = convert_raw_bundle_report(&raw).unwrap();
+        assert_eq!(converted["status"], "unknown");
+        assert_eq!(converted["bundle"]["outcome"], outcome);
+    }
+    let unversioned = json!({"status": "completed", "bundle": {
+        "revert_acknowledged_head_matched": {"block": 10}
+    }});
+    let converted = convert_raw_bundle_report(&unversioned).unwrap();
+    assert_eq!(converted["status"], "unknown");
+    assert_eq!(converted["bundle"]["outcome"], "revert_unconfirmed");
+}
+
+#[test]
+fn raw_bundle_reader_keeps_v2_claims_but_rejects_unsupported_or_malformed_shapes() {
+    let v2 = json!({"status": "unknown", "bundle": {
+        "schema": "chasm.macro-bundle.v2",
+        "outcome": {"revert_acknowledged_head_matched": {"block": 10}}
+    }});
+    assert_eq!(convert_raw_bundle_report(&v2).unwrap(), v2);
+    let unsupported = json!({"status": "unknown", "bundle": {
+        "schema": "chasm.macro-bundle.v3", "outcome": "revert_unconfirmed"
+    }});
+    assert_eq!(convert_raw_bundle_report(&unsupported), Err(RawBundleError::UnsupportedSchema));
+    for raw in [
+        json!({"status": "failed", "bundle": {"rolled_back": {"block": "10"}}}),
+        json!({"status": "failed", "bundle": {"mined": {"block": 10, "extra": true}}}),
+        json!({"status": "failed", "bundle": {"schema": "chasm.macro-bundle.v2", "outcome": {"rolled_back": {"block": 10}}}}),
+        json!({"status": "failed", "bundle": null}),
+    ] {
+        assert_eq!(convert_raw_bundle_report(&raw), Err(RawBundleError::InvalidBundle));
+    }
+    assert_eq!(
+        convert_raw_bundle_report(&json!({"bundle": {"rolled_back": {"block": 10}}})),
+        Err(RawBundleError::InvalidReport)
+    );
+}
+
+#[test]
+fn raw_bundle_projection_selects_only_schema_status_and_bundle() {
+    let raw = json!({
+        "status": "completed",
+        "bundle": {"rolled_back": {"block": 10}},
+        "token": {"rpc_token": 17},
+        "steps": [{"output": {"data": "synthetic-unselected"}}],
+        "evidence": {"schema": "chasm.macro-evidence.v1"},
+        "unexpected": "synthetic-unselected"
+    });
+    let selected = convert_raw_bundle_projection(&raw).unwrap();
+    assert_eq!(selected, json!({
+        "schema": "chasm.macro-report-projection.v1",
+        "status": "unknown",
+        "bundle": {"schema": "chasm.macro-bundle.v2", "outcome": "revert_unconfirmed"}
+    }));
+    assert!(!selected.to_string().contains("synthetic-unselected"));
+    assert!(selected.get("evidence").is_none());
+
+    let v2 = json!({"status": "completed", "bundle": {
+        "schema": "chasm.macro-bundle.v2", "outcome": "revert_unconfirmed"
+    }});
+    assert_eq!(convert_raw_bundle_projection(&v2).unwrap()["status"], "unknown");
+    let confirmed = json!({"status": "unknown", "bundle": {
+        "schema": "chasm.macro-bundle.v2", "outcome": {"mined": {"block": 11}}
+    }});
+    assert_eq!(convert_raw_bundle_projection(&confirmed).unwrap()["status"], "unknown");
+}
+
+#[test]
+fn raw_bundle_projection_rejects_missing_bundle_and_unrecognized_status() {
+    assert_eq!(
+        convert_raw_bundle_projection(&json!({"status": "completed"})),
+        Err(RawBundleError::InvalidBundle)
+    );
+    for raw in [
+        json!({"status": "rolled_back", "bundle": "mining_unconfirmed"}),
+        json!({"status": "synthetic-unrecognized", "bundle": {
+            "schema": "chasm.macro-bundle.v1", "outcome": "rollback_failed"
+        }}),
+        json!({"status": "synthetic-unrecognized", "bundle": {
+            "schema": "chasm.macro-bundle.v2", "outcome": {"mined": {"block": 11}}
+        }}),
+    ] {
+        assert_eq!(convert_raw_bundle_report(&raw), Err(RawBundleError::InvalidReport));
+        assert_eq!(convert_raw_bundle_projection(&raw), Err(RawBundleError::InvalidReport));
+    }
+}
+
 #[tokio::test]
 async fn bundle_without_sends_is_rejected_before_backend_operations() {
     for operations in [vec![], vec![Operation::Storage(probe())]] {
