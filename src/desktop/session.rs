@@ -184,11 +184,13 @@ pub struct DesktopState {
     pub workspace_busy: bool,
     pub folder_picker_busy: bool,
     pub security_confirmation: bool,
+    pub live_wallet_review: bool,
     pub pending_workspace: Option<PathBuf>,
     pub next_workspace: Option<PathBuf>,
     pub wallet_busy: bool,
     pub wallet_generation: u64,
     pub wallet_source: Option<String>,
+    live_wallet_keystore_generation: Option<u64>,
     pub pending_keystore_delete: Option<super::keystore::PendingDelete>,
     pub keystore_error: String,
     pub send_busy: bool,
@@ -384,11 +386,13 @@ impl DesktopState {
             workspace_busy: false,
             folder_picker_busy: false,
             security_confirmation: false,
+            live_wallet_review: false,
             pending_workspace: None,
             next_workspace: None,
             wallet_busy: false,
             wallet_generation: 0,
             wallet_source: None,
+            live_wallet_keystore_generation: None,
             pending_keystore_delete: None,
             keystore_error: String::new(),
             send_busy: false,
@@ -2089,8 +2093,35 @@ impl DesktopState {
             || self.project_opening
             || self.folder_picker_busy
             || self.security_confirmation
+            || self.live_wallet_review
             || self.pending_workspace.is_some()
             || self.pending_keystore_delete.is_some()
+    }
+
+    /// Mark only the accepted result of a local encrypted-keystore unlock.
+    pub(super) fn note_live_wallet_keystore_unlock(&mut self) {
+        self.live_wallet_keystore_generation = Some(self.wallet_generation);
+    }
+
+    pub(super) fn live_wallet_signer_address(&self) -> Option<&str> {
+        if !self.active || !self.workspace_ready || self.wallet_busy
+            || self.live_wallet_keystore_generation != Some(self.wallet_generation)
+            || self.saved_signer().is_some()
+        {
+            return None;
+        }
+        self.wallet_source.as_deref().filter(|source| !source.is_empty())?;
+        self.wallet_key.as_ref()?;
+        self.wallet_address.parse::<ethers::types::Address>().ok()?;
+        Some(&self.wallet_address)
+    }
+
+    pub(super) fn live_wallet_signer(&self) -> Option<ethers::signers::LocalWallet> {
+        use ethers::signers::Signer;
+
+        let address = self.live_wallet_signer_address()?.parse::<ethers::types::Address>().ok()?;
+        let signer: ethers::signers::LocalWallet = self.wallet_key.as_deref()?.parse().ok()?;
+        (signer.address() == address).then_some(signer)
     }
 
     pub fn can_start_wallet_operation(&self) -> bool {
@@ -2107,6 +2138,7 @@ impl DesktopState {
             && !self.project_opening
             && !self.folder_picker_busy
             && !self.security_confirmation
+            && !self.live_wallet_review
             && !self.wallet_busy
             && !self.deploy_busy
             && !self.send_busy

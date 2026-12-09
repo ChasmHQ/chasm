@@ -40,6 +40,36 @@ export struct InstanceRow { deployment: int, function: int, label: string, tag: 
 export struct TextRow { text: string }
 export struct ChainItem { title: string, detail: string, query: string }
 
+export global LiveWalletData {
+    in-out property <bool> use-custom-rpc: false;
+    in-out property <string> endpoint-alias;
+    in-out property <string> custom-rpc-url;
+    in-out property <string> recipient;
+    in-out property <string> amount-eth;
+    in-out property <string> expected-chain-id;
+    in-out property <string> expected-genesis;
+    in property <bool> can-review: false;
+    in property <bool> can-cancel: false;
+    in property <bool> busy: false;
+    in property <bool> review-pending: false;
+    in property <string> status;
+    in property <string> review-host;
+    in property <string> review-from;
+    in property <string> review-to;
+    in property <string> review-chain;
+    in property <string> review-genesis;
+    in property <string> review-nonce;
+    in property <string> review-amount;
+    in property <string> review-max-fee;
+}
+
+export global LiveWalletLogic {
+    callback draft-changed();
+    callback review(bool, string, string, string, string, string);
+    callback cancel-review();
+    callback sign-and-send();
+}
+
 export global AppData {
     in property <int> activity: 0;
     in property <float> sidebar-width: 250;
@@ -361,6 +391,54 @@ component WalletWorkspace inherits ScrollView {
         SelectableText { text: "Wallet"; color: Theme.text; font-size: 1rem; font-weight: 600; }
         SelectableText { text: AppData.wallet-address == "" ? "No account unlocked." : AppData.wallet-impersonated ? "Acting as \{AppData.wallet-address} (impersonated by the local node, no key)" : "Unlocked address: \{AppData.wallet-address}"; color: AppData.wallet-address == "" ? Theme.muted : AppData.wallet-impersonated ? Theme.warn : Theme.ok; font-size: 0.8125rem; wrap: word-wrap; }
         if AppData.chain-warning != "": SelectableText { text: AppData.chain-warning; color: Theme.warn; font-size: 0.8125rem; wrap: word-wrap; }
+        Rectangle { height: 1px; background: Theme.edge; }
+        SelectableText { text: "Live Wallet · native transfer"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
+        SelectableText { text: "Send native funds to an address on a public chain. Uses only a personally unlocked keystore, never an Anvil account or impersonation. This is a real transaction, not a workspace simulation."; color: Theme.warn; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 0.5rem;
+            DockTab {
+                label: "Environment variable";
+                selected: !LiveWalletData.use-custom-rpc;
+                enabled: !LiveWalletData.busy && !LiveWalletData.review-pending;
+                clicked => {
+                    if LiveWalletData.use-custom-rpc {
+                        LiveWalletData.use-custom-rpc = false;
+                        LiveWalletData.custom-rpc-url = "";
+                        LiveWalletLogic.draft-changed();
+                    }
+                }
+            }
+            DockTab {
+                label: "Custom RPC URL";
+                selected: LiveWalletData.use-custom-rpc;
+                enabled: !LiveWalletData.busy && !LiveWalletData.review-pending;
+                clicked => {
+                    if !LiveWalletData.use-custom-rpc {
+                        LiveWalletData.use-custom-rpc = true;
+                        LiveWalletLogic.draft-changed();
+                    }
+                }
+            }
+        }
+        if !LiveWalletData.use-custom-rpc: SelectableText { text: "RPC environment variable name"; color: Theme.muted; font-size: 0.75rem; }
+        if !LiveWalletData.use-custom-rpc: Field { label: "RPC environment variable name"; placeholder-text: "CHASM_REMOTE_RPC_…"; enabled: !LiveWalletData.busy && !LiveWalletData.review-pending; text <=> LiveWalletData.endpoint-alias; edited => { LiveWalletLogic.draft-changed(); } }
+        if LiveWalletData.use-custom-rpc: SelectableText { text: "Custom HTTPS RPC URL · not saved"; color: Theme.muted; font-size: 0.75rem; }
+        if LiveWalletData.use-custom-rpc: Field { label: "Custom HTTPS RPC URL"; placeholder-text: "https://…"; input-type: password; enabled: !LiveWalletData.busy && !LiveWalletData.review-pending; text <=> LiveWalletData.custom-rpc-url; edited => { LiveWalletLogic.draft-changed(); } }
+        SelectableText { text: "Expected chain ID (decimal)"; color: Theme.muted; font-size: 0.75rem; }
+        Field { label: "Expected chain ID"; placeholder-text: "11155111"; enabled: !LiveWalletData.busy && !LiveWalletData.review-pending; text <=> LiveWalletData.expected-chain-id; edited => { LiveWalletLogic.draft-changed(); } }
+        SelectableText { text: "Expected genesis hash"; color: Theme.muted; font-size: 0.75rem; }
+        Field { label: "Expected genesis hash"; placeholder-text: "0x… (from a source you trust)"; enabled: !LiveWalletData.busy && !LiveWalletData.review-pending; text <=> LiveWalletData.expected-genesis; edited => { LiveWalletLogic.draft-changed(); } }
+        SelectableText { text: "Recipient address"; color: Theme.muted; font-size: 0.75rem; }
+        Field { label: "Recipient address"; placeholder-text: "0x…"; enabled: !LiveWalletData.busy && !LiveWalletData.review-pending; text <=> LiveWalletData.recipient; edited => { LiveWalletLogic.draft-changed(); } }
+        SelectableText { text: "Amount (native units, 18 decimals)"; color: Theme.muted; font-size: 0.75rem; }
+        Field { label: "Amount in native units"; placeholder-text: "0.001"; enabled: !LiveWalletData.busy && !LiveWalletData.review-pending; text <=> LiveWalletData.amount-eth; edited => { LiveWalletLogic.draft-changed(); } }
+        HorizontalLayout { alignment: start;
+            IconButton { icon: @image-url("icons/wallet.svg"); label: "Review live transfer"; enabled: LiveWalletData.can-review && !LiveWalletData.busy && !LiveWalletData.review-pending; clicked => { LiveWalletLogic.review(LiveWalletData.use-custom-rpc, LiveWalletData.use-custom-rpc ? LiveWalletData.custom-rpc-url : LiveWalletData.endpoint-alias, LiveWalletData.expected-chain-id, LiveWalletData.expected-genesis, LiveWalletData.recipient, LiveWalletData.amount-eth); } }
+            if LiveWalletData.can-cancel && LiveWalletData.busy: IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel preparation"; clicked => { LiveWalletLogic.cancel-review(); } }
+        }
+        if LiveWalletData.status != "": SelectableText { text: LiveWalletData.status; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+        Rectangle { height: 1px; background: Theme.edge; }
         SelectableText { text: "Anvil development accounts"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
         SelectableText { text: "Public test accounts for the local Anvil node only."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
         HorizontalLayout {
@@ -909,7 +987,7 @@ export component MainWindow inherits Window {
 
     app-scope := FocusScope {
         visible: !root.panel-host;
-        enabled: !root.panel-host && !PanelData.blocked && AppData.workspace-ready && !AutomationData.visible && AutomationData.approval-id == "";
+        enabled: !root.panel-host && !PanelData.blocked && AppData.workspace-ready && !AutomationData.visible && AutomationData.approval-id == "" && !LiveWalletData.review-pending;
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
             if PanelData.blocked { return accept; }
@@ -1521,6 +1599,14 @@ export component MainWindow inherits Window {
         action-label: "Delete keystore";
         cancelled => { Logic.cancel-delete-keystore(); }
         confirmed => { Logic.confirm-delete-keystore(); }
+    }
+    if !root.panel-host && LiveWalletData.review-pending: Confirmation {
+        heading: "Review live native transfer";
+        detail: "Endpoint host: \{LiveWalletData.review-host}\nFrom: \{LiveWalletData.review-from}\nTo: \{LiveWalletData.review-to}\nChain ID: \{LiveWalletData.review-chain}\nGenesis: \{LiveWalletData.review-genesis}\nNonce: \{LiveWalletData.review-nonce}\nAmount: \{LiveWalletData.review-amount}\nMaximum fee: \{LiveWalletData.review-max-fee}";
+        warning: "Signing and broadcasting spends real funds. Check every field against your intent. This consent applies once to this exact prepared transfer; editing, switching workspaces or signers, or waiting too long requires a new review.";
+        action-label: "Sign & Send";
+        cancelled => { LiveWalletLogic.cancel-review(); }
+        confirmed => { LiveWalletLogic.sign-and-send(); }
     }
     if !root.panel-host && PaletteData.open: CommandPalette { }
     if PanelData.blocked && DebugData.can-cancel: IconButton {

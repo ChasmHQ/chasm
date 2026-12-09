@@ -2,5 +2,6 @@
 
 pub mod json;
 pub mod jsonl;
+pub mod owned_rpc;
 pub mod protocol;
 pub mod service;

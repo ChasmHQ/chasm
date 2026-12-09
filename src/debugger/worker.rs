@@ -511,6 +511,25 @@ impl Drop for SuspendedNative {
     }
 }
 
+const MAX_FORK_RPC_REPLY: usize = 8 * 1024 * 1024;
+const MAX_FORK_RPC_CALLS: u64 = 4096;
+
+pub(crate) trait ForkRpcReader: Send + Sync {
+    fn read<'a>(&'a self, method: &'a str, params: Value)
+        -> futures::future::BoxFuture<'a, Result<Value, ()>>;
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkRpcFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    request_id: String,
+    rpc_id: u64,
+    method: String,
+    params: Vec<Value>,
+}
+
 struct Driver {
     input: Box<dyn AsyncWrite + Unpin + Send>,
     output: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
@@ -732,8 +751,18 @@ impl Worker {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, GatewayError> {
+        self.request_with_fork_rpc(method, params, None).await
+    }
+
+    pub(super) async fn request_with_fork_rpc(
+        &self, method: &str, params: Value, rpc: Option<&dyn ForkRpcReader>,
+    ) -> Result<Value, GatewayError> {
+        if rpc.is_some() && !(cfg!(windows) && self.native) {
+            return Err(GatewayError::worker("The worker does not have a verified fork transport."));
+        }
         let mut driver = self.driver.lock().await;
-        driver.next_id += 1;
+        driver.next_id = driver.next_id.checked_add(1)
+            .ok_or_else(|| GatewayError::worker("Debugger request ids exhausted."))?;
         let id = driver.next_id.to_string();
         let mut request =
             serde_json::to_vec(&json!({"id": id, "method": method, "params": params}))
@@ -754,9 +783,7 @@ impl Worker {
             .flush()
             .await
             .map_err(|_| GatewayError::worker("Debugger service input closed."))?;
-        let response = bounded_line(&mut driver.output).await?;
-        let mut value: Value = serde_json::from_slice(&response)
-            .map_err(|_| GatewayError::worker("Debugger service returned invalid JSON."))?;
+        let mut value = driver.receive(&id, rpc).await?;
         if value.get("id").and_then(Value::as_str) != Some(&id) {
             return Err(GatewayError::worker(
                 "Debugger service response id mismatch.",
@@ -778,6 +805,64 @@ impl Worker {
             .get("result")
             .cloned()
             .ok_or_else(|| GatewayError::worker("Debugger service response has no result."))
+    }
+}
+
+impl Driver {
+    async fn receive(&mut self, id: &str, rpc: Option<&dyn ForkRpcReader>) -> Result<Value, GatewayError> {
+        let mut rpc_id = 0;
+        loop {
+            let line = bounded_line(&mut self.output).await?;
+            let value: Value = serde_json::from_slice(&line)
+                .map_err(|_| GatewayError::worker("Debugger service returned invalid JSON."))?;
+            match value.get("type") {
+                None => return Ok(value),
+                Some(kind) if kind.as_str() == Some("fork_rpc") => {}
+                Some(_) => return Err(GatewayError::worker("Unexpected debugger service frame type.")),
+            }
+            let reader = rpc.ok_or_else(|| GatewayError::worker("Unexpected debugger fork RPC request."))?;
+            rpc_id += 1;
+            if line.len() > MAX_REQUEST || rpc_id > MAX_FORK_RPC_CALLS {
+                return Err(GatewayError::worker("Debugger fork RPC exceeded its request limit."));
+            }
+            let frame: ForkRpcFrame = serde_json::from_slice(&line)
+                .map_err(|_| GatewayError::worker("Invalid debugger fork RPC frame."))?;
+            if frame.kind != "fork_rpc" || frame.request_id != id || frame.rpc_id != rpc_id {
+                return Err(GatewayError::worker("Debugger fork RPC frame does not match the active request."));
+            }
+            self.answer_fork_rpc(reader, frame).await?;
+        }
+    }
+
+    async fn answer_fork_rpc(&mut self, reader: &dyn ForkRpcReader, frame: ForkRpcFrame) -> Result<(), GatewayError> {
+        let budget = match frame.method.as_str() {
+            "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => Some(2),
+            "eth_chainId" | "eth_getBlockByNumber" | "eth_getBlockByHash" | "eth_getTransactionByHash"
+                | "eth_getTransactionReceipt" => Some(30),
+            _ => None,
+        };
+        let result = match budget {
+            Some(seconds) => tokio::time::timeout(std::time::Duration::from_secs(seconds),
+                reader.read(&frame.method, Value::Array(frame.params))).await.ok().and_then(Result::ok),
+            None => None,
+        };
+        let mut response = json!({"type": "fork_rpc_result", "request_id": frame.request_id, "rpc_id": frame.rpc_id});
+        let mut bytes = result.and_then(|value| {
+            response["result"] = value;
+            let bytes = serde_json::to_vec(&response).ok()?;
+            (bytes.len() < MAX_FORK_RPC_REPLY).then_some(bytes)
+        }).unwrap_or_else(|| {
+            let map = response.as_object_mut().unwrap();
+            map.remove("result");
+            map.insert("error".into(), json!("unavailable"));
+            serde_json::to_vec(&response).expect("fork RPC error frame is serializable")
+        });
+        bytes.push(b'\n');
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            self.input.write_all(&bytes).await?;
+            self.input.flush().await
+        }).await.map_err(|_| GatewayError::worker("Debugger fork RPC response timed out."))?
+            .map_err(|_| GatewayError::worker("Debugger service input closed."))
     }
 }
 
@@ -820,6 +905,110 @@ mod tests {
     use std::time::Duration;
     #[cfg(windows)]
     use std::{process::Stdio, sync::Arc};
+
+    fn fork_rpc_driver(stream: tokio::io::DuplexStream) -> super::Driver {
+        let (input, output) = tokio::io::split(stream);
+        super::Driver { input: Box::new(output), output: tokio::io::BufReader::new(Box::new(input)), next_id: 1 }
+    }
+
+    struct SyntheticForkRpc(std::sync::atomic::AtomicUsize);
+
+    impl super::ForkRpcReader for SyntheticForkRpc {
+        fn read<'a>(&'a self, method: &'a str, params: serde_json::Value)
+            -> futures::future::BoxFuture<'a, Result<serde_json::Value, ()>> {
+            Box::pin(async move {
+                assert_eq!(method, "eth_chainId");
+                assert_eq!(params, serde_json::json!([]));
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(serde_json::json!("0x1"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_rpc_bridge_routes_reads_and_denies_writes() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (host, peer) = tokio::io::duplex(1024);
+        let mut driver = fork_rpc_driver(host);
+        let mut peer = tokio::io::BufReader::new(peer);
+        let reader = SyntheticForkRpc(0.into());
+        let exchange = async {
+            for (rpc_id, method, field, expected) in [(1, "eth_chainId", "result", "0x1"), (2, "eth_sendTransaction", "error", "unavailable")] {
+                let request = serde_json::json!({"type": "fork_rpc", "request_id": "1", "rpc_id": rpc_id, "method": method, "params": []});
+                peer.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["type"], "fork_rpc_result");
+                assert_eq!(reply["request_id"], "1");
+                assert_eq!(reply["rpc_id"], rpc_id);
+                assert_eq!(reply[field], expected);
+            }
+            peer.write_all(b"{\"id\":\"1\",\"result\":{}}\n").await.unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(driver.receive("1", Some(&reader)), exchange)
+        }).await.unwrap();
+        assert_eq!(response.unwrap()["id"], "1");
+        assert_eq!(reader.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn fork_rpc_bridge_rejects_unsolicited_and_mismatched_frames() {
+        use tokio::io::AsyncWriteExt;
+        let reader = SyntheticForkRpc(0.into());
+        for (frame, enabled) in [
+            (r#"{"type":"fork_rpc","request_id":"1","rpc_id":1,"method":"eth_chainId","params":[]}"#, false),
+            (r#"{"type":"fork_rpc","request_id":"2","rpc_id":1,"method":"eth_chainId","params":[]}"#, true),
+            (r#"{"type":"fork_rpc","request_id":"1","rpc_id":1,"rpc_id":1,"method":"eth_chainId","params":[]}"#, true),
+            (r#"{"type":"fork_rpc","request_id":"1","rpc_id":2,"method":"eth_chainId","params":[]}"#, true),
+            (r#"{"type":"unknown","id":"1","result":{}}"#, true),
+        ] {
+            let (host, mut peer) = tokio::io::duplex(1024);
+            peer.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            let mut driver = fork_rpc_driver(host);
+            assert!(driver.receive("1", enabled.then_some(&reader as &dyn super::ForkRpcReader)).await.is_err());
+        }
+        assert_eq!(reader.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "set CHASM_TEST_NATIVE_WORKER to the absolute offline-built chasm-native-worker.exe"]
+    async fn native_worker_pipe_requests_fork_metadata_without_a_url() {
+        struct Denied(std::sync::atomic::AtomicUsize);
+        impl super::ForkRpcReader for Denied {
+            fn read<'a>(&'a self, method: &'a str, _params: serde_json::Value)
+                -> futures::future::BoxFuture<'a, Result<serde_json::Value, ()>> {
+                Box::pin(async move {
+                    if method == "eth_chainId" {
+                        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(())
+                })
+            }
+        }
+        let binary = std::path::PathBuf::from(std::env::var_os("CHASM_TEST_NATIVE_WORKER").expect("set CHASM_TEST_NATIVE_WORKER"));
+        assert!(binary.is_absolute() && binary.is_file());
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::Config::new(dir.path().to_path_buf(), None, None, None);
+        config.native_worker = Some(binary);
+        config.providers.clear();
+        config.service_dir = dir.path().to_path_buf();
+        let worker = super::Worker::spawn(&config, None, Arc::new(super::NativeOwners::default())).await.unwrap();
+        let reader = Denied(0.into());
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let hello = worker.hello().await?;
+            assert_eq!(hello.pointer("/capabilities/owned_replay_rpc").and_then(serde_json::Value::as_bool), Some(true));
+            worker.request_with_fork_rpc("start", serde_json::json!({
+                "mode": "replay", "tx_hash": format!("0x{}", "aa".repeat(32)), "rpc_capability": true,
+            }), Some(&reader)).await
+        }).await;
+        worker.killer.kill().await.unwrap();
+        let error = result.expect("native fork RPC request timed out").unwrap_err();
+        assert_eq!(error.code, "start_failed");
+        assert_eq!(reader.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     #[cfg(windows)]
     #[tokio::test]

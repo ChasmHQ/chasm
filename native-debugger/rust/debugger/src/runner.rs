@@ -261,7 +261,6 @@ fn debug(parsed: &Parsed, project: crate::artifact::Project, selected: Vec<crate
     }
     session.set_cheats(Box::new(crate::commands::live_seams::SessionCheats::default()));
     let mut driver = runner::tests_driver::TestsDriver::new(project, selected);
-    session.armed = true;
     if let Err(error) = driver.start(&mut session) {
         crate::rich::print(&format!("[bold red]{}[/bold red]", crate::commands::values::escape_markup(&error)));
         return 1;

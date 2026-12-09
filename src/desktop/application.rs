@@ -327,7 +327,8 @@ impl Command {
         match self {
             // A fresh switch discards the profile's saved state.
             Self::NetworkSwitch { mode, .. } => mode.as_deref() == Some("fresh"),
-            other => matches!(other, Self::OpenWorkspace { .. } | Self::RemoveDeployment { .. }),
+            Self::RunMacro { dry_run } => !*dry_run,
+            other => matches!(other, Self::OpenWorkspace { .. } | Self::RemoveDeployment { .. } | Self::Send {} | Self::Deploy {}),
         }
     }
 
@@ -1298,7 +1299,8 @@ pub fn query_schema() -> Value {
 fn catalog(state: &DesktopState) -> Value {
     let actions: Vec<Value> = command_schema()["properties"]["command"]["oneOf"].as_array().unwrap().iter().map(|schema| {
         let id = schema["properties"]["actionId"]["const"].as_str().unwrap();
-        let sensitive = ["workspace.open","deployments.remove"].contains(&id);
+        let macro_run = id == "macros.run";
+        let sensitive = macro_run || ["workspace.open","deployments.remove","contracts.send","contracts.deploy"].contains(&id);
         let scope = serde_json::from_value::<Command>(json!({"actionId":id,"params":{}})).map(|command| command.scope()).unwrap_or(match id.split('.').next() {
             Some("debugger") => "debug",
             Some("wallet" | "chain") => "act",
@@ -1307,8 +1309,8 @@ fn catalog(state: &DesktopState) -> Value {
         });
         let available = id!="workspace.open" && state.workspace_ready&&!state.transition_pending();
         json!({"actionId":id,"version":1,"scope":scope,"sensitive":sensitive,
-            "tiers":match scope {"debug"=>json!(["full"]),"act"=>json!(["partial (local approval)","full"]),_=>json!(["partial","full"])},
-            "confirmation":if sensitive{"local_once"}else if scope=="act"{"partial_tier_local_once"}else{"none"},
+            "tiers":match scope {"debug"=>json!(["full"]),_ if macro_run=>json!(["partial (local approval)","full (local approval for write runs)"]),_ if sensitive=>json!(["partial (local approval)","full (local approval)"]),"act"=>json!(["partial (local approval)","full"]),_=>json!(["partial","full"])},
+            "confirmation":if macro_run{"local_once_for_write"}else if sensitive{"local_once"}else if scope=="act"{"partial_tier_local_once"}else{"none"},
             "available":available,
             "reason":if id=="workspace.open"{"Local native folder picker only; remote filesystem paths are not accepted."}else if available{""}else{"Workspace unavailable or a local operation/confirmation is pending."},
             "inputSchema":schema,"outputSchema":{"type":"object"}})
@@ -1324,6 +1326,36 @@ fn catalog(state: &DesktopState) -> Value {
         "queries":QUERIES,"commandRequestSchema":command_schema(),"querySchema":query_schema(),
         "pagination":{"jobs":"bounded session history; running jobs are never pruned"},
         "workflow":"Read app.state for the context, send one command with a fresh requestId, then read app.state or the view query (contracts.view, contracts.deploy_form, macros.state, debugger.state) until busy flags clear."})
+}
+
+#[cfg(test)]
+mod approval_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn send_and_deploy_require_local_confirmation_even_at_full_tier() {
+        let actions = catalog(&DesktopState::welcome());
+        for command in [Command::Send {}, Command::Deploy {}] {
+            assert!(command.sensitive());
+            let action = actions["actions"].as_array().unwrap().iter()
+                .find(|action| action["actionId"].as_str() == Some(command.action_id())).unwrap();
+            assert_eq!(action["sensitive"].as_bool(), Some(true));
+            assert_eq!(action["confirmation"].as_str(), Some("local_once"));
+            assert!(action["tiers"].as_array().unwrap().iter()
+                .any(|tier| tier.as_str() == Some("full (local approval)")));
+        }
+        assert!(!Command::Compile {}.sensitive());
+    }
+
+    #[test]
+    fn macro_catalog_distinguishes_write_runs_from_dry_runs() {
+        assert!(Command::RunMacro { dry_run: false }.sensitive());
+        assert!(!Command::RunMacro { dry_run: true }.sensitive());
+        let catalog = catalog(&DesktopState::welcome());
+        let action = catalog["actions"].as_array().unwrap().iter()
+            .find(|action| action["actionId"] == "macros.run").unwrap();
+        assert_eq!(action["confirmation"], "local_once_for_write");
+    }
 }
 
 #[cfg(test)]

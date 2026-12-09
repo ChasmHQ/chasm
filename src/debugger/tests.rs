@@ -136,6 +136,111 @@ async fn decode(response: Response) -> Value {
 }
 
 #[tokio::test]
+async fn foundry_restart_fixture_requires_confirmed_teardown_and_preserves_launch_plan() {
+    let h = Harness::new(Duration::from_secs(5)).await;
+    std::fs::write(h._dir.path().join("Mock.t.sol"), "pragma solidity ^0.8.20;").unwrap();
+    std::fs::write(h._dir.path().join("foundry.toml"), "[profile.default]\n").unwrap();
+    let (status, accepted) = h.call("POST", "/sessions", json!({
+        "requestId":"fixture-foundry-start", "mode":"foundry", "target":"Mock.t.sol",
+        "match":"testFixture", "pauseAtEntry":false, "breakpoints":["*0x1"]
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id = accepted["id"].as_str().unwrap();
+    let mut first = h.idle(id).await;
+    assert_eq!(first["snapshot"]["capabilities"]["restart"], false);
+    let (status, _) = h.cmd(&first, "disabled-restart", "navigate", json!({"action":"restart"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    h.manager.foundry_restart_fixture.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The fixture opt-in is scoped to this manager; a new launch captures its own plan.
+    let (_, _) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
+    let (status, accepted) = h.call("POST", "/sessions", json!({
+        "requestId":"fixture-foundry-again", "mode":"foundry", "target":"Mock.t.sol",
+        "match":"testFixture", "pauseAtEntry":false, "breakpoints":["*0x1"]
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let id = accepted["id"].as_str().unwrap();
+    first = h.idle(id).await;
+    assert_eq!(first["snapshot"]["capabilities"]["restart"], true, "{first}");
+    let (status, _) = h.cmd(&first, "fixture-add", "breakpoint", json!({"action":"add", "location":"*0x2"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    first = h.idle(id).await;
+    assert_eq!(first["snapshot"]["capabilities"]["restart"], true, "{first}");
+    let (old_operation, old_worker) = {
+        let registry = h.manager.registry.lock().unwrap();
+        let session = registry.session.as_ref().unwrap();
+        (Operation::from(&session.envelope), session.worker.as_ref().unwrap().clone())
+    };
+    let (status, _) = h.cmd(&first, "fixture-restart", "navigate", json!({"action":"restart"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let next = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (_, envelope) = h.call("GET", &format!("/sessions/{id}"), json!({})).await;
+            if envelope["generation"] == json!(first["generation"].as_u64().unwrap() + 1)
+                && envelope["busy"] == false { break envelope; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(next["state"], "paused", "{next}");
+    assert_eq!(next["snapshot"]["capabilities"]["restart"], true, "{next}");
+    assert!(!Arc::ptr_eq(&old_worker, h.manager.registry.lock().unwrap().session.as_ref().unwrap().worker.as_ref().unwrap()));
+    assert_eq!(next["snapshot"]["params"]["pause_at_entry"], false);
+    assert_eq!(next["snapshot"]["params"]["match"], "testFixture");
+    assert_eq!(next["snapshot"]["params"]["breakpoints"], json!(["*0x1", "*0x2"]));
+    assert!(!complete(&h.manager, &old_operation, "navigate", Ok(json!({"status":"paused"})), false, false, None));
+    let (status, _) = h.cmd(&first, "fixture-stale", "navigate", json!({"action":"restart"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = h.cmd(&next, "fixture-delete", "breakpoint", json!({"action":"delete", "id":1})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let after_delete = h.idle(id).await;
+    assert_eq!(after_delete["snapshot"]["capabilities"]["restart"], true);
+    let (status, _) = h.cmd(&after_delete, "fixture-restart-after-delete", "navigate", json!({"action":"restart"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let settled = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (_, envelope) = h.call("GET", &format!("/sessions/{id}"), json!({})).await;
+            if envelope["generation"] == json!(next["generation"].as_u64().unwrap() + 1)
+                && envelope["busy"] == false { break envelope; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(settled["state"], "paused", "{settled}");
+    assert_eq!(settled["snapshot"]["params"]["breakpoints"], json!(["*0x2"]));
+    assert_eq!(h.records().iter().filter(|row| row["method"] == "start").count(), 4);
+    assert!(!h.records().iter().any(|row| row["method"] == "navigate" && row["params"]["action"] == "restart"));
+    h.manager.shutdown().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn foundry_restart_unconfirmed_kill_never_rearms() {
+    let h = Harness::new(Duration::from_secs(5)).await;
+    std::fs::write(h._dir.path().join("Mock.t.sol"), "pragma solidity ^0.8.20;").unwrap();
+    std::fs::write(h._dir.path().join("foundry.toml"), "[profile.default]\n").unwrap();
+    h.manager.foundry_restart_fixture.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, start) = h.call("POST", "/sessions", json!({
+        "requestId":"unconfirmed-foundry", "mode":"foundry", "target":"Mock.t.sol"
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = start["id"].as_str().unwrap();
+    let current = h.idle(id).await;
+    assert_eq!(current["snapshot"]["capabilities"]["restart"], true);
+    h.manager.native_owners.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _) = h.cmd(&current, "unconfirmed-restart", "navigate", json!({"action":"restart"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let failed = h.idle(id).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["generation"], current["generation"]);
+    assert_eq!(h.manager.registry.lock().unwrap().session.as_ref().unwrap().teardown.as_ref().unwrap().status, TeardownStatus::Unconfirmed);
+    assert_eq!(h.records().iter().filter(|row| row["method"] == "start").count(), 1);
+    let (status, _) = h.cmd(&failed, "retry-restart", "navigate", json!({"action":"restart"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    h.manager.native_owners.1.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
+    assert_eq!(cancelled["state"], "cancelled");
+    h.manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn bootstrap_and_security_boundaries() {
     let h = Harness::new(Duration::from_secs(5)).await;
     for (host, origin, fetch) in [
@@ -798,15 +903,22 @@ async fn real_offline_gateway_roundtrip(use_native: bool) {
 /// Exercises the actual native worker and trusted, read-only Foundry launch through the
 /// same gateway and desktop session envelope as the GUI. No fixed port or network is used.
 #[tokio::test]
-#[ignore = "requires the locally built native debugger worker and pinned solc"]
+#[ignore = "set CHASM_TEST_NATIVE_WORKER to an offline-built worker; requires local solc 0.8.28"]
 async fn real_rust_foundry_gateway_roundtrip() {
     let workspace = tempfile::tempdir().unwrap();
-    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("debugger/tests/foundry_project");
+    let project = workspace.path().join("project");
+    std::fs::create_dir_all(project.join("test")).unwrap();
+    std::fs::write(project.join("foundry.toml"), "[profile.default]\nsolc = \"0.8.28\"\nevm_version = \"cancun\"\n").unwrap();
+    let test_file = project.join("test/Fixture.t.sol");
+    let source = "pragma solidity 0.8.28;\ncontract Fixture {\nuint value;\nfunction setUp() public { value = 7; }\nfunction testInert() public { require(value == 7); value += 1; }\n}\n";
+    std::fs::write(&test_file, source).unwrap();
     let mut config = Config::new(project, None, None, None);
     config.providers.clear();
     config.python = workspace.path().join("missing-python");
     config.worker_path = Some(workspace.path().to_path_buf());
-    assert_eq!(config.native_worker.as_ref(), Some(&crate::native_payload::worker().unwrap()));
+    let binary = PathBuf::from(std::env::var_os("CHASM_TEST_NATIVE_WORKER").expect("set CHASM_TEST_NATIVE_WORKER"));
+    assert!(binary.is_absolute() && binary.is_file());
+    config.native_worker = Some(binary);
     let manager = Manager::new(config).await;
     assert!(manager.availability().is_none(), "native worker unavailable: {:?}", manager.availability());
     let app = Router::new().nest("/api/debugger", router(manager.clone()));
@@ -820,7 +932,8 @@ async fn real_rust_foundry_gateway_roundtrip() {
     let csrf = capabilities["csrfToken"].as_str().unwrap().to_string();
     let h = Harness { manager, app, cookie, csrf, _dir: workspace, script: PathBuf::new() };
     let (status, accepted) = h.call("POST", "/sessions", json!({
-        "requestId":"native-foundry-start", "mode":"foundry", "target":"test/Token.t.sol", "match":"testMintAsOwner"
+        "requestId":"native-foundry-start", "mode":"foundry", "target":"test/Fixture.t.sol",
+        "match":"testInert", "breakpoints":["*0x0"]
     })).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let id = accepted["id"].as_str().unwrap();
@@ -833,16 +946,52 @@ async fn real_rust_foundry_gateway_roundtrip() {
     desktop.accept(&launch, &current).unwrap();
     for (request, method, params) in [
         ("foundry-snapshot", "snapshot", json!({})),
-        ("foundry-step", "navigate", json!({"action":"step_line"})),
-        ("foundry-next", "navigate", json!({"action":"next_line"})),
+        ("foundry-step", "navigate", json!({"action":"step_opcode"})),
     ] {
-        let ticket = desktop.begin_command(method, params.get("action").and_then(Value::as_str)).unwrap();
+        let ticket = desktop.begin_command(method, params.get("action").and_then(Value::as_str))
+            .unwrap_or_else(|| panic!("{request} rejected after {current}"));
         let (status, pending) = h.cmd(&current, request, method, params).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{request}: {pending}");
         desktop.accept(&ticket, &pending).unwrap();
         current = h.idle(id).await;
         assert!(current["error"].is_null(), "{request}: {current}");
         desktop.accept(&ticket, &current).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(current["snapshot"]["capabilities"]["restart"], true, "{current}");
+        let prior = h.manager.registry.lock().unwrap().session.as_ref().unwrap().worker.as_ref().unwrap().clone();
+        let generation = current["generation"].as_u64().unwrap();
+        let (status, _) = h.cmd(&current, "native-foundry-restart", "navigate", json!({"action":"restart"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        current = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let (_, envelope) = h.call("GET", &format!("/sessions/{id}"), json!({})).await;
+                if envelope["generation"] == json!(generation + 1) && envelope["busy"] == false {
+                    break envelope;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(current["state"], "paused", "{current}");
+        assert_eq!(current["snapshot"]["capabilities"]["restart"], true, "{current}");
+        let breakpoints = current["snapshot"]["breakpoints"]["breakpoints"].as_array().unwrap();
+        assert_eq!(breakpoints.len(), 2);
+        assert!(breakpoints.iter().any(|row| row["description"].as_str().is_some_and(|text| text.contains("*0x0"))));
+        assert_eq!(current["snapshot"]["panes"]["storage"]["items"][0]["value"], "7");
+        assert!(!Arc::ptr_eq(&prior, h.manager.registry.lock().unwrap().session.as_ref().unwrap().worker.as_ref().unwrap()));
+        let stale = h.cmd(&json!({"id":id, "generation":generation, "revision":0}), "native-foundry-stale", "navigate", json!({"action":"restart"})).await;
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+
+        std::fs::write(&test_file, source.replace("value += 1", "value += 2")).unwrap();
+        let (status, _) = h.cmd(&current, "native-foundry-changed-build", "navigate", json!({"action":"restart"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let rejected = h.idle(id).await;
+        assert_eq!(rejected["generation"], generation + 2);
+        assert_eq!(rejected["state"], "failed", "{rejected}");
+        assert!(rejected["snapshot"].is_null(), "{rejected}");
+        assert!(rejected["error"]["message"].as_str().is_some_and(|message|
+            message.contains("refused before deploy or setUp")), "{rejected}");
     }
     let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
     assert_eq!(cancelled["state"], "cancelled");
@@ -872,9 +1021,30 @@ async fn real_rust_fork_and_replay_gateway_roundtrip() {
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let python = root.join("debugger").join(config::WORKER_PYTHON);
-    let mut child = Fixture(Command::new(python)
-        .args(["-I", "-u"]).arg(root.join("tests/synthetic_fork_rpc.py"))
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+    let script = root.join("tests/synthetic_fork_rpc.py");
+    #[cfg(windows)]
+    let mut command = {
+        // The venv redirector is not the process that owns the fixture socket.
+        let interpreter = tokio::time::timeout(Duration::from_secs(10), tokio::process::Command::new(&python)
+            .args(["-I", "-S", "-c", "import sys; print(sys._base_executable)"])
+            .kill_on_drop(true).output()).await.unwrap().unwrap();
+        assert!(interpreter.status.success());
+        let executable = PathBuf::from(String::from_utf8(interpreter.stdout).unwrap().trim());
+        assert!(executable.is_absolute() && executable.is_file());
+        let site_packages = python.parent().unwrap().parent().unwrap().join("Lib/site-packages");
+        assert!(site_packages.is_dir());
+        let mut command = Command::new(executable);
+        command.args(["-I", "-B", "-S", "-u", "-c", "import runpy, site, sys; site.addsitedir(sys.argv[2]); runpy.run_path(sys.argv[1], run_name='__main__')"])
+            .arg(&script).arg(site_packages);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new(python);
+        command.args(["-I", "-u"]).arg(&script);
+        command
+    };
+    let mut child = Fixture(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().expect("start the local synthetic RPC fixture"));
     let stdout = child.0.stdout.take().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
@@ -935,6 +1105,20 @@ async fn real_rust_fork_and_replay_gateway_roundtrip() {
         assert!(stepped["error"].is_null(), "{request_id}: {stepped}");
         let (_, cancelled) = h.call("DELETE", &format!("/sessions/{id}"), json!({})).await;
         assert_eq!(cancelled["state"], "cancelled", "{request_id}: {cancelled}");
+    }
+
+    #[cfg(windows)]
+    {
+        // The callback routes through the PID-verified TCP receiver of this fixture.
+        // It does not use the endpoint variable from the separate gateway test above.
+        let owned = crate::desktop::owned_replay_fixture_reader(&child.0, port).unwrap();
+        let worker = Worker::spawn(&h.manager.config, None, Arc::clone(&h.manager.native_owners)).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(15), worker.request_with_fork_rpc("start", json!({
+            "mode": "replay", "tx_hash": format!("0x{}", "02".repeat(32)), "rpc_capability": true,
+        }), Some(&owned))).await;
+        worker.killer.kill().await.unwrap();
+        let snapshot = result.expect("owned replay timed out").expect("owned replay failed");
+        assert_eq!(snapshot_state(&snapshot), "paused");
     }
 
     std::env::set_var(&variable, format!("{endpoint}/fail-slot"));

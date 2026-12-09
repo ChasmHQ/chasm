@@ -5,9 +5,20 @@ node_modules/
 dist/
 .DS_Store
 *.chasm/
+.env
+.env.*
+!.env.example
 .hermes/
-.mypy_cache/
 .zcode/
 *.rs.tmp.*
 contracts/chasm-macro-evidence.json
+
+# Local Python environments and generated files (not bundled source or fixtures).
+.venv/
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/debugger/build/
+/debugger/**/*.egg-info/

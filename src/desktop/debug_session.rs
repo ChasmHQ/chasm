@@ -110,6 +110,7 @@ pub struct Ticket {
     epoch: u64,
     operation: u64,
     id: Option<String>,
+    restart_generation: Option<u64>,
 }
 impl Ticket {
     pub fn is_launch(&self) -> bool {
@@ -206,6 +207,7 @@ impl DebugSession {
             epoch: self.epoch,
             operation: self.operation,
             id: None,
+            restart_generation: None,
         })
     }
     pub fn begin_command(&mut self, method: &str, action: Option<&str>) -> Option<Ticket> {
@@ -221,13 +223,18 @@ impl DebugSession {
         self.pending = true;
         self.operation = self.operation.wrapping_add(1);
         self.notice.clear();
-        Some(self.ticket())
+        let mut ticket = self.ticket();
+        if method == "navigate" && action == Some("restart") {
+            ticket.restart_generation = self.envelope.as_ref().map(|value| value.generation);
+        }
+        Some(ticket)
     }
     pub fn ticket(&self) -> Ticket {
         Ticket {
             epoch: self.epoch,
             operation: self.operation,
             id: self.envelope.as_ref().map(|value| value.id.clone()),
+            restart_generation: None,
         }
     }
     pub fn accepts(&self, ticket: &Ticket) -> bool {
@@ -286,6 +293,12 @@ impl DebugSession {
                 || (incoming.generation == current.generation
                     && (incoming.sequence < current.sequence
                         || incoming.revision < current.revision))
+            {
+                return Ok(Acceptance::Ignored);
+            }
+            if incoming.generation > current.generation
+                && (ticket.restart_generation != Some(current.generation)
+                    || current.generation.checked_add(1) != Some(incoming.generation))
             {
                 return Ok(Acceptance::Ignored);
             }
@@ -752,6 +765,24 @@ mod tests {
         assert_eq!(session.snapshot.as_ref().unwrap().status["pc"], 84);
         assert!(session.result.is_none());
         assert!(session.can_command());
+    }
+
+    #[test]
+    fn only_restart_ticket_accepts_exact_next_generation() {
+        let mut session = DebugSession::default();
+        let start = session.begin_start().unwrap();
+        session.accept(&start, &envelope("a", 1, "paused")).unwrap();
+        let ordinary = session.begin_command("navigate", Some("step_opcode")).unwrap();
+        let mut next = envelope("a", 2, "paused");
+        next["generation"] = json!(2);
+        assert_eq!(session.accept(&ordinary, &next).unwrap(), Acceptance::Ignored);
+        let old = envelope("a", 2, "paused");
+        session.accept(&ordinary, &old).unwrap();
+        let restart = session.begin_command("navigate", Some("restart")).unwrap();
+        next["generation"] = json!(3);
+        assert_eq!(session.accept(&restart, &next).unwrap(), Acceptance::Ignored);
+        next["generation"] = json!(2);
+        assert_eq!(session.accept(&restart, &next).unwrap(), Acceptance::Accepted);
     }
 
     #[test]

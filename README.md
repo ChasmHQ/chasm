@@ -80,6 +80,47 @@ Chasm is a desktop workbench for Solidity development. Compile a project, deploy
   - Test RPC, Sourcify lookup and replay block lookup retry HTTP 429/503 with bounded backoff. This does not cover every RPC read or retry a transaction submission.
   - **Test RPC** checks the URL first (chain, head, fork block, archive state) and shows only its host.
 
+### Inspect an event-provided RPC
+
+For an authorized practice or CTF chain, set an environment variable whose name starts with
+`CHASM_REMOTE_RPC_` **for the Chasm process**. Keep the URL out of the workspace and shared
+scripts. Prefer HTTPS when the organizer supports it. Open **Panels → Show Investigation**
+and find **Remote RPC**. Enter only the variable name and the expected decimal chain ID
+from the organizer. Inspect
+`latest` or a block number; account inspection also requires a public 20-byte address.
+The reply shows the host and pinned chain/block identity, not the URL. This view does not
+save the result as a capture, change the workspace node, or send transactions. An endpoint that
+cannot provide the genesis header is rejected rather than treated as a local Anvil node.
+
+**Fork locally** is separate: it uses upstream state but executes against the workspace's own
+Anvil. The Contract Send and Deploy actions still target only that node. A fork whose execution
+chain ID is replayable still blocks personal keystores.
+
+### Live Wallet preview
+
+**Wallet → Live Wallet** is a separate, manual flow for transferring a native asset to an
+ordinary address on an external EVM network (for example, Sepolia). It does not change the
+workspace node or the read-only Investigation view. It does not support contract calls,
+contract deployment, arbitrary data signing, dev signers, impersonation, or automation.
+
+1. Unlock your own encrypted keystore in Wallet on your machine. Never enter a key in a
+   command-line argument, RPC field, report, or control API.
+2. Choose **Environment variable** and enter a `CHASM_REMOTE_RPC_…` alias, or choose
+   **Custom RPC URL** and paste the endpoint in the masked input. Chasm clears that input
+   when preparation begins and does not save the URL. Both choices require HTTPS with a DNS
+   hostname on the standard port, without URL userinfo, query or fragment. Enter the expected
+   decimal chain ID and genesis hash from a trusted source independent of the RPC. The node
+   cannot choose these for you.
+3. Enter the recipient and amount, then choose **Review live transfer**. Confirm the host,
+   chain, addresses, amount, nonce and maximum cost. **Sign & Send** signs and attempts to
+   broadcast exactly one transfer; cancel or re-review if anything differs from your intent.
+
+A submitted hash is not a mined receipt. If the RPC outcome is **unconfirmed**, check the
+public hash on that network before preparing another transaction. Chasm does not retry or
+export the signed transaction. Use a trusted RPC: chain identity checks do not validate
+all data reported by a node. Network access and approval tests use local fixtures, not live
+transfers.
+
 ### Project
 - **Compiler.** Auto can use different solc versions for independent source groups; dependent imports still need compatible pragmas. Debugger build-info uses the resolved build settings and compiler lock. The offline worker accepts one compilation unit: if the workspace produces several solc versions, use a compatible lock or supply a single build-info file. Matching bytecode can yield source lines even when locals are unavailable.
 - **Libraries.**
@@ -160,7 +201,7 @@ PowerShell 5.1 can alter empty arguments or embedded quotes when starting anothe
 preserve only the arguments it actually receives. Neither the staging command nor this
 example installs an app or changes PATH.
 
-On Windows, add the **absolute path** of this checkout's `target\release` folder to PATH once, then open a new terminal. If it is already on PATH, leave PATH unchanged. To update that installation, close the running app and run `cargo build --release -j 6` in the checkout. A plain `cargo build` updates `target\debug`, not the executable on PATH.
+If you run the checkout's Windows release build from PATH, put the **absolute path** of `target\release` on PATH and open a new terminal. Close the running app before updating it, then rebuild both the desktop and the native debugger payload with `--release` from the same revision. Rebuilding only the desktop can leave an older worker that does not speak its Windows pipe protocol. A debug build updates `target\debug`, not the release executable on PATH.
 
 Verify in PowerShell before opening a project:
 
@@ -229,6 +270,15 @@ Windows installs under `%LOCALAPPDATA%\Chasm` (`-NoPath` leaves PATH unchanged);
 defaults to `~/.local` and accepts `--prefix /absolute/path`. Use `-DryRun` or
 `--dry-run` to preview. The no-argument download scripts still fetch the older published
 release. Development builds need no installation or PATH modification.
+
+For a Windows preview, test the assembled package in a fresh Windows environment as well
+as in staging. Include the desktop and matching native debugger binaries, documentation,
+and the bundled offline fixtures. Do not archive the checkout: leave out `target/`
+intermediates, `.venv/`, Python caches, `.chasm/` workspace state, and `.env` files.
+The local Cargo limiter and review logs live outside the repository and are not part of
+the installer. Keep a currently used staging target and its generated test fixtures until
+you have finished verification. Native UI Automation and Narrator require a dedicated
+interactive test session; a staging build does not verify either.
 
 There is no Node.js step: the UI is compiled from `ui-slint/`. A debug build
 of the large generated UI needs several GB of memory; see

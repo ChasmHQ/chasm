@@ -29,6 +29,21 @@ fn fixture() -> (tempfile::TempDir, FoundryPreflight) {
     (temp, review)
 }
 
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires TEST_CHASM_LAUNCHER_EXE, CHASM_FORGE_EXE and local solc 0.8.28"]
+async fn contained_forge_build_compiles_inert_workspace() {
+    assert!(std::env::var_os("TEST_CHASM_LAUNCHER_EXE").is_some());
+    assert!(std::env::var_os("CHASM_FORGE_EXE").is_some());
+    let (project, _) = fixture();
+    let config = BLACK_TITHE.replace("optimizer_runs = \"200\"", "optimizer_runs = 200");
+    fs::write(project.path().join("foundry.toml"), config).unwrap();
+    let review = preflight(project.path()).unwrap();
+    let report = build(&review, true, CancellationToken::new()).await.unwrap();
+    assert!(report.settings_verified && report.sources_verified, "{:?}", report.warnings);
+    assert!(report.artifacts.iter().any(|item| item.contract == "Tithe"));
+}
+
 fn build_info(review: &FoundryPreflight) -> Value {
     let contents = "pragma solidity 0.8.28; contract Tithe {}\n";
     assert_eq!(review.source_manifest[0].keccak256, hash(contents));
@@ -569,14 +584,65 @@ async fn trust_gate_does_not_need_a_valid_workspace_or_compiler() {
 }
 
 #[cfg(windows)]
+fn suspended_synthetic_job(program: &Path, args: &str) -> (PendingCleanup, std::os::windows::io::OwnedHandle) {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::System::Threading::{CreateProcessW, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW};
+    let job = WindowsJob::new().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
+    let exe: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut command: Vec<u16> = format!("\"{}\" {args}", program.display()).encode_utf16().chain(Some(0)).collect();
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let created = unsafe { CreateProcessW(exe.as_ptr(), command.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED, std::ptr::null(), std::ptr::null(), &startup, &mut info) };
+    assert_ne!(created, 0, "{}", io::Error::last_os_error());
+    let thread = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(info.hThread) };
+    let mut owner = PendingCleanup::native(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess) }, job, temp);
+    owner.assign_native().unwrap();
+    assert_eq!(owner.job.as_ref().unwrap().active_processes().unwrap(), 1);
+    (owner, thread)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn suspended_synthetic_job_never_resumes_before_assignment_and_cleans_up() {
+    let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let (mut owner, thread) = suspended_synthetic_job(&root.join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+        "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"");
+    assert!(owner.never_resumed);
+    drop(thread);
+    owner.verify_completion().await.unwrap();
+    assert_eq!(owner.job.as_ref().unwrap().active_processes().unwrap(), 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn resumed_synthetic_job_contains_child_processes_until_cleanup() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::ResumeThread;
+    let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let (mut owner, thread) = suspended_synthetic_job(&root.join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+        "-NoProfile -NonInteractive -Command \"Start-Process -FilePath ($env:SystemRoot + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe') -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'\"");
+    assert_ne!(unsafe { ResumeThread(thread.as_raw_handle()) }, u32::MAX);
+    owner.mark_resumed();
+    drop(thread);
+    assert_eq!(owner.native_exit_code(Duration::from_secs(10)).await.unwrap(), 0);
+    assert!(owner.job.as_ref().unwrap().active_processes().unwrap() > 0);
+    owner.verify_completion().await.unwrap();
+    assert_eq!(owner.job.as_ref().unwrap().active_processes().unwrap(), 0);
+}
+
+#[cfg(windows)]
 #[tokio::test]
 async fn windows_job_kills_child_when_job_is_dropped() {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let job = WindowsJob::new().unwrap();
-    let mut command = Command::new("ping.exe");
+    let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let mut command = Command::new(system_root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     command
-        .args(["-n", "60", "127.0.0.1"])
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -598,9 +664,10 @@ async fn windows_job_terminate_kills_and_reaps_child() {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let job = WindowsJob::new().unwrap();
-    let mut command = Command::new("ping.exe");
+    let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let mut command = Command::new(system_root.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     command
-        .args(["-n", "60", "127.0.0.1"])
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

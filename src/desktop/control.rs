@@ -28,7 +28,8 @@ pub enum Tier {
     /// Also drive the UI; every chain, compile or macro action waits for a
     /// local approval. No debugger commands.
     Partial,
-    /// Everything above without per-action approval, plus debugger commands.
+    /// Everything above without per-action approval except sensitive commands,
+    /// plus debugger commands.
     Full,
 }
 
@@ -350,10 +351,9 @@ impl Hub {
             return Err(AppError::new("local_only", "Open Project uses the local native folder picker. Remote filesystem paths are not accepted until protected directory identity is available."));
         }
         application::validate(state, &request.command)?;
-        // Full clients act directly; Partial clients wait for a local approval
-        // for anything that changes chain state, the build or a macro run.
-        let needs_approval = request.command.sensitive()
-            || (request.command.scope() != "ui" && self.tier(principal) != Some(Tier::Full));
+        // A Full client still needs local approval for sensitive commands.
+        // Partial clients also need it for chain, build and macro actions.
+        let needs_approval = needs_local_approval(&request.command, self.tier(principal));
         let result = if needs_approval {
             let mut inner = self.state.lock().unwrap();
             if inner.approvals.len() >= MAX_APPROVALS {
@@ -567,6 +567,10 @@ impl Hub {
     }
 }
 
+fn needs_local_approval(command: &application::Command, tier: Option<Tier>) -> bool {
+    command.sensitive() || (command.scope() != "ui" && tier != Some(Tier::Full))
+}
+
 pub fn bounded(value: Value) -> Result<Value, AppError> {
     if serde_json::to_vec(&value).map_or(true, |bytes| bytes.len() > MAX_RESPONSE) {
         Err(AppError::new(
@@ -630,6 +634,22 @@ fn expire_all(state: &mut State, reason: &str) {
     let ids: Vec<_> = state.approvals.iter().map(|item| item.id.clone()).collect();
     for id in ids {
         finish_approval(state, &id, reason);
+    }
+}
+
+#[cfg(test)]
+mod approval_policy_tests {
+    use super::*;
+
+    #[test]
+    fn full_tier_still_requires_local_approval_for_send_and_deploy() {
+        for command in [application::Command::Send {}, application::Command::Deploy {}] {
+            assert!(needs_local_approval(&command, Some(Tier::Full)));
+            assert!(needs_local_approval(&command, Some(Tier::Partial)));
+            assert!(needs_local_approval(&command, None));
+        }
+        assert!(!needs_local_approval(&application::Command::Compile {}, Some(Tier::Full)));
+        assert!(needs_local_approval(&application::Command::Compile {}, Some(Tier::Partial)));
     }
 }
 

@@ -27,10 +27,10 @@ const MANIFEST_FILES_LIMIT: usize = 10_000;
 const WALK_ENTRIES_LIMIT: usize = 40_000;
 const PATH_BYTES_LIMIT: usize = 4096;
 const BUILD_INFO_LIMIT: usize = 8 * 1024 * 1024;
-const OUTPUT_LIMIT: usize = 1024 * 1024;
-const BUILD_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const OUTPUT_LIMIT: usize = 1024 * 1024;
+pub(super) const BUILD_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(windows)]
-const TRUST_WARNING: &str = "A trusted build runs the local forge and solc programs with your user permissions. Offline mode prevents Foundry from downloading a missing compiler; it is not a sandbox and cannot stop a malicious executable or concurrent workspace changes. Windows job containment begins immediately after process launch; a process created before assignment or intentionally escaping the job may survive.";
+const TRUST_WARNING: &str = "A trusted build runs the local forge and solc programs with your user permissions. Offline mode prevents Foundry from downloading a missing compiler; it is not a sandbox and cannot stop a malicious executable or concurrent workspace changes. On Windows, the Forge launcher is assigned to a process job while suspended, before it can start Forge; the job does not restrict filesystem or network access.";
 #[cfg(not(windows))]
 const TRUST_WARNING: &str = "A trusted build runs the local forge and solc programs with your user permissions. Offline mode prevents Foundry from downloading a missing compiler; it is not a sandbox and cannot stop a malicious executable or concurrent workspace changes. Cancellation terminates Forge itself but does not contain or terminate its child processes on this platform.";
 
@@ -232,7 +232,7 @@ fn is_link_or_reparse(metadata: &Metadata) -> bool {
     }
 }
 
-fn no_links(path: &Path) -> Result<(), String> {
+pub(super) fn no_links(path: &Path) -> Result<(), String> {
     let mut part = PathBuf::new();
     for component in path.components() {
         part.push(component.as_os_str());
@@ -980,14 +980,14 @@ pub fn preflight(workspace: &Path) -> Result<FoundryPreflight, String> {
 }
 
 #[derive(Debug)]
-struct BuildCommand {
+pub(super) struct BuildCommand {
     program: OsString,
     args: Vec<OsString>,
     cwd: PathBuf,
     solc: PathBuf,
 }
 
-fn command_plan(review: &FoundryPreflight, temp: &Path, solc: &Path) -> BuildCommand {
+pub(super) fn command_plan(review: &FoundryPreflight, temp: &Path, solc: &Path) -> BuildCommand {
     let mut args = Vec::new();
     let out = temp.join("out");
     let cache = temp.join("cache");
@@ -1030,7 +1030,7 @@ fn command_plan(review: &FoundryPreflight, temp: &Path, solc: &Path) -> BuildCom
     }
 }
 
-fn local_solc(version: &str) -> Result<PathBuf, String> {
+pub(super) fn local_solc(version: &str) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -1091,8 +1091,17 @@ fn local_solc_in_cache(cache: &Path, version: &str) -> Result<PathBuf, String> {
     ))
 }
 
-fn into_command(plan: &BuildCommand) -> Command {
-    let mut command = Command::new(&plan.program);
+pub(super) fn into_command(plan: &BuildCommand) -> Command {
+    command_with_program(plan, &plan.program)
+}
+
+#[cfg(windows)]
+pub(super) fn into_contained_command(plan: &BuildCommand, forge: &Path) -> Command {
+    command_with_program(plan, forge.as_os_str())
+}
+
+fn command_with_program(plan: &BuildCommand, program: &OsStr) -> Command {
+    let mut command = Command::new(program);
     command
         .args(&plan.args)
         .current_dir(&plan.cwd)
@@ -1113,7 +1122,7 @@ fn into_command(plan: &BuildCommand) -> Command {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ProcessError {
+pub(super) enum ProcessError {
     Cancelled,
     Timeout,
     TooLarge,
@@ -1149,11 +1158,11 @@ async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(
 }
 
 #[cfg(windows)]
-struct WindowsJob(std::os::windows::io::OwnedHandle);
+pub(super) struct WindowsJob(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 impl WindowsJob {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle};
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -1181,23 +1190,31 @@ impl WindowsJob {
         Ok(Self(handle))
     }
 
+    #[cfg(test)]
     fn assign(&self, child: &tokio::process::Child) -> io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-
         let process = child.raw_handle().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "Forge exited before job assignment",
-            )
+            io::Error::new(io::ErrorKind::NotFound, "Forge exited before job assignment")
         })?;
+        self.assign_process(process)
+    }
+
+    pub(super) fn assign_process(&self, process: std::os::windows::io::RawHandle) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, IsProcessInJob};
         if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) } == 0 {
             return Err(io::Error::last_os_error());
+        }
+        let mut assigned = 0;
+        if unsafe { IsProcessInJob(process, self.0.as_raw_handle(), &mut assigned) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if assigned == 0 {
+            return Err(io::Error::other("Forge launcher job assignment could not be verified"));
         }
         Ok(())
     }
 
-    fn terminate(&self) -> io::Result<()> {
+    pub(super) fn terminate(&self) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 
@@ -1207,7 +1224,7 @@ impl WindowsJob {
         Ok(())
     }
 
-    fn active_processes(&self) -> io::Result<u32> {
+    pub(super) fn active_processes(&self) -> io::Result<u32> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::{
             JobObjectBasicAccountingInformation, QueryInformationJobObject,
@@ -1270,6 +1287,10 @@ fn contained_cleanup_confirmed(child_exited: bool, job_empty: bool, uncontained:
 pub(crate) struct PendingCleanup {
     child: Option<tokio::process::Child>,
     #[cfg(windows)]
+    native_process: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(windows)]
+    never_resumed: bool,
+    #[cfg(windows)]
     job: Option<WindowsJob>,
     #[cfg(windows)]
     job_stopped: bool,
@@ -1290,6 +1311,10 @@ impl PendingCleanup {
         Self {
             child: Some(child),
             #[cfg(windows)]
+            native_process: None,
+            #[cfg(windows)]
+            never_resumed: false,
+            #[cfg(windows)]
             job_stopped: job.is_none(),
             #[cfg(windows)]
             uncontained: job.is_none(),
@@ -1300,6 +1325,57 @@ impl PendingCleanup {
             child_kill_requested: false,
             _temp_dir: temp_dir,
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn native(process: std::os::windows::io::OwnedHandle, job: WindowsJob, temp: Arc<tempfile::TempDir>) -> Self {
+        Self {
+            child: None,
+            native_process: Some(process),
+            never_resumed: true,
+            job: Some(job),
+            job_stopped: false,
+            uncontained: true,
+            job_empty: false,
+            child_kill_requested: false,
+            _temp_dir: temp,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn assign_native(&mut self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let process = self.native_process.as_ref().expect("launcher process retained");
+        self.job.as_ref().expect("launcher job retained").assign_process(process.as_raw_handle())?;
+        self.uncontained = false;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn mark_resumed(&mut self) {
+        self.never_resumed = false;
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn native_exit_code(&self, timeout: Duration) -> Result<u32, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT}, System::Threading::{GetExitCodeProcess, WaitForSingleObject}};
+        let process = self.native_process.as_ref().expect("launcher process retained").as_raw_handle();
+        tokio::time::timeout(timeout, async {
+            loop {
+                match unsafe { WaitForSingleObject(process, 0) } {
+                    WAIT_OBJECT_0 => {
+                        let mut exit_code = 0;
+                        if unsafe { GetExitCodeProcess(process, &mut exit_code) } == 0 {
+                            return Err(format!("Cannot inspect Forge launcher exit code: {}", io::Error::last_os_error()));
+                        }
+                        return Ok(exit_code);
+                    }
+                    WAIT_TIMEOUT => tokio::time::sleep(Duration::from_millis(25)).await,
+                    _ => return Err(format!("Cannot wait for Forge launcher exit: {}", io::Error::last_os_error())),
+                }
+            }
+        }).await.map_err(|_| "Forge launcher did not exit after sending its result".to_owned())?
     }
 
     #[cfg(test)]
@@ -1322,15 +1398,7 @@ impl PendingCleanup {
         self.attempt().await.map_err(process_error)
     }
 
-    async fn attempt(&mut self) -> Result<(), ProcessError> {
-        let mut problems = Vec::new();
-        #[cfg(windows)]
-        if !self.job_stopped {
-            match self.job.as_ref().expect("assigned job retained").terminate() {
-                Ok(()) => self.job_stopped = true,
-                Err(error) => problems.push(format!("Cannot terminate Forge process job: {error}")),
-            }
-        }
+    async fn stop_legacy_child(&mut self, problems: &mut Vec<String>) -> bool {
         let child = self.child.as_mut().expect("child retained until cleanup");
         match child.try_wait() {
             Ok(Some(_)) => {}
@@ -1353,14 +1421,67 @@ impl PendingCleanup {
             }
             Err(error) => problems.push(format!("Cannot inspect Forge exit: {error}")),
         }
-        let child_exited = match child.try_wait() {
+        match child.try_wait() {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(error) => {
                 problems.push(format!("Cannot confirm Forge exit: {error}"));
                 false
             }
+        }
+    }
+
+    pub(super) async fn verify_completion(&mut self) -> Result<(), String> {
+        self.attempt().await.map_err(process_error)
+    }
+
+    async fn attempt(&mut self) -> Result<(), ProcessError> {
+        let mut problems = Vec::new();
+        #[cfg(windows)]
+        if !self.job_stopped {
+            match self.job.as_ref().expect("assigned job retained").terminate() {
+                Ok(()) => self.job_stopped = true,
+                Err(error) => problems.push(format!("Cannot terminate Forge process job: {error}")),
+            }
+        }
+        #[cfg(windows)]
+        let child_exited = if let Some(process) = self.native_process.as_ref() {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT}, System::Threading::{TerminateProcess, WaitForSingleObject}};
+            let raw = process.as_raw_handle();
+            let inspect = || match unsafe { WaitForSingleObject(raw, 0) } {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                WAIT_FAILED => Err(io::Error::last_os_error()),
+                _ => Err(io::Error::other("Unexpected launcher wait result")),
+            };
+            match inspect() {
+                Ok(true) => true,
+                Ok(false) => {
+                    if unsafe { TerminateProcess(raw, 1) } == 0 {
+                        let error = io::Error::last_os_error();
+                        if !matches!(inspect(), Ok(true)) {
+                            problems.push(format!("Cannot terminate Forge launcher: {error}"));
+                        }
+                    }
+                    match tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if inspect()? { return Ok::<(), io::Error>(()); }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }).await {
+                        Ok(Ok(())) => true,
+                        Ok(Err(error)) => { problems.push(format!("Cannot inspect Forge launcher exit: {error}")); false },
+                        Err(_) => { problems.push("Timed out reaping Forge launcher".into()); false },
+                    }
+                }
+                Err(error) => { problems.push(format!("Cannot inspect Forge launcher exit: {error}")); false },
+            }
+        } else {
+            self.stop_legacy_child(&mut problems).await
         };
+        #[cfg(not(windows))]
+        let child_exited = self.stop_legacy_child(&mut problems).await;
         #[cfg(windows)]
         if child_exited && !self.uncontained && !self.job_empty {
             let job = self.job.as_ref().expect("assigned job retained");
@@ -1378,7 +1499,7 @@ impl PendingCleanup {
             }
         }
         #[cfg(windows)]
-        let confirmed = contained_cleanup_confirmed(child_exited, self.job_empty, self.uncontained);
+        let confirmed = child_exited && ((self.never_resumed && self.uncontained) || contained_cleanup_confirmed(child_exited, self.job_empty, self.uncontained));
         #[cfg(not(windows))]
         let confirmed = child_exited;
         if confirmed {
@@ -1414,7 +1535,7 @@ pub(crate) fn cleanup_interrupted(original: String, pending: PendingCleanup) -> 
     }
 }
 
-async fn cleanup_after_failure(original: String, mut pending: PendingCleanup) -> BuildFailure {
+pub(super) async fn cleanup_after_failure(original: String, mut pending: PendingCleanup) -> BuildFailure {
     match catch_process_panic(pending.attempt()).await {
         Ok(Ok(())) => BuildFailure::from(original),
         Ok(Err(cleanup)) => BuildFailure {
@@ -1521,12 +1642,26 @@ async fn process_deadline<F: std::future::Future>(
     }
 }
 
-async fn collect_process(
+pub(super) async fn collect_process(
     child: &mut tokio::process::Child,
     cancel: &CancellationToken,
     timeout: Duration,
     limit: usize,
 ) -> Result<(String, String), ProcessError> {
+    let (stdout, stderr, status) = collect_process_status(child, cancel, timeout, limit).await?;
+    if status.success() {
+        Ok((stdout, stderr))
+    } else {
+        Err(ProcessError::Exit(format!("Forge exited with {status}.\n{stderr}\n{stdout}")))
+    }
+}
+
+pub(super) async fn collect_process_status(
+    child: &mut tokio::process::Child,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    limit: usize,
+) -> Result<(String, String, std::process::ExitStatus), ProcessError> {
     let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
         (Some(stdout), Some(stderr)) => (stdout, stderr),
         _ => return Err(ProcessError::Io("Missing Forge output pipes.".into())),
@@ -1546,13 +1681,7 @@ async fn collect_process(
             )?;
             let stdout = String::from_utf8_lossy(&stdout).into_owned();
             let stderr = String::from_utf8_lossy(&stderr).into_owned();
-            if status.success() {
-                Ok((stdout, stderr))
-            } else {
-                Err(ProcessError::Exit(format!(
-                    "Forge exited with {status}.\n{stderr}\n{stdout}"
-                )))
-            }
+            Ok((stdout, stderr, status))
         };
         match process_deadline(work, cancel, timeout).await {
             Ok(result) => result,
@@ -1562,7 +1691,7 @@ async fn collect_process(
     result
 }
 
-fn process_error(error: ProcessError) -> String {
+pub(super) fn process_error(error: ProcessError) -> String {
     match error {
         ProcessError::Cancelled => "Foundry build cancelled.".into(),
         ProcessError::Timeout => "Foundry build exceeded 120 seconds.".into(),
@@ -2046,6 +2175,12 @@ pub(crate) async fn build(
     if cancel.is_cancelled() {
         return Err("Foundry build cancelled before starting.".into());
     }
+    #[cfg(windows)]
+    {
+        local_solc(&review.settings.solc)?;
+        super::foundry_launcher::selected_forge(&review.workspace)?;
+    }
+    #[cfg(not(windows))]
     let solc = local_solc(&review.settings.solc)?;
     let temp_dir = Arc::new(
         tempfile::Builder::new()
@@ -2065,41 +2200,27 @@ pub(crate) async fn build(
     // canonical path is useful for confinement checks. TempDir's original path
     // names the same directory without that prefix.
     let temp_cli = temp_dir.path().to_path_buf();
+    #[cfg(not(windows))]
     let plan = command_plan(review, &temp_cli, &solc);
     #[cfg(windows)]
-    let job = WindowsJob::new().map_err(|e| format!("Cannot create Forge process job: {e}"))?;
-    let child = into_command(&plan)
-        .spawn()
-        .map_err(|e| format!("Cannot start local Forge: {e}"))?;
-    let mut owner = PendingCleanup::new(child, #[cfg(windows)] Some(job), temp_dir.clone());
-    let output = catch_process_panic(async {
-        #[cfg(windows)]
-        {
-            owner.uncontained = true;
-            owner.job.as_ref().expect("job retained").assign(owner.child.as_ref().expect("child retained"))
-                .map_err(|error| format!("Cannot contain Forge in a Windows process job: {error}"))?;
-            owner.uncontained = false;
+    let (stdout, stderr) = super::foundry_launcher::run(review, temp_dir.clone(), &cancel).await?;
+    #[cfg(not(windows))]
+    let (stdout, stderr) = {
+        let child = into_command(&plan)
+            .spawn()
+            .map_err(|e| format!("Cannot start local Forge: {e}"))?;
+        let mut owner = PendingCleanup::new(child, temp_dir.clone());
+        let output = catch_process_panic(async {
+            collect_process(owner.child.as_mut().expect("child retained"), &cancel, BUILD_TIMEOUT, OUTPUT_LIMIT)
+                .await
+                .map_err(process_error)
+        }).await;
+        match output {
+            Ok(Ok(output)) => output,
+            Ok(Err(original)) => return Err(cleanup_after_failure(original, owner).await),
+            Err(()) => return Err(cleanup_after_failure("Foundry build worker failed unexpectedly.".into(), owner).await),
         }
-        collect_process(owner.child.as_mut().expect("child retained"), &cancel, BUILD_TIMEOUT, OUTPUT_LIMIT)
-            .await
-            .map_err(process_error)
-    }).await;
-    let (stdout, stderr) = match output {
-        Ok(Ok(output)) => output,
-        Ok(Err(original)) => return Err(cleanup_after_failure(original, owner).await),
-        Err(()) => return Err(cleanup_after_failure("Foundry build worker failed unexpectedly.".into(), owner).await),
     };
-    #[cfg(windows)]
-    match catch_process_panic(owner.attempt()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(cleanup)) => return Err(BuildFailure {
-            message: format!("Forge exited but its process job remained active or could not be inspected; {}", process_error(cleanup)),
-            pending: Some(owner),
-        }),
-        Err(()) => return Err(cleanup_interrupted(
-            "Forge exited but its process job could not be inspected.".into(), owner,
-        )),
-    }
     let report = catch_process_panic(async {
         if cancel.is_cancelled() {
             return Err("Foundry build cancelled.".into());
@@ -2141,6 +2262,9 @@ pub(crate) async fn build(
     }).await;
     match report {
         Ok(result) => result,
+        #[cfg(not(windows))]
         Err(()) => Err(cleanup_after_failure("Foundry build worker failed unexpectedly.".into(), owner).await),
+        #[cfg(windows)]
+        Err(()) => Err("Foundry report worker failed unexpectedly after Forge job cleanup was confirmed.".into()),
     }
 }

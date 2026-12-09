@@ -1,6 +1,8 @@
 mod config;
 mod security;
 mod worker;
+#[cfg(all(windows, test))]
+pub(crate) use worker::ForkRpcReader;
 
 use axum::{
     extract::{
@@ -187,6 +189,16 @@ impl From<&Envelope> for Operation {
     }
 }
 
+const FOUNDRY_BUILD_IDENTITY: &str = "chasm-foundry-build/1";
+
+struct FoundryRestart {
+    prepared: Value,
+    launch_specs: Vec<String>,
+    breakpoints: Vec<(u64, String)>,
+    automatic_breakpoints: Vec<u64>,
+    build_identity: Option<String>,
+}
+
 struct Session {
     owner: String,
     envelope: Envelope,
@@ -195,6 +207,9 @@ struct Session {
     spawning: bool,
     operation: Option<u64>,
     teardown: Option<Teardown>,
+    foundry: bool,
+    restart: Option<FoundryRestart>,
+    pending_breakpoint: Option<Value>,
     requests: HashMap<String, u64>,
     events: VecDeque<Envelope>,
     event_bytes: usize,
@@ -221,6 +236,8 @@ pub struct Manager {
     #[cfg(windows)]
     native_owners: Arc<worker::NativeOwners>,
     stopping: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    foundry_restart_fixture: std::sync::atomic::AtomicBool,
 }
 
 /// Start a worker, ask for hello, then terminate it. No worker is retained when idle.
@@ -251,6 +268,16 @@ async fn probe(config: &Config, limit: std::time::Duration, #[cfg(windows)] owne
 impl Manager {
     fn availability(&self) -> Option<String> {
         self.availability.lock().unwrap().clone()
+    }
+
+    fn foundry_restart_enabled(&self) -> bool {
+        if cfg!(windows) && self.config.native_worker.is_some() {
+            return true;
+        }
+        #[cfg(test)]
+        { self.foundry_restart_fixture.load(std::sync::atomic::Ordering::SeqCst) }
+        #[cfg(not(test))]
+        { false }
     }
 
     async fn ensure_available(&self) -> Result<(), GatewayError> {
@@ -299,6 +326,8 @@ impl Manager {
             #[cfg(windows)]
             native_owners,
             stopping: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            foundry_restart_fixture: std::sync::atomic::AtomicBool::new(false),
             registry: Mutex::new(Registry {
                 owners: HashMap::new(),
                 owner_activity: HashMap::new(),
@@ -911,6 +940,13 @@ async fn start(
             ));
         }
         registry.generation += 1;
+        let restart = (body.mode == "foundry" && manager.foundry_restart_enabled()).then(|| FoundryRestart {
+            launch_specs: body.breakpoints.clone().unwrap_or_default(),
+            prepared: params.clone(),
+            breakpoints: Vec::new(),
+            automatic_breakpoints: Vec::new(),
+            build_identity: None,
+        });
         let mut session = Session {
             owner: owner.0,
             active: true,
@@ -918,6 +954,9 @@ async fn start(
             spawning: true,
             operation: None,
             teardown: None,
+            foundry: body.mode == "foundry",
+            restart,
+            pending_breakpoint: None,
             events: VecDeque::new(),
             event_bytes: 0,
             last_activity: Instant::now(),
@@ -1017,8 +1056,26 @@ async fn run_start(manager: Arc<Manager>, operation: Operation, params: Value, p
     match worker {
         Ok(worker) => {
             let request = async {
-                worker.hello().await?;
-                worker.request("start", params).await
+                let hello = worker.hello().await?;
+                let mut params = params;
+                let expected = params.get("expected_build_identity").and_then(Value::as_str).map(str::to_owned);
+                let identify = params.get("mode").and_then(Value::as_str) == Some("foundry")
+                    && manager.foundry_restart_enabled()
+                    && hello.pointer("/capabilities/foundry_build_identity").and_then(Value::as_str) == Some(FOUNDRY_BUILD_IDENTITY);
+                if expected.is_some() && !identify {
+                    return Err(GatewayError::worker("The new worker cannot verify the Foundry build identity."));
+                }
+                if identify {
+                    params["foundry_build_identity"] = json!(FOUNDRY_BUILD_IDENTITY);
+                }
+                let result = worker.request("start", params).await?;
+                if identify {
+                    let observed = result.get("build_identity").and_then(Value::as_str).filter(|value| valid_foundry_identity(value));
+                    if observed.is_none() || expected.as_deref().is_some_and(|expected| observed != Some(expected)) {
+                        return Err(GatewayError::worker("The new worker did not confirm the expected Foundry build identity."));
+                    }
+                }
+                Ok(result)
             };
             let result = deadline(&manager, request).await;
             finish(&manager, &operation, "start", result, worker).await;
@@ -1303,11 +1360,27 @@ fn complete(
             } else {
                 result.get("snapshot").filter(|v| v.is_object()).cloned()
             };
-            if let Some(snapshot) = snapshot {
+            if let Some(mut snapshot) = snapshot {
+                if method == "start" && session.foundry {
+                    let identity = snapshot.as_object_mut().and_then(|snapshot| snapshot.remove("build_identity"))
+                        .and_then(|value| value.as_str().filter(|value| valid_foundry_identity(value)).map(str::to_owned));
+                    let automatic = snapshot.as_object_mut().and_then(|snapshot| snapshot.remove("automatic_breakpoints"))
+                        .and_then(|value| value.as_array().and_then(|ids| ids.iter().map(Value::as_u64).collect::<Option<Vec<_>>>()));
+                    if manager.config.native_worker.is_some() && (identity.is_none() || automatic.is_none()) {
+                        session.restart = None;
+                    } else if let Some(plan) = session.restart.as_mut() {
+                        plan.build_identity = identity;
+                        plan.automatic_breakpoints = automatic.unwrap_or_default();
+                    }
+                }
+                reconcile_foundry_breakpoints(session, &mut snapshot, method == "start");
                 session.envelope.state = snapshot_state(&snapshot).into();
                 session.envelope.snapshot = Some(snapshot);
             } else if session.envelope.state == "running" {
                 session.envelope.state = "paused".into();
+                if ["breakpoint", "command"].contains(&method) {
+                    session.restart = None;
+                }
             }
             session.envelope.result = if ["start", "snapshot", "navigate"].contains(&method) {
                 None
@@ -1320,13 +1393,130 @@ fn complete(
             };
             session.envelope.error = None;
         }
-        Err(error) => apply_failure(&mut session.envelope, error, fatal),
+        Err(error) => {
+            if method == "breakpoint" {
+                session.restart = None;
+            }
+            apply_failure(&mut session.envelope, error, fatal);
+        }
+    }
+    session.pending_breakpoint = None;
+    if session.foundry && session.restart.is_none() {
+        if let Some(capabilities) = session.envelope.snapshot.as_mut()
+            .and_then(|snapshot| snapshot.get_mut("capabilities"))
+            .and_then(Value::as_object_mut)
+        {
+            capabilities.insert("restart".into(), json!(false));
+        }
     }
     if fatal && !cleanup_failed {
         session.worker = None;
     }
     manager.publish(session);
     true
+}
+
+fn valid_foundry_identity(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64
+        && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+}
+
+fn foundry_breakpoint_rows(snapshot: &Value) -> Option<Vec<&Value>> {
+    snapshot.get("breakpoints")?.get("breakpoints")?.as_array().map(|rows| rows.iter().collect())
+}
+
+fn foundry_breakpoint_matches(spec: &str, row: &Value) -> bool {
+    let Some(actual) = row.get("description").and_then(Value::as_str)
+        .and_then(|text| text.split_whitespace().nth(2)) else { return false; };
+    if actual == spec {
+        return true;
+    }
+    if let (Some((file, line)), Some((actual_file, actual_line))) =
+        (spec.rsplit_once(':'), actual.rsplit_once(':')) {
+        return file == actual_file && line.parse::<usize>().is_ok()
+            && actual_line.parse::<usize>().is_ok_and(|line| line > 0);
+    }
+    if let (Some(pc), Some(actual_pc)) = (spec.strip_prefix('*'), actual.strip_prefix("*0x")) {
+        let pc = pc.strip_prefix("0x").map(|value| usize::from_str_radix(value, 16))
+            .unwrap_or_else(|| pc.parse());
+        return matches!((pc, usize::from_str_radix(actual_pc, 16)),
+            (Ok(expected), Ok(actual)) if expected == actual);
+    }
+    !spec.contains([':', '*']) && actual.ends_with(&format!(".{spec}"))
+}
+
+fn reconcile_foundry_breakpoints(session: &mut Session, snapshot: &mut Value, initial: bool) {
+    let Some(plan) = session.restart.as_mut() else { return; };
+    let Some(mut rows) = foundry_breakpoint_rows(snapshot) else {
+        session.restart = None;
+        return;
+    };
+    for id in &plan.automatic_breakpoints {
+        let Some(index) = rows.iter().position(|row| row.get("id").and_then(Value::as_u64) == Some(*id)
+            && row.get("enabled").and_then(Value::as_bool) == Some(true)
+            && row.get("temporary").and_then(Value::as_bool) == Some(false)
+            && row.get("condition").is_some_and(Value::is_null)) else {
+            session.restart = None;
+            return;
+        };
+        rows.remove(index);
+    }
+    let mut expected = plan.breakpoints.clone();
+    if initial {
+        if rows.len() != plan.launch_specs.len() {
+            session.restart = None;
+            return;
+        }
+        expected = rows.iter().zip(&plan.launch_specs).filter_map(|(row, spec)|
+            Some((row.get("id")?.as_u64()?, spec.clone()))).collect();
+    } else if let Some(change) = session.pending_breakpoint.as_ref() {
+        match change.get("action").and_then(Value::as_str) {
+            Some("add") if change.get("condition").is_none() => {
+                let Some(spec) = change.get("location").and_then(Value::as_str) else {
+                    session.restart = None;
+                    return;
+                };
+                let added: Vec<_> = rows.iter().filter_map(|row| {
+                    let id = row.get("id")?.as_u64()?;
+                    (!expected.iter().any(|(existing, _)| *existing == id)).then_some(id)
+                }).collect();
+                if added.len() != 1 {
+                    session.restart = None;
+                    return;
+                }
+                expected.push((added[0], spec.to_owned()));
+            }
+            Some("delete") => {
+                let Some(id) = change.get("id").and_then(Value::as_u64) else {
+                    session.restart = None;
+                    return;
+                };
+                expected.retain(|(existing, _)| *existing != id);
+            }
+            Some("list") => {}
+            _ => {
+                session.restart = None;
+                return;
+            }
+        }
+    }
+    expected.sort_by_key(|(id, _)| *id);
+    if expected.len() > 32 || expected.len() != rows.len() || rows.iter().zip(&expected).any(|(row, (id, spec))| {
+        row.get("id").and_then(Value::as_u64) != Some(*id)
+            || row.get("enabled").and_then(Value::as_bool) != Some(true)
+            || row.get("temporary").and_then(Value::as_bool) != Some(false)
+            || !row.get("condition").is_some_and(Value::is_null)
+            || !foundry_breakpoint_matches(spec, row)
+    }) {
+        session.restart = None;
+        return;
+    }
+    plan.breakpoints = expected;
+    if let Some(capabilities) = snapshot.get_mut("capabilities").and_then(Value::as_object_mut) {
+        capabilities.insert("restart".into(), json!(true));
+    } else {
+        session.restart = None;
+    }
 }
 
 fn envelope_bytes(envelope: &Envelope) -> usize {
@@ -1472,8 +1662,11 @@ async fn command(
         ));
     }
     let hash = fingerprint(&body)?;
-    let (worker, envelope) = {
+    let restart = body.method == "navigate"
+        && body.params.get("action").and_then(Value::as_str) == Some("restart");
+    let (worker, envelope, foundry_restart) = {
         let mut registry = manager.registry.lock().unwrap();
+        let next_generation = registry.generation.checked_add(1);
         let session = registry
             .session
             .as_mut()
@@ -1504,6 +1697,15 @@ async fn command(
                 "A debugger operation is already in flight.",
             ));
         }
+        let foundry_restart = restart && session.foundry;
+        if foundry_restart && body.params != json!({"action":"restart"}) {
+            return Err(GatewayError::bad("Foundry restart accepts no additional parameters."));
+        }
+        if foundry_restart && (!manager.foundry_restart_enabled() || session.restart.is_none()
+            || next_generation != session.envelope.generation.checked_add(1)
+            || !matches!(session.envelope.state.as_str(), "paused" | "finished")) {
+            return Err(GatewayError::service("unsupported", "Foundry restart requires a confirmed native session and reproducible breakpoints."));
+        }
         if session.requests.len() >= 256 {
             return Err(GatewayError::conflict("Session request history is full; dispose and start another session. Request ids are never evicted or replayed."));
         }
@@ -1512,6 +1714,7 @@ async fn command(
             .clone()
             .ok_or_else(|| GatewayError::conflict("Debugger worker is unavailable."))?;
         session.requests.insert(body.request_id, hash);
+        session.pending_breakpoint = (body.method == "breakpoint").then(|| body.params.clone());
         session.last_activity = Instant::now();
         session.envelope.busy = true;
         session.envelope.state = "running".into();
@@ -1519,15 +1722,104 @@ async fn command(
         session.envelope.error = None;
         manager.publish(session);
         session.operation = Some(session.envelope.sequence);
-        (worker, session.envelope.clone())
+        (worker, session.envelope.clone(), foundry_restart)
     };
     let task_manager = manager.clone();
     let operation = Operation::from(&envelope);
     tokio::spawn(async move {
-        let result = deadline(&task_manager, worker.request(&body.method, body.params)).await;
-        finish(&task_manager, &operation, &body.method, result, worker).await;
+        if foundry_restart {
+            run_foundry_restart(task_manager, operation, worker).await;
+        } else {
+            let result = deadline(&task_manager, worker.request(&body.method, body.params)).await;
+            finish(&task_manager, &operation, &body.method, result, worker).await;
+        }
     });
     Ok((StatusCode::ACCEPTED, Json(envelope)))
+}
+
+async fn run_foundry_restart(manager: Arc<Manager>, operation: Operation, worker: Arc<Worker>) {
+    {
+        let mut registry = manager.registry.lock().unwrap();
+        let Some(session) = registry.session.as_mut() else { return; };
+        if !claim_teardown(session, &operation, "navigate", Some(&worker)) {
+            return;
+        }
+    }
+    let mut guard = TeardownGuard::new(&manager, &operation, 1, Some(&worker));
+    let cleanup = worker.killer.kill().await;
+    let next = {
+        let mut registry = manager.registry.lock().unwrap();
+        let Some(next_generation) = registry.generation.checked_add(1) else { return; };
+        let Some(session) = registry.session.as_mut().filter(|session|
+            teardown_is_current(session, &operation, 1, Some(&worker))) else { return; };
+        let cancelled = settle_teardown(session, cleanup.is_ok());
+        session.operation = None;
+        match cleanup {
+            Err(error) => {
+                session.envelope.busy = false;
+                session.envelope.state = "failed".into();
+                session.envelope.error = Some(error);
+                session.envelope.result = None;
+                session.envelope.revision += 1;
+                manager.publish(session);
+                guard.disarm();
+                return;
+            }
+            Ok(()) if cancelled || manager.stopping.load(std::sync::atomic::Ordering::Acquire) => {
+                session.active = false;
+                session.envelope.busy = false;
+                session.envelope.state = "cancelled".into();
+                session.envelope.snapshot = None;
+                session.envelope.result = None;
+                session.envelope.revision += 1;
+                manager.publish(session);
+                guard.disarm();
+                return;
+            }
+            Ok(()) => {}
+        }
+        if session.envelope.generation.checked_add(1) != Some(next_generation) {
+            session.envelope.busy = false;
+            session.envelope.state = "failed".into();
+            session.envelope.error = Some(GatewayError::conflict("Debugger generation ownership changed; restart was not rearmed."));
+            session.envelope.snapshot = None;
+            session.envelope.result = None;
+            session.envelope.revision += 1;
+            manager.publish(session);
+            guard.disarm();
+            return;
+        }
+        let Some(plan) = session.restart.as_mut() else { return; };
+        plan.launch_specs = plan.breakpoints.iter().map(|(_, spec)| spec.clone()).collect();
+        plan.breakpoints.clear();
+        let mut params = plan.prepared.clone();
+        params["breakpoints"] = json!(plan.launch_specs.clone());
+        if let Some(identity) = &plan.build_identity {
+            params["expected_build_identity"] = json!(identity);
+        }
+        registry.generation = next_generation;
+        let session = registry.session.as_mut().unwrap();
+        session.envelope.generation = next_generation;
+        session.envelope.revision = 0;
+        session.envelope.sequence = 0;
+        session.envelope.snapshot = None;
+        session.envelope.result = None;
+        session.envelope.error = None;
+        session.envelope.state = "preparing".into();
+        session.envelope.busy = true;
+        session.spawning = true;
+        session.pending_breakpoint = None;
+        session.events.clear();
+        session.event_bytes = 0;
+        manager.publish(session);
+        session.operation = Some(session.envelope.sequence);
+        guard.disarm();
+        Some((Operation::from(&session.envelope), params))
+    };
+    drop(guard);
+    if let Some((next_operation, params)) = next {
+        run_start(manager, next_operation, params, None).await;
+    }
 }
 
 async fn dispose(
@@ -1809,6 +2101,16 @@ async fn send_event(socket: &mut WebSocket, envelope: &Envelope) -> bool {
 mod invalid_session_tests {
     use super::*;
 
+    #[test]
+    fn foundry_breakpoint_normalization_keeps_only_replayable_locations() {
+        let line = json!({"description":"1 line Token.t.sol:18"});
+        assert!(foundry_breakpoint_matches("Token.t.sol:17", &line));
+        assert!(!foundry_breakpoint_matches("Other.t.sol:17", &line));
+        assert!(foundry_breakpoint_matches("testMintAsOwner", &json!({"description":"2 function TokenTest.testMintAsOwner"})));
+        assert!(foundry_breakpoint_matches("*1", &json!({"description":"3 pc *0x1"})));
+        assert!(!foundry_breakpoint_matches("*2", &json!({"description":"3 pc *0x1"})));
+    }
+
     fn synthetic_session() -> Session {
         let envelope = Envelope {
             id: "synthetic".into(), generation: 1, revision: 1, sequence: 1,
@@ -1819,7 +2121,8 @@ mod invalid_session_tests {
         Session {
             owner: "owner".into(), events: VecDeque::from([envelope.clone()]),
             event_bytes: envelope_bytes(&envelope), envelope, active: true, worker: None, spawning: false,
-            operation: Some(1), teardown: None, requests: HashMap::new(), last_activity: Instant::now(),
+            operation: Some(1), teardown: None, foundry: false, restart: None,
+            pending_breakpoint: None, requests: HashMap::new(), last_activity: Instant::now(),
         }
     }
 
@@ -1844,6 +2147,7 @@ mod invalid_session_tests {
             #[cfg(windows)]
             native_owners: Arc::new(worker::NativeOwners::default()),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            foundry_restart_fixture: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

@@ -15,6 +15,7 @@ export global InvestigationData {
     in property <string> detail-title;
     in property <string> output;
     in property <string> inventory-summary;
+    in property <string> remote-output;
     in property <bool> case-loaded: false;
     in property <string> loaded-case;
     in property <[InvestigationRow]> captures;
@@ -32,6 +33,8 @@ export global InvestigationData {
     in-out property <string> compare-left;
     in-out property <string> compare-right;
     in-out property <string> import-input;
+    in-out property <string> remote-alias;
+    in-out property <string> remote-chain-id;
     in property <int> selected-capture: -1;
     in property <int> selected-case: -1;
     in property <int> selected-evidence: -1;
@@ -46,6 +49,8 @@ export global InvestigationLogic {
     callback run-account();
     callback run-transaction();
     callback run-block();
+    callback run-remote-block();
+    callback run-remote-account();
     callback run-simulate();
     callback refresh-history();
     callback select-capture(int);
@@ -161,6 +166,29 @@ export component InvestigationPanel inherits Rectangle {
                             IconButton { icon: @image-url("icons/wallet.svg"); label: "Read account"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.run-account(); } }
                             IconButton { icon: @image-url("icons/tx.svg"); label: "Read transaction"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.run-transaction(); } }
                             IconButton { icon: @image-url("icons/block.svg"); label: "Read block"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.run-block(); } }
+                        }
+                        SelectableText { text: "Remote RPC · public read-only inspection"; color: Theme.text; font-size: 0.8125rem; font-weight: 600; wrap: word-wrap; }
+                        SelectableText { text: "Enter a CHASM_REMOTE_RPC_ variable name and expected decimal chain ID. Use the public address or block fields above (latest or a block number). Only the host is shown; the URL and results are not saved."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 0.5rem;
+                            Field { draft-id: "remote-alias"; label: "Environment variable name"; placeholder: "CHASM_REMOTE_RPC_URL"; text <=> InvestigationData.remote-alias; }
+                            Field { draft-id: "remote-chain-id"; label: "Expected chain ID (decimal)"; placeholder: "1"; text <=> InvestigationData.remote-chain-id; width: 14rem; horizontal-stretch: 0; }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 0.5rem;
+                            IconButton { icon: @image-url("icons/block.svg"); label: "Inspect remote block header"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.run-remote-block(); } }
+                            IconButton { icon: @image-url("icons/wallet.svg"); label: "Inspect remote account"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.run-remote-account(); } }
+                        }
+                        TextEdit {
+                            text: InvestigationData.remote-output;
+                            read-only: true;
+                            accessible-label: "Remote public inspection result";
+                            font-size: 0.75rem;
+                            font-family: "Cascadia Mono";
+                            wrap: word-wrap;
+                            height: 7rem;
+                            min-width: 0px;
                         }
                         HorizontalLayout {
                             spacing: 0.5rem;

@@ -139,10 +139,47 @@ pub struct StartOptions {
     pub provenance: bool,
 }
 
+pub(crate) const FOUNDRY_BUILD_IDENTITY: &str = "chasm-foundry-build/1";
+
+fn foundry_build_identity(project: &Project, selected: &[TestTarget], evm_version: Option<&str>) -> Result<String, DriverError> {
+    use sha2::{Digest, Sha256};
+
+    struct Hasher(Sha256);
+    impl std::io::Write for Hasher {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    fn hash<T: serde::Serialize>(out: &mut Hasher, value: T) -> Result<(), DriverError> {
+        serde_json::to_writer(out, &value).map_err(|_| DriverError::new("Could not identify the compiled Foundry build."))
+    }
+
+    let mut out = Hasher(Sha256::new());
+    hash(&mut out, (FOUNDRY_BUILD_IDENTITY, &project.solc_version, project.optimized, evm_version,
+        &project.remappings, &project.compiler_settings))?;
+    for (key, source) in &project.sources {
+        hash(&mut out, ("source", key, &source.key, &source.abs_path, source.file_id, &source.text))?;
+    }
+    for (key, artifact) in &project.artifacts {
+        hash(&mut out, ("artifact", key, &artifact.name, &artifact.source_key, &artifact.abi,
+            &artifact.bytecode, &artifact.deployed_bytecode, &artifact.source_map, &artifact.deployed_source_map,
+            &artifact.storage_layout, &artifact.method_identifiers, &artifact.immutable_references, artifact.source_range))?;
+    }
+    hash(&mut out, ("asts", &project.asts))?;
+    for target in selected {
+        hash(&mut out, ("target", &target.contract, &target.function, target.has_setup))?;
+    }
+    Ok(format!("sha256:{}", hex_lower(&out.0.finalize())))
+}
+
 pub struct DebugDriver {
     processor: Option<CommandProcessor>,
     target_path: Option<String>,
     target_kind: Option<String>,
+    foundry_entry_breakpoints: Vec<u64>,
     prev_snapshot: Option<SnapshotView>,
     pub notices: Vec<String>,
     /// `_fork_plan` / `_fork_baseline`: what `export_capture` bundles.
@@ -268,7 +305,7 @@ fn int_base10(text: &str) -> Result<usize, DriverError> {
 
 impl DebugDriver {
     pub fn new() -> Self {
-        Self { processor: None, target_path: None, target_kind: None, prev_snapshot: None, notices: Vec::new(), fork_plan: None, fork_baseline: None }
+        Self { processor: None, target_path: None, target_kind: None, foundry_entry_breakpoints: Vec::new(), prev_snapshot: None, notices: Vec::new(), fork_plan: None, fork_baseline: None }
     }
 
     fn notice(&mut self, message: impl Into<String>) {
@@ -301,8 +338,16 @@ impl DebugDriver {
         self.processor.is_some()
     }
 
+    pub(crate) fn automatic_foundry_breakpoints(&self) -> &[u64] {
+        &self.foundry_entry_breakpoints
+    }
+
     /// Compile and start a Foundry test when no session is active.
     pub fn start(&mut self, target: &str, options: StartOptions) -> DriverResult {
+        self.start_foundry_launch(target, options, None).map(|(report, _)| report)
+    }
+
+    pub(crate) fn start_foundry_launch(&mut self, target: &str, options: StartOptions, identity: Option<Option<&str>>) -> Result<(Json, Option<String>), DriverError> {
         ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
         if self.has_active_session() {
             return Err(DriverError::new(FOUNDRY_ACTIVE_SESSION));
@@ -316,7 +361,7 @@ impl DebugDriver {
         let mut replacement = Self::new();
         replacement.target_path = Some(target.to_string());
         replacement.target_kind = Some("foundry".to_string());
-        let report = match replacement.start_foundry(target, &options) {
+        let report = match replacement.start_foundry(target, &options, identity) {
             Ok(report) => report,
             Err(error) => return Err(foundry_launch_failed(&FOUNDRY_ENV_TAINTED, replacement.processor.is_some(), error)),
         };
@@ -325,7 +370,7 @@ impl DebugDriver {
         Ok(report)
     }
 
-    fn start_foundry(&mut self, target: &str, options: &StartOptions) -> DriverResult {
+    fn start_foundry(&mut self, target: &str, options: &StartOptions, expected: Option<Option<&str>>) -> Result<(Json, Option<String>), DriverError> {
         let mut sol = target.to_string();
         if options.safe_foundry && cfg!(windows) && sol.starts_with(r"\\?\") {
             // Solidity source keys introduce forward slashes, which verbatim roots reject.
@@ -382,9 +427,19 @@ impl DebugDriver {
                 crate::runner::python_repr_option(options.match_contract.as_deref()),
             )));
         }
+        let identity = if let Some(expected) = expected {
+            let observed = foundry_build_identity(&project, &selected, config.evm_version.as_deref())?;
+            if expected.is_some_and(|expected| expected != observed) {
+                return Err(DriverError::new("The Foundry build changed; restart was refused before deploy or setUp."));
+            }
+            Some(observed)
+        } else {
+            None
+        };
         self.notice(format!("debugging {}", selected.iter().map(|target| format!("{}.{}", target.contract, target.function)).collect::<Vec<_>>().join(", ")));
         let stop_functions: Vec<String> = selected.iter().map(|target| format!("{}.{}", target.contract, target.function)).collect();
         self.wire(project, selected, &stop_functions, &options.breakpoints, options.pause_at_entry, options.provenance)
+            .map(|report| (report, identity))
     }
 
     fn wire(&mut self, project: Project, selected: Vec<TestTarget>, stop_functions: &[String], breakpoints: &[String], pause_at_entry: bool, provenance: bool) -> DriverResult {
@@ -431,7 +486,6 @@ impl DebugDriver {
         let processor = self.processor.as_mut().expect("wired above");
         let session = &mut processor.session;
         let mut driver = crate::runner::tests_driver::TestsDriver::new(project, selected);
-        session.armed = true;
         driver.start(session).map_err(DriverError::session)?;
         session.set_driver(Box::new(driver));
         let mut stop = match session.run(StepMode::Run, 1, None) {
@@ -469,6 +523,8 @@ impl DebugDriver {
                 Err(_) => {}
             }
         }
+        self.foundry_entry_breakpoints = entry_points.into_iter()
+            .filter(|id| session.breakpoints.breakpoints().contains_key(id)).collect();
         if matches!(stop, Stop::Finished) {
             let exit_error = session.exit_error.clone();
             let mut message = "the test ran to the end without stopping".to_string();
@@ -569,7 +625,12 @@ impl DebugDriver {
     /// `start_replay`: a mined transaction or an offline capture.
     pub fn start_replay(&mut self, tx_hash: Option<&str>, rpc_env: Option<&str>, contracts: Option<&str>, offline: Option<&str>, capture: Option<&str>) -> DriverResult {
         ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
-        self.start_mainnet("replay", tx_hash, rpc_env, None, contracts, offline, capture, None)
+        self.start_mainnet("replay", tx_hash, rpc_env, None, contracts, offline, capture, None, None)
+    }
+
+    pub fn start_owned_replay(&mut self, tx_hash: &str, contracts: Option<&str>, rpc: chasm_revm_core::ForkRpcCapability) -> DriverResult {
+        ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
+        self.start_mainnet("replay", Some(tx_hash), None, None, contracts, None, None, None, Some(rpc))
     }
 
     /// `start_fork`: a driver transaction on a pinned fork of `block_number`.
@@ -589,7 +650,7 @@ impl DebugDriver {
     ) -> DriverResult {
         ensure_clean_environment(&FOUNDRY_ENV_TAINTED)?;
         let target = crate::runner::fork_transaction(Some(to), Some(caller), data, value, gas, gas_price, nonce).map_err(DriverError::new)?;
-        self.start_mainnet("fork", None, Some(rpc_env), Some(block_number), contracts, None, None, Some(target))
+        self.start_mainnet("fork", None, Some(rpc_env), Some(block_number), contracts, None, None, Some(target), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -603,10 +664,20 @@ impl DebugDriver {
         offline: Option<&str>,
         capture: Option<&str>,
         target: Option<Json>,
+        owned_rpc: Option<chasm_revm_core::ForkRpcCapability>,
     ) -> DriverResult {
         let outcome = (|| -> Result<Json, String> {
             let project = crate::runner::mainnet_project(contracts)?;
-            let (plan, baseline) = crate::runner::prepare_mainnet(kind, rpc_env, tx_hash, block, offline, capture)?;
+            let (plan, baseline) = if let Some(rpc) = owned_rpc {
+                if kind != "replay" || rpc_env.is_some() || offline.is_some() || capture.is_some() {
+                    return Err("owned replay cannot include an endpoint or capture".into());
+                }
+                let mut plan = crate::fork::plans::prepare_replay_with_rpc(rpc, tx_hash.ok_or("missing transaction hash")?).map_err(|error| error.0)?;
+                let baseline = plan.run_baseline(None, None, false, true).map_err(|error| error.message())?;
+                (plan, Some(baseline))
+            } else {
+                crate::runner::prepare_mainnet(kind, rpc_env, tx_hash, block, offline, capture)?
+            };
             let baseline_report = baseline.as_ref().map(|baseline| baseline.report.clone());
             let mut session = LiveSession::from_fork_plan(project, plan.clone(), target, baseline_report)?;
             crate::runner::install_condition_hook(&mut session);
@@ -1524,6 +1595,54 @@ fn find_all(data: &[u8], needle: &[u8]) -> (Vec<usize>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foundry_build_identity_tracks_source_settings_and_targets() {
+        let mut project = Project::new(Default::default(), Default::default(), Default::default(), "0.8.28".into());
+        let key = "Fixture.sol".to_owned();
+        project.sources.insert(key.clone(), crate::artifact::SourceFile {
+            key: key.clone(), abs_path: key.clone(), text: "contract Fixture {}".into(), file_id: 0,
+        });
+        let targets = [TestTarget { contract: "Fixture".into(), function: "testOne".into(), has_setup: false }];
+        let original = foundry_build_identity(&project, &targets, Some("cancun")).unwrap();
+        assert_eq!(original, foundry_build_identity(&project.clone(), &targets, Some("cancun")).unwrap());
+        assert_ne!(original, foundry_build_identity(&project, &targets, Some("shanghai")).unwrap());
+        assert_ne!(original, foundry_build_identity(&project, &[], Some("cancun")).unwrap());
+        project.sources.get_mut(&key).unwrap().text.push('\n');
+        assert_ne!(original, foundry_build_identity(&project, &targets, Some("cancun")).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires a locally installed solc 0.8.28"]
+    fn foundry_start_checks_compiled_identity_before_wiring() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("chasm-identity-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let project = Scratch(path);
+        let config = project.0.join("foundry.toml");
+        std::fs::write(config, "[profile.default]\nsolc = \"0.8.28\"\nevm_version = \"cancun\"\n").unwrap();
+        let dir = project.0.join("test");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("Fixture.t.sol");
+        let source = "pragma solidity 0.8.28;\ncontract Fixture {\nuint value;\nfunction setUp() public { value = 7; }\nfunction testInert() public { require(value == 7); value += 1; }\n}\n";
+        std::fs::write(&file, source).unwrap();
+        let options = StartOptions {
+            safe_foundry: true, pause_at_entry: true, match_function: Some("testInert".into()),
+            breakpoints: vec!["*0x0".into()], ..Default::default()
+        };
+        let mut first = DebugDriver::new();
+        let (_, identity) = first.start_foundry(file.to_str().unwrap(), &options, Some(None)).unwrap();
+        first.stop();
+        let mut changed = DebugDriver::new();
+        std::fs::write(&file, source.replace("value += 1", "value += 2")).unwrap();
+        let error = changed.start_foundry(file.to_str().unwrap(), &options, Some(identity.as_deref())).unwrap_err();
+        assert!(error.message.contains("refused before deploy or setUp"));
+        assert!(!changed.has_active_session());
+    }
 
     /// Pinned from Python: `b"aaaa".count(b"aa") == 2`, while `find` hits 0, 1 and 2.
     #[test]

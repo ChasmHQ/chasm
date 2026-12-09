@@ -357,10 +357,82 @@ impl ReadRequest {
 }
 
 pub async fn query(rpc_url: &str, request: ReadRequest) -> Result<Value, ReadError> {
+    query_with_policy(rpc_url, request, None).await
+}
+
+/// External endpoints are never a workspace node. Only public block headers
+/// and account state may be inspected; results are not investigation captures.
+pub async fn query_remote(
+    rpc_url: &str,
+    expected_chain_id: &str,
+    request: ReadRequest,
+) -> Result<Value, ReadError> {
+    if !matches!(
+        &request,
+        ReadRequest::Block { selector: BlockRef::Latest | BlockRef::Number(_), full_tx: false }
+            | ReadRequest::Account { block: BlockRef::Latest | BlockRef::Number(_), .. }
+    ) {
+        return Err(ReadError::new(
+            ReadErrorCode::MethodNotAllowed,
+            "Remote inspection permits only block headers and public accounts at latest or a block number.",
+        ));
+    }
+    let expected = if !expected_chain_id.is_empty()
+        && expected_chain_id.len() <= 78
+        && expected_chain_id.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        ethers::types::U256::from_dec_str(expected_chain_id).ok()
+    } else {
+        None
+    }
+    .ok_or_else(|| {
+        ReadError::new(ReadErrorCode::InvalidInput, "Enter an expected decimal chain ID.")
+    })?;
+    let expected = expected.to_string();
+    let is_account = matches!(&request, ReadRequest::Account { .. });
+    let result = query_with_policy(rpc_url, request, Some(&expected)).await?;
+    let data = &result["data"];
+    let summary = if is_account {
+        let code = data["code"].as_str().ok_or_else(|| {
+            ReadError::new(ReadErrorCode::BadResponse, "Account code missing.")
+        })?;
+        json!({
+            "address": data["address"],
+            "balance": data["balance"],
+            "nonce": data["nonce"],
+            "code_bytes": (code.len() - 2) / 2,
+        })
+    } else {
+        let parent = hash_field(&data["parentHash"], "parent block hash")?;
+        let timestamp = quantity_field(&data["timestamp"], "block timestamp")?;
+        json!({
+            "number": result["block"]["number"],
+            "hash": result["block"]["hash"],
+            "parent_hash": parent,
+            "timestamp": timestamp,
+        })
+    };
+    let parsed = reqwest::Url::parse(rpc_url).map_err(|_| {
+        ReadError::new(ReadErrorCode::InvalidUrl, "Invalid remote RPC endpoint.")
+    })?;
+    Ok(json!({
+        "host": parsed.host_str(),
+        "chain_id": result["chain_id"],
+        "genesis_block_hash": result["genesis_block_hash"],
+        "block": result["block"],
+        "data": summary,
+    }))
+}
+
+async fn query_with_policy(
+    rpc_url: &str,
+    request: ReadRequest,
+    expected_chain_id: Option<&str>,
+) -> Result<Value, ReadError> {
     let plan = request.validate()?;
     validate_url(rpc_url)?;
-    let http = build_client()?;
-    let identity = load_identity(&http, rpc_url).await?;
+    let http = build_client_with_proxy(expected_chain_id.is_none())?;
+    let identity = load_identity(&http, rpc_url, expected_chain_id).await?;
 
     let (block, data) = match plan {
         Plan::Block { selector, full_tx } => {
@@ -640,7 +712,7 @@ pub async fn query(rpc_url: &str, request: ReadRequest) -> Result<Value, ReadErr
         }
     };
 
-    let final_identity = load_identity(&http, rpc_url).await?;
+    let final_identity = load_identity(&http, rpc_url, expected_chain_id).await?;
     if final_identity.chain_id != identity.chain_id
         || final_identity.genesis_hash != identity.genesis_hash
     {
@@ -698,13 +770,23 @@ struct ChainIdentity {
     genesis_hash: String,
 }
 
-async fn load_identity(http: &reqwest::Client, url: &str) -> Result<ChainIdentity, ReadError> {
+async fn load_identity(
+    http: &reqwest::Client,
+    url: &str,
+    expected_chain_id: Option<&str>,
+) -> Result<ChainIdentity, ReadError> {
     let raw = rpc_call(http, url, "eth_chainId", json!([])).await?;
     let chain_id = quantity_to_decimal(&quantity_field(&raw, "chain id")?)?;
+    if expected_chain_id.is_some_and(|expected| expected != chain_id.as_str()) {
+        return Err(ReadError::new(
+            ReadErrorCode::BadResponse,
+            "Provider chain ID differs from the expected chain ID.",
+        ));
+    }
     let mut raw = rpc_call(http, url, "eth_getBlockByNumber", json!(["0x0", false])).await?;
     let mut anchored = false;
-    if raw.is_null() {
-        // Pruned block 0: a fork node's fork block pins the identity instead.
+    if raw.is_null() && expected_chain_id.is_none() {
+        // Pruned block 0: only the workspace's selected fork node may use this fallback.
         if let Ok(info) = rpc_call(http, url, "anvil_nodeInfo", json!([])).await {
             if let Some(block) = info["forkConfig"]["forkBlockNumber"].as_u64() {
                 raw = rpc_call(http, url, "eth_getBlockByNumber", json!([format!("{block:#x}"), false])).await?;
@@ -713,7 +795,7 @@ async fn load_identity(http: &reqwest::Client, url: &str) -> Result<ChainIdentit
         }
     }
     let genesis = raw.as_object().ok_or_else(|| {
-        ReadError::new(ReadErrorCode::BadResponse, "node serves neither block 0 nor a fork block")
+        ReadError::new(ReadErrorCode::BadResponse, "node serves neither block 0 nor a permitted fork block")
     })?;
     if !anchored && genesis.get("number") != Some(&json!("0x0")) {
         return Err(ReadError::new(
@@ -800,11 +882,18 @@ fn block_number_hash(
     Ok((number, hash))
 }
 
+#[cfg(test)]
 fn build_client() -> Result<reqwest::Client, ReadError> {
-    reqwest::Client::builder()
+    build_client_with_proxy(true)
+}
+
+fn build_client_with_proxy(workspace: bool) -> Result<reqwest::Client, ReadError> {
+    let builder = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = if workspace { builder } else { builder.no_proxy() };
+    builder
         .build()
         .map_err(|_| ReadError::new(ReadErrorCode::Network, "failed to build HTTP client"))
 }
@@ -906,46 +995,24 @@ fn transport_error(e: reqwest::Error) -> ReadError {
     }
 }
 
-fn validate_url(url: &str) -> Result<(), ReadError> {
-    let rest = match url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
+pub(crate) fn validate_url(url: &str) -> Result<(), ReadError> {
+    let invalid = || ReadError::new(ReadErrorCode::InvalidUrl, "RPC endpoint must be a plain http(s) URL with a host, without credentials, query or fragment.");
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.trim() != url
+        || url.chars().any(char::is_control)
     {
-        Some(r) => r,
-        None => {
-            return Err(ReadError::new(
-                ReadErrorCode::InvalidUrl,
-                "RPC endpoint must be http:// or https://",
-            ))
-        }
-    };
-    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
-        return Err(ReadError::new(
-            ReadErrorCode::InvalidUrl,
-            "RPC endpoint has no host",
-        ));
+        return Err(invalid());
     }
-    let authority = rest
-        .split(|c| c == '/' || c == '?' || c == '#')
-        .next()
-        .unwrap_or("");
-    if authority.contains('@') {
-        return Err(ReadError::new(
-            ReadErrorCode::InvalidUrl,
-            "RPC endpoint must not contain userinfo",
-        ));
-    }
-    if url.contains('?') {
-        return Err(ReadError::new(
-            ReadErrorCode::InvalidUrl,
-            "RPC endpoint must not contain query parameters",
-        ));
-    }
-    if url.contains('#') {
-        return Err(ReadError::new(
-            ReadErrorCode::InvalidUrl,
-            "RPC endpoint must not contain a fragment",
-        ));
+    let authority = url.split_once("://").unwrap().1.split(['/', '?', '#']).next().unwrap_or("");
+    let parsed = reqwest::Url::parse(url).map_err(|_| invalid())?;
+    if authority.contains('@')
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -1169,6 +1236,7 @@ mod tests {
         });
         let app = Router::new()
             .route("/", post(mock_rpc))
+            .route("/opaque-marker", post(mock_rpc))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1778,6 +1846,80 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, ReadErrorCode::BadResponse);
+    }
+
+    #[tokio::test]
+    async fn remote_read_returns_only_public_summary_and_no_endpoint() {
+        let (url, mock) = spawn_mock(with_identity(|method: &str, params: &Value| match (method, first(params)) {
+            ("eth_getBlockByNumber", "0x10") => Ok(json!({
+                "number":"0x10", "hash":b16_hash(), "parentHash":genesis_hash(),
+                "timestamp":"0x5", "transactions":[{"input":"0x1234"}],
+                "provider_private_field":"opaque-marker",
+            })),
+            ("eth_getBalance", _) => Ok(json!("0x1")),
+            ("eth_getTransactionCount", _) => Ok(json!("0x2")),
+            ("eth_getCode", _) => Ok(json!("0x6080")),
+            _ => Err((-32601, "opaque-marker".into())),
+        })).await;
+        let endpoint = format!("{url}/opaque-marker");
+        let block = query_remote(&endpoint, "1337", ReadRequest::Block {
+            selector: BlockRef::Number(16), full_tx: false,
+        }).await.unwrap();
+        assert_eq!(block["data"]["timestamp"], "0x5");
+        assert_eq!(block["chain_id"], "1337");
+        assert_eq!(block["host"], "127.0.0.1");
+        assert!(block.to_string().contains(&b16_hash()));
+        assert!(!block.to_string().contains("opaque-marker"));
+        assert!(!block.to_string().contains("transactions"));
+        let account = query_remote(&endpoint, "1337", ReadRequest::Account {
+            address: addr(), block: BlockRef::Number(16),
+        }).await.unwrap();
+        assert_eq!(account["data"]["balance"], "0x1");
+        assert_eq!(account["data"]["code_bytes"], 2);
+        assert!(account["data"].get("code").is_none());
+        assert!(calls_of(&mock).iter().all(|(method, _)| method != "anvil_nodeInfo"));
+    }
+
+    #[tokio::test]
+    async fn remote_refuses_wrong_identity_pruned_genesis_and_unsafe_requests() {
+        let (url, mock) = spawn_mock(Box::new(|method: &str, _params: &Value| match method {
+            "eth_chainId" => Ok(json!(CHAIN_ID)),
+            "eth_getBlockByNumber" => Ok(Value::Null),
+            _ => Err((-32601, "unsupported".into())),
+        })).await;
+        let request = || ReadRequest::Block { selector: BlockRef::Latest, full_tx: false };
+        assert_eq!(query_remote(&url, "1", request()).await.unwrap_err().code, ReadErrorCode::BadResponse);
+        assert_eq!(calls_of(&mock).len(), 1);
+        assert_eq!(query_remote(&url, "1337", request()).await.unwrap_err().code, ReadErrorCode::BadResponse);
+        assert!(calls_of(&mock).iter().all(|(method, _)| method != "anvil_nodeInfo"));
+        let count = calls_of(&mock).len();
+        assert_eq!(query_remote(&url, "abc", request()).await.unwrap_err().code, ReadErrorCode::InvalidInput);
+        assert_eq!(query_remote(&url, "1337", ReadRequest::Block { selector: BlockRef::Latest, full_tx: true }).await.unwrap_err().code, ReadErrorCode::MethodNotAllowed);
+        assert_eq!(query_remote(&url, "1337", ReadRequest::Simulate { call: CallRequest::default(), block: BlockRef::Latest }).await.unwrap_err().code, ReadErrorCode::MethodNotAllowed);
+        assert_eq!(query_remote(&url, "1337", ReadRequest::Block { selector: BlockRef::Hash(b16_hash()), full_tx: false }).await.unwrap_err().code, ReadErrorCode::MethodNotAllowed);
+        assert_eq!(calls_of(&mock).len(), count);
+    }
+
+    #[tokio::test]
+    async fn remote_never_follows_redirect_or_accepts_credential_urls() {
+        use axum::http::{header, HeaderValue, StatusCode};
+        let (destination, redirected) = spawn_mock(with_identity(|_: &str, _: &Value| Ok(Value::Null))).await;
+        let location: HeaderValue = destination.parse().unwrap();
+        let app = Router::new().route("/", post(move || async move {
+            (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, location)])
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let err = query_remote(&url, "1", ReadRequest::Block {
+            selector: BlockRef::Latest, full_tx: false,
+        }).await.unwrap_err();
+        assert_eq!(err.code, ReadErrorCode::BadResponse);
+        assert!(!err.message.contains(&url));
+        assert!(calls_of(&redirected).is_empty());
+        for candidate in [format!("http://@{}", &url[7..]), format!("{url}?key=disposable"), format!("{url}#marker")] {
+            assert_eq!(validate_url(&candidate).unwrap_err().code, ReadErrorCode::InvalidUrl);
+        }
     }
 
     #[tokio::test]

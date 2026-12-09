@@ -153,15 +153,53 @@ fn check_json_size(value: &Value, message: &str) -> Result<(), ForkError> {
 
 /// Caller must verify its receiver and enforce timeouts; a blocked callback cannot be interrupted here.
 #[derive(Clone)]
-pub struct ForkRpcCapability(
-    Arc<dyn Fn(&str, Value, Duration) -> Result<Value, ForkError> + Send + Sync>,
-);
+pub struct ForkRpcCapability {
+    call: Arc<dyn Fn(&str, Value, Duration) -> Result<Value, ForkError> + Send + Sync>,
+    anchor: Option<ForkAnchor>,
+}
+
+fn pinned_request(anchor: &ForkAnchor, method: &str, params: &Value) -> Result<(), ForkError> {
+    let items = params.as_array().ok_or_else(|| error("fork RPC parameters must be an array"))?;
+    match method {
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
+            let expected = if method == "eth_getStorageAt" { 3 } else { 2 };
+            if items.len() != expected || !items[0].as_str().is_some_and(|value| address(value).is_ok_and(|address| format!("{address:#x}") == value)) {
+                return Err(error("fork RPC address or parameter count is invalid"));
+            }
+            if method == "eth_getStorageAt" && !items[1].as_str().is_some_and(|slot| quantity(slot).is_ok_and(|value| format!("0x{value:x}") == slot)) {
+                return Err(error("fork RPC storage slot is invalid"));
+            }
+            if items[expected - 1] != json!({"blockHash":anchor.hash,"requireCanonical":true}) {
+                return Err(error("fork RPC state read must use the immutable anchor hash"));
+            }
+        }
+        "eth_getBlockByHash" => {
+            if items.len() != 2 || items[1] != false || !items[0].as_str().is_some_and(|value| hash(value).is_ok_and(|hash| format!("{hash:#x}") == value)) {
+                return Err(error("fork RPC ancestry read must request a canonical hash without transactions"));
+            }
+        }
+        _ => return Err(error("pinned fork RPC method is not permitted")),
+    }
+    Ok(())
+}
 
 impl ForkRpcCapability {
     pub fn new(
         call: impl Fn(&str, Value, Duration) -> Result<Value, ForkError> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(call))
+        Self { call: Arc::new(call), anchor: None }
+    }
+
+    /// Once metadata has been validated, this capability cannot issue mutable/latest state reads.
+    pub fn with_anchor(mut self, anchor: ForkAnchor) -> Result<Self, ForkError> {
+        if self.anchor.is_some() || anchor.chain_id != 1
+            || hash(&anchor.hash).is_err()
+            || hash(&anchor.genesis_hash)? != hash("0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3")?
+        {
+            return Err(error("invalid or already pinned fork RPC anchor"));
+        }
+        self.anchor = Some(anchor);
+        Ok(self)
     }
 
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, ForkError> {
@@ -182,16 +220,30 @@ impl ForkRpcCapability {
         if timeout.is_zero() {
             return Err(error("fork RPC deadline exceeded"));
         }
+        if let Some(anchor) = &self.anchor {
+            pinned_request(anchor, method, &params)?;
+        }
         check_json_size(&params, "fork RPC request exceeds size limit")?;
         let _guard = CallbackGuard::enter()?;
         let started = Instant::now();
-        let result = (self.0)(method, params, timeout)?;
+        let result = (self.call)(method, params.clone(), timeout)?;
         if started.elapsed() >= timeout {
             return Err(error("fork RPC deadline exceeded"));
         }
         check_json_size(&result, "fork RPC response exceeds size limit")?;
         if result.is_null() {
             return Err(error("fork RPC missing result"));
+        }
+        if let Some(anchor) = &self.anchor {
+            if method == "eth_getBlockByHash" {
+                let object = result.as_object().ok_or_else(|| error("fork RPC ancestry result must be an object"))?;
+                let returned_hash = object.get("hash").and_then(Value::as_str).ok_or_else(|| error("fork RPC ancestry hash missing"))?;
+                let number = object.get("number").and_then(Value::as_str).ok_or_else(|| error("fork RPC ancestry number missing"))?;
+                if hash(returned_hash)? != hash(params[0].as_str().unwrap_or_default())?
+                    || u64_quantity(number).map_or(true, |number| number > anchor.number || anchor.number - number > 256) {
+                    return Err(error("fork RPC ancestry is outside the immutable anchor"));
+                }
+            }
         }
         Ok(result)
     }
@@ -865,6 +917,30 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(rpc.call("eth_getBalance", json!([]), RPC_TIMEOUT).unwrap_err().0.contains("response exceeds size limit"));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pinned_capability_rejects_latest_mutation_and_wrong_ancestry() {
+        let config = synthetic_config();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&calls);
+        let rpc = ForkRpcCapability::new(move |method, _, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(if method == "eth_getBlockByHash" {
+                json!({"hash": format!("0x{}", "44".repeat(32)), "number": "0x1312d00"})
+            } else { json!("0x1") })
+        }).with_anchor(config.anchor.clone()).unwrap();
+        let address = format!("0x{}", "00".repeat(20));
+        let selector = json!({"blockHash":config.anchor.hash,"requireCanonical":true});
+        assert!(rpc.call("eth_getBalance", json!([address, "latest"]), RPC_TIMEOUT).is_err());
+        assert!(rpc.call("eth_getStorageAt", json!([address, "0x00", selector]), RPC_TIMEOUT).is_err());
+        assert!(rpc.call("eth_sendTransaction", json!([]), RPC_TIMEOUT).is_err());
+        assert!(rpc.call("eth_chainId", json!([]), RPC_TIMEOUT).is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(rpc.call("eth_getBalance", json!([address, selector]), RPC_TIMEOUT).unwrap(), json!("0x1"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(rpc.call("eth_getBlockByHash", json!([format!("0x{}", "11".repeat(32)), false]), RPC_TIMEOUT).is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]

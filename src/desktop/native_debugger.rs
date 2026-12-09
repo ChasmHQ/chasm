@@ -590,7 +590,10 @@ impl ConsoleOperation {
         {
             return None;
         }
-        if envelope.generation != self.generation && !self.allow_generation_change {
+        if envelope.generation != self.generation
+            && (!self.allow_generation_change
+                || self.generation.checked_add(1) != Some(envelope.generation))
+        {
             return Some(Err(
                 "Debugger generation changed before this command completed.".into(),
             ));
@@ -1960,6 +1963,22 @@ mod tests {
         );
         assert!(!state.debug.pending());
         assert!(state.debug.can_command());
+    }
+
+    #[test]
+    fn console_restart_requires_exact_next_generation() {
+        let (state, _) = fixture_state();
+        let baseline = state.debug.envelope.as_ref().unwrap();
+        let restart = ConsoleOperation::new(1, "navigate", json!({"action":"restart"}), baseline);
+        let ordinary = ConsoleOperation::new(2, "navigate", json!({"action":"step_opcode"}), baseline);
+        let mut next = baseline.clone();
+        next.generation += 2;
+        next.revision += 1;
+        next.sequence += 1;
+        assert!(restart.completion(&next).unwrap().is_err());
+        next.generation -= 1;
+        assert!(restart.completion(&next).unwrap().is_ok());
+        assert!(ordinary.completion(&next).unwrap().is_err());
     }
 
     #[test]

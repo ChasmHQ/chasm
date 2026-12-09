@@ -196,6 +196,10 @@ mod cli_tests {
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if let Some(status) = desktop::foundry_launcher::launcher_entry(&args) {
+        std::process::exit(status);
+    }
     if args.first().is_some_and(|arg| arg == "cli") {
         std::process::exit(run_terminal_debugger(&args[1..]));
     }

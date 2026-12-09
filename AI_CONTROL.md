@@ -15,7 +15,8 @@ The panel announces a random loopback port. The production API is `http://127.0.
 | Read state, artifacts, jobs, view queries (`contracts.view`, `contracts.deploy_form` (the constructor form of an undeployed tab), `macros.state`, `debugger.state`) | Yes | Yes | Yes |
 | Analysis (`/analyze`: pinned chain reads, eth_call, cases) | Yes | Yes | Yes |
 | UI control: navigate, select, edit drafts, attach, simulate, trace, storage read, macro edit/validate, panels | No | Yes | Yes |
-| Chain and build: deploy, send, compile, dev signer, snapshot, revert, mine, warp, macro run | No | One local approval per action | Yes |
+| Chain and build: compile, dev signer, snapshot, revert, mine, warp, macro dry-run | No | One local approval per action | Yes |
+| Send, Deploy, and Macro runs that are not dry-runs | No | One local approval per action | One local approval per action |
 | Debugger: launch, start, step, evaluate, console, cancel; record or navigate a step trace; save/open captures | No | No | Yes |
 | Change step-debugger presentation (`debugger.trace.view`) | No | Yes | Yes |
 | `ui.screenshot` (PNG of the main window) | No | No | Yes |
@@ -26,7 +27,7 @@ The panel announces a random loopback port. The production API is `http://127.0.
 Never available at any tier, because no command exists for them:
 - reading or entering private keys, mnemonics or keystore passwords; keystore unlock, create, export or delete (use `wallet.dev_account` for the public Anvil test accounts);
 - pairing, tiers, revocation and approval decisions;
-- signing against any node other than the workspace-owned local Anvil.
+- signing against any node other than the workspace-owned local Anvil. Live Wallet is a separate local UI flow: its review and Sign & Send actions cannot be invoked through an AI client, Macro, or debugger.
 
 A screenshot is refused while the AI access panel, a pairing token or an approval is on screen. Full clients get 600 requests per minute, other tiers 120.
 

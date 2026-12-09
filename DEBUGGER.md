@@ -117,7 +117,7 @@ trace ends there.
 - **Float** and **Dock** on the Opcodes, State and Console headers move a pane out of the view: into its own window, or into a dock zone next to the source. It then moves, stacks and maximizes like any other pane, and the place is saved with the layout. Closing a floating panel window returns it to the previous dock; **Hide panel** hides it instead. If a pending operation blocks docking, the floating panel remains open and a notice explains why. Use Panels or Reset layout to show a hidden panel again. Native window minimize is a separate OS action.
 - Splitters expose an accessible slider name and value and support arrow keys along their resizing axis. Blocked splitters ignore pointer, keyboard and accessibility actions. Slint's native tooltip is hover-triggered; keyboard-focus tooltip visibility and screen-reader behavior have not yet been verified in a native Windows session. An ignored Windows UI Automation fixture is available to check the production controls in a contained test child, but the native UIA fixture has not been run. It requires explicit opt-in and a dedicated interactive test session, not the user's active desktop. Compiling it does not establish that Windows UIA or a screen reader exposed the controls correctly. The separate synthetic accessibility metadata test `accessible_panel_controls_expose_state_and_guard_actions` requires `SLINT_EMIT_DEBUG_INFO=1` at build time and a rebuilt test binary; setting it only when running the test does not supply Slint element metadata. Neither fixture's result was verified for this documentation update.
 
-  In a **dedicated interactive Windows test session**, from the Chasm directory, set `CHASM_UIA_ISOLATED_SESSION=I_ACCEPT_NATIVE_UI_WINDOW` for the test process and run `powershell -NoProfile -ExecutionPolicy Bypass -File ../.review-scripts/cargo-limited.ps1 test --features staging --bin chasm-desktop-stage native_uia_in_contained_child --offline -j 8 -- --ignored`. This checks the fixture's UIA subtree; it does not test a screen reader, native keyboard navigation, minimize/restore, or application flows. Use the appropriate wrapper path if your checkout is elsewhere.
+  In a **dedicated interactive Windows test session**, from the Chasm directory, set `CHASM_UIA_ISOLATED_SESSION=I_ACCEPT_NATIVE_UI_WINDOW` for the test process and run `powershell -NoProfile -ExecutionPolicy Bypass -File ../.review-scripts/cargo-limited.ps1 test --features staging --bin chasm-desktop-stage native_uia_in_contained_child --offline -j 8 -- --ignored`. The fixture minimizes and restores only its verified child window, then reacquires its UIA subtree and checks roles, focus and actions. It does not test Narrator, physical keyboard navigation, or application flows. After the fixture, verify Narrator separately in the same dedicated session: tab through the debugger controls, check the splitter's name and value before and after resizing, then float a panel and verify focus on minimize, restore and close. Do not run these checks on the active desktop. Use the appropriate wrapper path if your checkout is elsewhere.
 - **Panels > Trace debugger layout (sevm)** arranges them like the sevm TUI: opcodes left, source in the middle, machine state right, console below.
 
 ## Console
@@ -235,21 +235,29 @@ The Python worker is only used when explicitly requested: `--debugger-python PAT
 selects an interpreter directly, while `--debugger-legacy-python` selects
 `CHASM_DEBUGGER_PYTHON` or that worker directory's `.venv` interpreter.
 
+For a chain supplied by an event organizer, **Investigation → Remote RPC** reads public
+block and account summaries from a process-local environment alias. It does not start an
+Anvil fork, rebind the workspace, import a signer, or create a debugger capture. See
+[Inspect an event-provided RPC](README.md#inspect-an-event-provided-rpc) for the distinction
+between inspecting the remote chain and debugging on a local fork.
+
 The node's recorded-trace debugger remains separate and read-only: its backward navigation
 is not presented as REVM reverse execution. GUI and terminal debugger sessions are also
 separate sessions, even when both use the same native backend. Python `.py` drivers still
 need an interpreter and are not supported as native MCP targets. The native debugger is
 not yet proven 1:1 in every edge case. In the native CLI, local/Foundry reset is rejected
 when a fresh chain cannot be reconstructed safely; an active transaction or a finished
-run outside the Foundry driver boundary cannot reset into its old state. Replay reset
-is disabled, not a way to reconstruct a prior fork run. The separate Anvil replay-node
-path stays disabled (fail-closed) until endpoint ownership is established; the broker
-prototype was rolled back, not shipped as an ownership guarantee. Offline capture
-replay is distinct and depends on a usable witness. An internal, experimental fork RPC
-callback accepts only read-only methods and checks a deadline after the call returns;
-it cannot interrupt a blocked callback. It holds the witness lock across remote reads,
-rejects callback reentry, and fails closed if another thread cannot acquire that lock.
-This path has not been verified end-to-end. A fork execution failure invalidates its session and
+run outside the Foundry driver boundary cannot reset into its old state. For a Windows
+native Foundry session, the gateway offers Restart only when the worker reports its
+compiled build identity and the current breakpoints can be reconstructed. It confirms
+old-worker cleanup before starting a fresh worker, which refuses a changed compiled build
+before deploy or `setUp`. Restart does not roll back external host effects. Replay reset
+remains disabled. The separate Anvil replay-node path remains fail-closed until the desktop
+installs the owned endpoint for the entire worker session. Offline capture replay is distinct
+and depends on a usable witness. The Windows worker pipe supports internal, read-only replay
+callbacks with bounded I/O, correlation IDs and state reads pinned to the fork anchor. The
+core callback contract by itself cannot interrupt arbitrary blocking host code and does not
+establish production Anvil ownership. A fork execution failure invalidates its session and
 requires a restart or a new session; the GUI discards stale snapshots on
 `session_invalid`. A finished native Foundry status
 reports transaction success separately from the runner's `ok`; this extends the older
@@ -281,9 +289,13 @@ Job). Forge's cleanup owner is created immediately after spawn, before Job assig
 or output collection. A panic caught in those build stages triggers cleanup. If cleanup
 fails or itself panics, the controller retains the child, Job, temporary directory and
 worker runtime for an explicit retry. An uncaught panic outside these boundaries can
-still leave cleanup unconfirmed. On Windows, Forge is still spawned before Job assignment,
-leaving a window in which descendants may escape containment; even a later child exit
-does not prove they stopped. After
+still leave cleanup unconfirmed. On Windows, Chasm starts a suspended Forge launcher
+without inherited handles and assigns it to a Job before it can spawn Forge. The launcher
+rechecks the reviewed workspace and uses a private named pipe with peer PID checks.
+A successful report requires the launcher to exit successfully and the Job to be empty.
+Forge is resolved from `%USERPROFILE%\.foundry\bin\forge.exe` or an explicit absolute
+`CHASM_FORGE_EXE` pointing to a regular `forge.exe` outside the project and temporary tree.
+The Job is not a filesystem or network sandbox. After
 an ordinary close with unconfirmed cleanup, the UI stays open; on a subsequent normal
 close it retries only when `cleanup_retry_available` returns `Some(true)`. If the UI
 fails instead, the app keeps monitoring and requests one retry only after the native

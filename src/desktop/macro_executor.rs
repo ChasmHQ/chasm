@@ -18,6 +18,7 @@ const LOCAL_RPC: &str = "http://127.0.0.1:8545";
 struct Authority {
     state: Arc<Mutex<DesktopState>>,
     token: runner::ExecutionToken,
+    chain_id: u64,
 }
 
 impl ContextAuthority for Authority {
@@ -31,6 +32,7 @@ impl ContextAuthority for Authority {
             && !state.transition_pending()
             && state.workspace_epoch == token.workspace_epoch
             && state.network_epoch == token.network_epoch
+            && state.known_execution_chain_id() == Some(self.chain_id)
             && state.rpc == LOCAL_RPC
             && state.owned_node.as_ref().is_some_and(|node| node.authorizes_loopback(8545))
     }
@@ -152,6 +154,10 @@ impl OwnedControls for Controls {
     }
 }
 
+fn signing_chain_id(state: &DesktopState) -> Result<u64, ExecutionFailure> {
+    state.known_execution_chain_id().ok_or(ExecutionFailure::StaleContext)
+}
+
 pub struct TrustedMacroExecutor {
     state: Arc<Mutex<DesktopState>>,
     foundry: Arc<FoundryController>,
@@ -208,13 +214,14 @@ impl MacroExecutor for TrustedMacroExecutor {
                 {
                     return Err(ExecutionFailure::StaleContext);
                 }
+                let chain_id = signing_chain_id(&state_guard)?;
                 (
-                    Authority { state: state.clone(), token: request.token.clone() },
+                    Authority { state: state.clone(), token: request.token.clone(), chain_id },
                     Signers { active_key: state_guard.wallet_key.clone(), active_address: (!state_guard.wallet_address.is_empty()).then(|| state_guard.wallet_address.clone()) },
                     state_guard.mutation_gate.clone(),
                     request.token.clone(),
                     state_guard.active,
-                    state_guard.execution_chain_id(),
+                    chain_id,
                     state_guard.keystores_blocked(),
                 )
             };
@@ -243,5 +250,32 @@ impl MacroExecutor for TrustedMacroExecutor {
                 .map_err(|_| ExecutionFailure::Failed)?;
             Ok(ExecutionOutput { report, step_ids })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::network::NetworkIdentity;
+
+    #[test]
+    fn macro_signing_refuses_unpinned_chain_identity() {
+        let state = DesktopState::welcome();
+        assert!(matches!(signing_chain_id(&state), Err(ExecutionFailure::StaleContext)));
+    }
+
+    #[test]
+    fn macro_signing_uses_pinned_chain_identity() {
+        let mut state = DesktopState::welcome();
+        state.network_identity = Some(NetworkIdentity {
+            profile_id: String::new(),
+            source_chain_id: None,
+            fork_block: None,
+            anchor_hash: None,
+            execution_chain_id: 31337,
+        });
+        assert_eq!(signing_chain_id(&state).unwrap(), 31337);
+        state.network_identity = None;
+        assert!(matches!(signing_chain_id(&state), Err(ExecutionFailure::StaleContext)));
     }
 }

@@ -6,7 +6,7 @@
 //! fork modes are routed to the native driver; supported chain and witness limits still
 //! apply and must be checked independently for each mode.
 
-use std::io::{BufRead, Write};
+use std::{io::{BufRead, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use revm::primitives::U256;
 use serde_json::{Map, Value};
@@ -33,6 +33,8 @@ pub struct WebService {
     rpc_env: Option<String>,
     storage_slots: Vec<U256>,
     execution_outcome: bool,
+    owned_bridge: Option<super::owned_rpc::RpcBridge>,
+    owned_session: Option<Arc<AtomicBool>>,
 }
 
 impl Default for WebService {
@@ -94,7 +96,20 @@ fn is_word(character: char) -> bool {
 
 impl WebService {
     pub fn new() -> Self {
-        Self { driver: DebugDriver::new(), active: false, closed: false, rpc_env: None, storage_slots: vec![U256::ZERO], execution_outcome: false }
+        Self { driver: DebugDriver::new(), active: false, closed: false, rpc_env: None, storage_slots: vec![U256::ZERO], execution_outcome: false, owned_bridge: None, owned_session: None }
+    }
+
+    pub fn with_owned_bridge(bridge: super::owned_rpc::RpcBridge) -> Self {
+        let mut service = Self::new();
+        service.owned_bridge = Some(bridge);
+        service
+    }
+
+    fn revoke_owned_session(&mut self) {
+        if let Some(active) = self.owned_session.take() {
+            if let Some(bridge) = &self.owned_bridge { bridge.revoke_session(&active); }
+            else { active.store(false, Ordering::Release); }
+        }
     }
 
     /// `message`: redact the RPC endpoint and any URL, bounded to 2048 characters.
@@ -149,6 +164,10 @@ impl WebService {
     fn hello(&mut self, params: &Map<String, Value>) -> Result<Json, WebError> {
         fields(params, &["execution_schema"], &[])?;
         let mut capabilities = Json::obj([("modes", Json::from(MODES.to_vec())), ("pause", Json::Bool(false))]);
+        if self.owned_bridge.is_some() {
+            capabilities.set("owned_replay_rpc", Json::Bool(true));
+            capabilities.set("foundry_build_identity", Json::from(crate::driver::FOUNDRY_BUILD_IDENTITY));
+        }
         if let Some(schema) = params.get("execution_schema") {
             if schema.as_str() != Some(crate::driver::EXECUTION_OUTCOME_SCHEMA) {
                 return Err(WebError::new("invalid_params", "unsupported execution outcome schema"));
@@ -168,9 +187,9 @@ impl WebService {
         let mode = choice(params, "mode", &["offline", "replay", "fork", "foundry", "local"])?;
         let allowed: &[&str] = match mode.as_str() {
             "offline" => &["mode", "build_info_path", "capture_path"],
-            "replay" => &["mode", "build_info_path", "capture_path", "tx_hash", "rpc_env"],
+            "replay" => &["mode", "build_info_path", "capture_path", "tx_hash", "rpc_env", "rpc_capability"],
             "fork" => &["mode", "build_info_path", "block_number", "rpc_env", "to", "caller", "data", "value", "gas", "nonce", "gas_price"],
-            "foundry" => &["mode", "target_path", "match", "pause_at_entry", "breakpoints"],
+            "foundry" => &["mode", "target_path", "match", "pause_at_entry", "breakpoints", "foundry_build_identity", "expected_build_identity"],
             _ => &["mode"],
         };
         fields(params, allowed, &[])?;
@@ -192,13 +211,21 @@ impl WebService {
         if let Some(hash) = params.get("tx_hash") {
             hex_data(hash, "tx_hash", Some(32), 65_536)?;
         }
+        let owned = params.get("rpc_capability") == Some(&Value::Bool(true));
+        if params.contains_key("rpc_capability") && !owned {
+            return Err(WebError::new("invalid_params", "rpc_capability must be true"));
+        }
+        if owned && (mode != "replay" || self.owned_bridge.is_none() || !params.contains_key("tx_hash")
+            || params.contains_key("rpc_env") || params.contains_key("capture_path")) {
+            return Err(WebError::new("invalid_params", "owned replay requires a worker pipe, tx_hash and no endpoint or capture"));
+        }
         if mode == "offline" || mode == "replay" {
             let offline = params.get("capture_path").and_then(Value::as_str).is_some_and(|path| !path.is_empty());
             if offline {
                 if params.contains_key("tx_hash") || params.contains_key("rpc_env") {
                     return Err(WebError::new("invalid_params", "capture replay cannot include tx_hash or rpc_env"));
                 }
-            } else if mode == "offline" || !(params.contains_key("tx_hash") && params.contains_key("rpc_env")) {
+            } else if mode == "offline" || !(params.contains_key("tx_hash") && (owned || params.contains_key("rpc_env"))) {
                 return Err(WebError::new("invalid_params", "provide capture_path or both tx_hash and rpc_env"));
             }
         }
@@ -234,13 +261,34 @@ impl WebService {
                 return Err(WebError::new("invalid_params", format!("breakpoints must be at most {MAX_LAUNCH_BREAKPOINTS} locations (File.sol:LINE, *PC or a function name)")));
             }
         };
+        let identity_requested = params.get("foundry_build_identity").and_then(Value::as_str)
+            == Some(crate::driver::FOUNDRY_BUILD_IDENTITY) && self.owned_bridge.is_some();
+        if params.contains_key("foundry_build_identity") && !identity_requested {
+            return Err(WebError::new("invalid_params", "unsupported Foundry build identity contract"));
+        }
+        let expected_identity = if let Some(value) = params.get("expected_build_identity") {
+            Some(value.as_str().filter(|identity| identity_requested && identity.strip_prefix("sha256:")
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())))
+                .ok_or_else(|| WebError::new("invalid_params", "invalid expected Foundry build identity"))?)
+        } else {
+            None
+        };
         if mode == "foundry" && self.driver.has_active_session() {
             return Err(WebError::new("start_failed", crate::driver::FOUNDRY_ACTIVE_SESSION));
         }
+        self.revoke_owned_session();
         self.active = false;
         self.rpc_env = params.get("rpc_env").and_then(Value::as_str).map(str::to_string);
         self.storage_slots = vec![U256::ZERO];
-        let started = if mode == "foundry" {
+        let mut build_identity = None;
+        let started = if owned {
+            let (rpc, active) = self.owned_bridge.as_ref().expect("validated owned bridge").session();
+            self.owned_session = Some(active);
+            self.driver.start_owned_replay(
+                params["tx_hash"].as_str().unwrap_or_default(),
+                params.get("build_info_path").and_then(Value::as_str), rpc,
+            ).map(|_| ())
+        } else if mode == "foundry" {
             let options = StartOptions {
                 match_function: params.get("match").and_then(Value::as_str).map(str::to_string),
                 safe_foundry: true,
@@ -249,7 +297,8 @@ impl WebService {
                 ..StartOptions::default()
             };
             let target = params["target_path"].as_str().unwrap_or_default().to_string();
-            self.driver.start(&target, options).map(|_| ())
+            self.driver.start_foundry_launch(&target, options, identity_requested.then_some(expected_identity))
+                .map(|(_, identity)| { build_identity = identity; })
         } else if mode == "fork" {
             let text_of = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_string);
             let value = word(params.get("value").unwrap_or(&Value::String("0".to_string())), "value")?;
@@ -279,9 +328,17 @@ impl WebService {
             self.active = true;
             self.snapshot(&Map::new()).map_err(|error| DriverError::new(error.message))
         }) {
-            Ok(snapshot) => Ok(snapshot),
+            Ok(mut snapshot) => {
+                if let Some(identity) = build_identity {
+                    snapshot.set("build_identity", Json::from(identity));
+                    snapshot.set("automatic_breakpoints", Json::Arr(self.driver.automatic_foundry_breakpoints()
+                        .iter().copied().map(Json::from).collect()));
+                }
+                Ok(snapshot)
+            }
             Err(error) => {
                 self.active = false;
+                self.revoke_owned_session();
                 self.driver.stop();
                 Err(WebError::new("start_failed", self.message(&error.message)))
             }
@@ -571,6 +628,7 @@ impl WebService {
 
     fn shutdown(&mut self, params: &Map<String, Value>) -> Result<Json, WebError> {
         fields(params, &[], &[])?;
+        self.revoke_owned_session();
         self.driver.stop();
         self.active = false;
         self.closed = true;
@@ -640,6 +698,35 @@ fn error_response(request_id: &str, code: &str, message: &str) -> Json {
     Json::obj([("id", Json::from(request_id)), ("error", Json::obj([("code", Json::from(code)), ("message", Json::from(message))]))])
 }
 
+/// The same authenticated pipe carries one internal RPC exchange while a JSONL
+/// request is dispatched. No callback is installed for the legacy stdio worker.
+pub fn serve_owned(bridge: super::owned_rpc::RpcBridge) -> std::io::Result<()> {
+    let mut service = WebService::with_owned_bridge(bridge.clone());
+    let result = (|| {
+        while !service.closed {
+            let Some((line, oversized)) = bridge.read_request()? else { break };
+            let request_id = if oversized { None } else {
+                std::str::from_utf8(&line).ok()
+                    .and_then(|text| super::jsonl::parse_request(text).ok())
+                    .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned))
+            };
+            let request_guard = bridge.enter(request_id.as_deref());
+            let response = if oversized {
+                error_response("", "invalid_request", "request exceeds maximum JSONL byte length").dumps()
+            } else {
+                handle_line(&line, &mut service)
+            };
+            drop(request_guard);
+            bridge.write_response(&response)?;
+        }
+        Ok(())
+    })();
+    service.revoke_owned_session();
+    bridge.revoke();
+    service.driver.stop();
+    result
+}
+
 /// `serve`: read lines, answer each, stop on EOF or shutdown, then stop the driver.
 pub fn serve<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> std::io::Result<()> {
     let mut service = WebService::new();
@@ -664,6 +751,18 @@ pub fn serve<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_replay_cannot_be_requested_on_legacy_stdio() {
+        let mut service = WebService::new();
+        let response = service.start(&serde_json::json!({
+            "mode":"replay", "tx_hash":format!("0x{}", "11".repeat(32)), "rpc_capability":true
+        }).as_object().unwrap().clone()).unwrap_err();
+        assert_eq!(response.code, "invalid_params");
+        assert!(response.message.contains("worker pipe"));
+        let hello = service.hello(&Map::new()).unwrap();
+        assert!(hello.get("capabilities").and_then(|capabilities| capabilities.get("owned_replay_rpc")).is_none());
+    }
 
     #[test]
     fn redacts_urls_like_the_python_regex() {

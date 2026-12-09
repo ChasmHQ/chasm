@@ -22,7 +22,7 @@ use windows::Win32::{
             UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_InvokePatternId,
             UIA_RangeValuePatternId, UIA_SliderControlTypeId,
         },
-        WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
+        WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE},
     },
 };
 use windows_sys::Win32::{
@@ -175,15 +175,40 @@ fn read_frame(child: &mut Child, read: Handle) -> Result<usize, String> {
     }
 }
 
-fn inspect(hwnd_value: usize, child_pid: u32) -> Result<(), String> {
-    let hwnd = HWND(hwnd_value as *mut _);
+fn check_owned_window(hwnd: HWND, child_pid: u32) -> Result<(), String> {
     let mut actual_pid = 0;
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
         || unsafe { GetWindowThreadProcessId(hwnd, Some(&mut actual_pid)) } == 0
         || actual_pid != child_pid {
         return Err("HWND does not belong to the contained fixture child".into());
     }
-    // The COM apartment and every UIA element live on this worker thread.
+    Ok(())
+}
+
+fn check_minimize_restore(hwnd: HWND, child_pid: u32) -> Result<(), String> {
+    for (command, minimized) in [(SW_MINIMIZE, true), (SW_RESTORE, false)] {
+        check_owned_window(hwnd, child_pid)?;
+        if !unsafe { ShowWindowAsync(hwnd, command) }.as_bool() {
+            return Err("Could not queue the fixture window state change".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            check_owned_window(hwnd, child_pid)?;
+            if unsafe { IsIconic(hwnd) }.as_bool() == minimized { break; }
+            if Instant::now() >= deadline {
+                return Err(format!("Fixture window did not reach minimized={minimized}"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    Ok(())
+}
+
+fn inspect(hwnd_value: usize, child_pid: u32) -> Result<(), String> {
+    let hwnd = HWND(hwnd_value as *mut _);
+    check_minimize_restore(hwnd, child_pid)?;
+    // Reacquire the UIA root after restoring the fixture window. The COM
+    // apartment and every UIA element live on this worker thread.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let result = inspect_subtree(hwnd_value, child_pid);

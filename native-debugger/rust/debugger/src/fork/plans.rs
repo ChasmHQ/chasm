@@ -206,7 +206,9 @@ impl ForkPlan {
 
     pub fn with_rpc(metadata: &Json, rpc: chasm_revm_core::ForkRpcCapability, witness: Option<Json>, baseline_report: Option<Json>) -> ForkResult<Self> {
         let mut plan = Self::new(metadata, None, witness, baseline_report)?;
-        plan.rpc = Some(rpc);
+        let anchor = plan.metadata.get("anchor").ok_or_else(|| ForkError("missing fork anchor".into()))?;
+        let anchor = serde_json::from_str(&anchor.dumps_sorted()).map_err(|_| ForkError("invalid fork anchor".into()))?;
+        plan.rpc = Some(rpc.with_anchor(anchor).map_err(|_| ForkError("invalid fork anchor".into()))?);
         Ok(plan)
     }
 

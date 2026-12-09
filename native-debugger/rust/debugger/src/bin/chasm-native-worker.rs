@@ -20,18 +20,23 @@ fn main() {
             || !name.to_string_lossy().starts_with(r"\\.\pipe\chasm-debugger-") {
             std::process::exit(2);
         }
-        let Ok(mut pipe) = std::fs::OpenOptions::new().read(true).write(true).open(name) else {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
             std::process::exit(2);
         };
+        let runtime = std::sync::Arc::new(runtime);
+        let Ok(pipe) = (|| {
+            let _entered = runtime.enter();
+            tokio::net::windows::named_pipe::ClientOptions::new().open(name)
+        })() else { std::process::exit(2) };
         use std::os::windows::io::AsRawHandle;
         let mut server_pid = 0;
         if unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) } == 0
             || server_pid != parent_pid {
             std::process::exit(3);
         }
-        let Ok(input) = pipe.try_clone() else { std::process::exit(2) };
-        let mut input = std::io::BufReader::new(input);
-        let _ = chasm_debugger::web::service::serve(&mut input, &mut pipe);
+        let (input, output) = tokio::io::split(pipe);
+        let bridge = chasm_debugger::web::owned_rpc::RpcBridge::new(input, output, runtime);
+        let _ = chasm_debugger::web::service::serve_owned(bridge);
         return;
     }
     let stdin = std::io::stdin();

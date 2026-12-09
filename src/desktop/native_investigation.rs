@@ -1,5 +1,5 @@
 use super::application::{self, AppError, Context};
-use super::chain_read::{BlockRef, CallRequest, ReadRequest};
+use super::chain_read::{self, BlockRef, CallRequest, ReadRequest};
 use super::investigation::{AnalysisRequest, Investigation};
 use super::platform;
 use super::{DesktopState, InvestigationData, InvestigationLogic, InvestigationRow, MainWindow};
@@ -57,6 +57,8 @@ struct Drafts {
     compare_left: String,
     compare_right: String,
     import: String,
+    remote_alias: String,
+    remote_chain_id: String,
 }
 
 impl Drafts {
@@ -74,6 +76,8 @@ impl Drafts {
             "compare-left" => &mut self.compare_left,
             "compare-right" => &mut self.compare_right,
             "import-input" => &mut self.import,
+            "remote-alias" => &mut self.remote_alias,
+            "remote-chain-id" => &mut self.remote_chain_id,
             _ => return false,
         };
         *target = value;
@@ -91,6 +95,8 @@ struct ViewModel {
     detail_title: String,
     output: String,
     inventory_summary: String,
+    remote_output: String,
+    remote_revision: u64,
     loaded_case: String,
     drafts: Drafts,
     history: Vec<Value>,
@@ -119,6 +125,8 @@ impl Default for ViewModel {
             detail_title: String::new(),
             output: String::new(),
             inventory_summary: String::new(),
+            remote_output: String::new(),
+            remote_revision: 0,
             loaded_case: String::new(),
             drafts: Drafts {
                 block: "latest".into(),
@@ -309,6 +317,7 @@ fn project(ui: &MainWindow, model: &ViewModel) {
     data.set_detail_title(model.detail_title.clone().into());
     data.set_output(model.output.clone().into());
     data.set_inventory_summary(model.inventory_summary.clone().into());
+    data.set_remote_output(model.remote_output.clone().into());
     data.set_case_loaded(model.case.is_some());
     data.set_loaded_case(model.loaded_case.clone().into());
     data.set_captures(project_rows(&model.capture_rows));
@@ -329,6 +338,8 @@ fn project(ui: &MainWindow, model: &ViewModel) {
     data.set_compare_left(model.drafts.compare_left.clone().into());
     data.set_compare_right(model.drafts.compare_right.clone().into());
     data.set_import_input(model.drafts.import.clone().into());
+    data.set_remote_alias(model.drafts.remote_alias.clone().into());
+    data.set_remote_chain_id(model.drafts.remote_chain_id.clone().into());
 }
 
 fn project_rows(rows: &[Row]) -> slint::ModelRc<InvestigationRow> {
@@ -496,13 +507,22 @@ fn wire_callbacks(ui: &MainWindow, view: ViewRef, controller: Arc<Controller>) {
             if !accepts_host(&host, &held) {
                 return;
             }
-            let changed = held
-                .model
-                .lock()
-                .unwrap()
-                .drafts
-                .edit(field.as_str(), value.to_string());
+            let remote_field = matches!(field.as_str(), "query-input" | "block-input" | "remote-alias" | "remote-chain-id");
+            let changed = {
+                let mut model = held.model.lock().unwrap();
+                let changed = model.drafts.edit(field.as_str(), value.to_string());
+                if changed && remote_field {
+                    model.remote_revision = model.remote_revision.wrapping_add(1);
+                    model.remote_output.clear();
+                }
+                changed
+            };
             if changed {
+                if remote_field {
+                    if let Some(ui) = host.upgrade() {
+                        ui.global::<InvestigationData>().set_remote_output("".into());
+                    }
+                }
                 refresh_except(Some(host.generation));
             }
         });
@@ -594,6 +614,35 @@ fn wire_callbacks(ui: &MainWindow, view: ViewRef, controller: Arc<Controller>) {
         }
         match block_ref(&block) {
             Ok(block) => dispatch(&held, ReadRequest::Simulate { call, block }),
+            Err(message) => fail(&held, message),
+        }
+    });
+
+    let host = view.clone();
+    let held = controller.clone();
+    ui.global::<InvestigationLogic>().on_run_remote_block(move || {
+        if !accepts_host(&host, &held) { return; }
+        let query = held.model.lock().unwrap().drafts.query.trim().to_string();
+        match block_ref(&query) {
+            Ok(selector) => dispatch_remote(&held, ReadRequest::Block { selector, full_tx: false }),
+            Err(message) => fail(&held, message),
+        }
+    });
+
+    let host = view.clone();
+    let held = controller.clone();
+    ui.global::<InvestigationLogic>().on_run_remote_account(move || {
+        if !accepts_host(&host, &held) { return; }
+        let (address, block) = {
+            let model = held.model.lock().unwrap();
+            (model.drafts.query.trim().to_string(), model.drafts.block.trim().to_string())
+        };
+        if !is_hex(&address, 40) {
+            fail(&held, "Enter a 20-byte 0x address for remote account inspection.");
+            return;
+        }
+        match block_ref(&block) {
+            Ok(block) => dispatch_remote(&held, ReadRequest::Account { address, block }),
             Err(message) => fail(&held, message),
         }
     });
@@ -760,6 +809,89 @@ fn wire_callbacks(ui: &MainWindow, view: ViewRef, controller: Arc<Controller>) {
                 inspect_project(&held);
             }
         });
+}
+
+fn dispatch_remote(controller: &Arc<Controller>, request: ReadRequest) {
+    if !require_available(controller, false) {
+        return;
+    }
+    let (alias, chain_id, revision) = {
+        let model = controller.model.lock().unwrap();
+        (model.drafts.remote_alias.trim().to_string(), model.drafts.remote_chain_id.trim().to_string(), model.remote_revision)
+    };
+    if !alias.starts_with("CHASM_REMOTE_RPC_")
+        || alias.len() > 64
+        || !alias.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        fail(controller, "Enter a CHASM_REMOTE_RPC_ environment variable name, not an endpoint URL.");
+        return;
+    }
+    let Ok(url) = std::env::var(&alias) else {
+        fail(controller, "The remote RPC environment variable is not set to a valid UTF-8 URL.");
+        return;
+    };
+    if let Err(error) = chain_read::validate_url(&url) {
+        fail(controller, error.message);
+        return;
+    }
+    let expected = {
+        let state = controller.state.lock().unwrap();
+        application::context(&state)
+    };
+    let Some(operation) = begin(controller, "Inspecting remote public chain state…") else {
+        return;
+    };
+    let held = controller.clone();
+    controller.runtime.spawn(async move {
+        let result = if remote_context(&held, &expected) {
+            bounded(async {
+                chain_read::query_remote(&url, &chain_id, request)
+                    .await
+                    .map_err(|error| AppError::new("remote_read", error.message))
+            }).await
+        } else {
+            Err(AppError::new("stale_context", "The view changed before remote inspection."))
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let source_current = std::env::var(&alias).ok().as_deref() == Some(url.as_str());
+            complete_remote(&held, operation, &expected, revision, source_current, result);
+        });
+    });
+}
+
+fn remote_context(controller: &Controller, expected: &Context) -> bool {
+    let state = controller.state.lock().unwrap();
+    application::check_context(&state, expected).is_ok() && !state.transition_pending()
+}
+
+fn complete_remote(
+    controller: &Arc<Controller>,
+    operation: Operation,
+    expected: &Context,
+    revision: u64,
+    source_current: bool,
+    result: Result<Value, AppError>,
+) {
+    let current = source_current && remote_context(controller, expected);
+    complete(controller, operation, |model| {
+        if !current || model.remote_revision != revision {
+            model.remote_output.clear();
+            model.failed = true;
+            model.status = "Remote source or view changed; inspection discarded.".into();
+            return;
+        }
+        match result {
+            Ok(value) => {
+                model.remote_output = pretty(&value);
+                model.failed = false;
+                model.status = "Remote public inspection complete; no capture or case was saved.".into();
+            }
+            Err(error) => {
+                model.remote_output.clear();
+                set_error(model, error);
+            }
+        }
+    });
 }
 
 fn dispatch(controller: &Arc<Controller>, request: ReadRequest) {
@@ -1768,6 +1900,49 @@ mod tests {
         assert!(runtime.block_on(&mut delayed).unwrap().is_ok());
         complete(&controller, first, |_| {});
         assert!(begin(&controller, "Next operation").is_some());
+    }
+
+    #[test]
+    fn remote_ui_drafts_are_session_only_and_do_not_rebind_workspace_rpc() {
+        let (_fixture, main, floating, state, _investigation, _runtime, controller) = setup();
+        let selected_rpc = state.lock().unwrap().rpc.clone();
+        main.global::<InvestigationLogic>().invoke_draft_edited("remote-alias".into(), "CHASM_REMOTE_RPC_TEST_ALIAS".into());
+        main.global::<InvestigationLogic>().invoke_draft_edited("remote-chain-id".into(), "1337".into());
+        assert_eq!(floating.global::<InvestigationData>().get_remote_alias(), "CHASM_REMOTE_RPC_TEST_ALIAS");
+        assert_eq!(floating.global::<InvestigationData>().get_remote_chain_id(), "1337");
+        assert_eq!(state.lock().unwrap().rpc, selected_rpc);
+        controller.model.lock().unwrap().remote_output = "previous public read".into();
+        refresh_all();
+        main.global::<InvestigationLogic>().invoke_draft_edited("query-input".into(), "different block".into());
+        assert_eq!(main.global::<InvestigationData>().get_remote_output(), "");
+        assert_eq!(floating.global::<InvestigationData>().get_remote_output(), "");
+        main.global::<InvestigationLogic>().invoke_draft_edited("query-input".into(), "latest".into());
+        main.global::<InvestigationLogic>().invoke_draft_edited("remote-alias".into(), "https://invalid".into());
+        main.global::<InvestigationLogic>().invoke_run_remote_block();
+        assert!(main.global::<InvestigationData>().get_status().contains("environment variable name"));
+        assert!(!main.global::<InvestigationData>().get_status().contains("https://"));
+        assert_eq!(state.lock().unwrap().rpc, selected_rpc);
+        assert!(controller.model.lock().unwrap().history.is_empty());
+    }
+
+    #[test]
+    fn remote_completion_discards_changed_drafts_and_network_epoch() {
+        let (_fixture, main, _floating, state, _investigation, _runtime, controller) = setup();
+        let expected = application::context(&state.lock().unwrap());
+        let operation = begin(&controller, "Remote read…").unwrap();
+        let revision = controller.model.lock().unwrap().remote_revision;
+        main.global::<InvestigationLogic>().invoke_draft_edited("remote-chain-id".into(), "1".into());
+        complete_remote(&controller, operation, &expected, revision, true, Ok(json!({"data": "discard"})));
+        assert_eq!(main.global::<InvestigationData>().get_remote_output(), "");
+        assert!(main.global::<InvestigationData>().get_failed());
+
+        let operation = begin(&controller, "Remote read…").unwrap();
+        let revision = controller.model.lock().unwrap().remote_revision;
+        state.lock().unwrap().network_epoch += 1;
+        complete_remote(&controller, operation, &expected, revision, true, Ok(json!({"data": "discard"})));
+        assert_eq!(main.global::<InvestigationData>().get_remote_output(), "");
+        assert!(controller.model.lock().unwrap().history.is_empty());
+        assert!(!main.global::<InvestigationData>().get_busy());
     }
 
     #[test]

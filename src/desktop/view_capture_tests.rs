@@ -5,6 +5,106 @@
 use super::*;
 use serde_json::json;
 
+slint::slint! {
+    import { InvestigationData, InvestigationPanel } from "../../ui-slint/investigation.slint";
+    export { InvestigationData } from "../../ui-slint/investigation.slint";
+    export component InvestigationReviewWindow inherits Window {
+        InvestigationPanel { width: parent.width; height: parent.height; }
+    }
+}
+
+#[test]
+fn remote_rpc_panel_renders_headlessly() {
+    use std::io::Write;
+
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            renderer_name: Some("software".into()),
+            ..Default::default()
+        },
+    ))).unwrap();
+    let ui = InvestigationReviewWindow::new().unwrap();
+    let data = ui.global::<InvestigationData>();
+    data.set_workspace_label("Synthetic workspace".into());
+    data.set_query_input("0x0000000000000000000000000000000000000001".into());
+    data.set_remote_alias("CHASM_REMOTE_RPC_EVENT".into());
+    data.set_remote_chain_id("1337".into());
+    data.set_remote_output("{\n  \"host\": \"fixture.invalid\",\n  \"chain_id\": \"1337\",\n  \"block\": { \"number\": \"0x10\" }\n}".into());
+    ui.show().unwrap();
+    let directory = std::env::var_os("CHASM_VIEW_CAPTURES").map(std::path::PathBuf::from);
+    for (width, height) in [(760, 580), (940, 700)] {
+        ui.window().set_size(slint::LogicalSize::new(width as f32, height as f32));
+        let pixels = ui.window().take_snapshot().unwrap();
+        assert_eq!((pixels.width(), pixels.height()), (width, height));
+        if let Some(directory) = &directory {
+            assert!(directory.is_absolute() && directory.is_dir());
+            let target = directory.join(format!("remote-rpc-{width}x{height}.ppm"));
+            let mut output = std::io::BufWriter::new(std::fs::File::create_new(target).unwrap());
+            write!(output, "P6\n{width} {height}\n255\n").unwrap();
+            for pixel in pixels.as_slice() {
+                output.write_all(&[pixel.r, pixel.g, pixel.b]).unwrap();
+            }
+            output.flush().unwrap();
+        }
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
+fn live_wallet_review_renders_headlessly() {
+    use std::io::Write;
+
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            renderer_name: Some("software".into()),
+            ..Default::default()
+        },
+    ))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    let data = ui.global::<LiveWalletData>();
+    data.set_review_host("fixture.invalid".into());
+    data.set_review_chain("11155111".into());
+    data.set_review_genesis(format!("0x{}", "a1".repeat(32)).into());
+    data.set_review_from("0x0000000000000000000000000000000000000011".into());
+    data.set_review_to("0x0000000000000000000000000000000000000022".into());
+    data.set_review_nonce("2".into());
+    data.set_review_amount("0.001 native units".into());
+    data.set_review_max_fee("0.000063 native units (max total 0.001063)".into());
+    data.set_review_pending(true);
+    ui.window().set_size(slint::LogicalSize::new(1180.0, 720.0));
+    ui.show().unwrap();
+    let pixels = ui.window().take_snapshot().unwrap();
+    assert_eq!((pixels.width(), pixels.height()), (1180, 720));
+    if let Some(directory) = std::env::var_os("CHASM_VIEW_CAPTURES").map(std::path::PathBuf::from) {
+        assert!(directory.is_absolute() && directory.is_dir());
+        let target = directory.join("live-wallet-review-1180x720.ppm");
+        let mut output = std::io::BufWriter::new(std::fs::File::create_new(target).unwrap());
+        write!(output, "P6\n1180 720\n255\n").unwrap();
+        for pixel in pixels.as_slice() {
+            output.write_all(&[pixel.r, pixel.g, pixel.b]).unwrap();
+        }
+        output.flush().unwrap();
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
+fn live_wallet_review_has_no_control_action_and_blocks_competing_transitions() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = DesktopState::new(root.path().into(), 1.0);
+    assert!(state.live_wallet_signer_address().is_none());
+    assert!(!state.transition_pending());
+    state.live_wallet_review = true;
+    assert!(state.transition_pending());
+    assert!(!state.can_start_wallet_operation());
+    assert!(!state.can_change_workspace());
+    assert!(serde_json::from_value::<application::Command>(json!({
+        "actionId": "wallet.live_send", "params": {}
+    })).is_err());
+    state.live_wallet_review = false;
+    assert!(!state.transition_pending());
+}
+
 fn bank_state(root: &std::path::Path) -> DesktopState {
     let raw = json!({"type":"compile_success","contracts":[{"name":"Bank","artifact":{
         "bytecode":{"object":"6000"},
@@ -86,6 +186,12 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
                         layout::Preset::Contracts
                     });
                     prepare(&mut state);
+                }
+                if name == "wallet" && std::env::var_os("CHASM_VIEW_WALLET_CUSTOM_RPC").is_some() {
+                    let data = ui.global::<LiveWalletData>();
+                    data.set_use_custom_rpc(true);
+                    data.set_custom_rpc_url("https://fixture.invalid/endpoint".into());
+                    render(&ui, &state.lock().unwrap());
                 }
                 panels::focus_current();
                 panels::refresh_all();

@@ -4,6 +4,8 @@ mod call_trace;
 mod contract_state;
 mod contract_service;
 mod native_contract;
+mod live_wallet_service;
+mod native_live_wallet;
 #[cfg(test)]
 mod contract_owner_interaction_tests;
 mod console;
@@ -14,6 +16,27 @@ mod panel_interaction_tests;
 #[cfg(all(test, windows))]
 mod native_uia_fixture_tests;
 mod owned_node;
+
+#[cfg(all(windows, test))]
+pub(crate) fn owned_replay_fixture_reader(
+    child: &std::process::Child, port: u16,
+) -> anyhow::Result<impl crate::debugger::ForkRpcReader> {
+    use std::os::windows::io::{AsHandle, IntoRawHandle};
+    use owned_node::verified_child_rpc::VerifiedChildRpc;
+
+    struct Reader(VerifiedChildRpc);
+    impl crate::debugger::ForkRpcReader for Reader {
+        fn read<'a>(&'a self, method: &'a str, params: serde_json::Value)
+            -> futures::future::BoxFuture<'a, Result<serde_json::Value, ()>> {
+            Box::pin(async move { self.0.call(method, params).await.map_err(|_| ()) })
+        }
+    }
+
+    let handle = child.as_handle().try_clone_to_owned()?.into_raw_handle();
+    let node = owned_node::OwnedNode::from_ephemeral_child_handle(handle as usize, port)?;
+    Ok(Reader(VerifiedChildRpc::new(node)))
+}
+
 mod cases;
 mod chain_read;
 mod explorer_values;
@@ -75,6 +98,8 @@ mod native_macro;
 mod macro_platform;
 mod macro_executor;
 mod foundry_build;
+#[cfg(windows)]
+pub(crate) mod foundry_launcher;
 mod native_foundry;
 mod native_foundry_ui;
 mod mutation_gate;
@@ -874,6 +899,7 @@ macro_rules! on_void {
 }
 
 fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runtime::Handle) {
+    native_live_wallet::wire(ui, state, runtime.clone());
     on_int!(ui, state, on_open_activity, |state: &mut DesktopState, value| state.open_activity(value));
     {
         let held = state.clone();
@@ -1488,6 +1514,7 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                         state.wallet_source = Some(source_name);
                         state.wallet_key = Some(key);
                         state.wallet_address = address.clone();
+                        state.note_live_wallet_keystore_unlock();
                         state.notice.clear();
                         state.push_log(format!("Unlocked {address}"));
                         state.status_left = format!("Unlocked {address}");
@@ -2295,6 +2322,7 @@ fn render(ui: &MainWindow, state: &DesktopState) {
     native_toolchain::render(ui, state);
     native_palette::render(ui, state);
     native_contract::render(ui, state);
+    native_live_wallet::render(ui, state);
     data.set_active_document(state.active_document);
     render_deployment_form(ui, state);
 
