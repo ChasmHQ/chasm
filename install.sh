@@ -4,12 +4,12 @@ set -euo pipefail
 usage() {
     printf '%s\n' \
         'Usage: bash install.sh [--with-debugger | --native-only] [--with-native-debugger] [--with-legacy-python-debugger] [--prefix PATH] [--dry-run]' \
-        '  No mode: download the published pre-release (macOS ARM64, /usr/local).' \
+        '  No mode: download the published pre-release (macOS ARM64, /usr/local); from an extracted installation package, install the bundled desktop and Rust debugger.' \
         '  --with-debugger: install the desktop and locally built Rust debugger, without Python.' \
         '  --native-only: install only the desktop from this checkout.' \
         '  --with-native-debugger: also install the locally built Rust debugger with --native-only.' \
         '  --with-legacy-python-debugger: additionally install the Python worker (requires uv and Python 3.12).' \
-        '  Checkout installs default to ~/.local; choose a user-writable prefix for the worker.' \
+        '  Checkout and package installs default to ~/.local; choose a user-writable prefix for the worker.' \
         '  --dry-run: print inputs and destinations without installing or downloading anything.'
 }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -17,13 +17,15 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 mode=release
 prefix=
 dry_run=false
+mode_explicit=false
 with_native_debugger=false
 with_legacy_python_debugger=false
 while (($#)); do
     case "$1" in
         --with-debugger|--native-only)
             [[ $mode == release ]] || die 'Choose one installation mode.'
-            mode=${1#--} ;;
+            mode=${1#--}
+            mode_explicit=true ;;
         --prefix) shift; [[ $# -gt 0 && -n $1 ]] || die '--prefix needs a path.'; prefix=$1 ;;
         --with-native-debugger) with_native_debugger=true ;;
         --with-legacy-python-debugger) with_legacy_python_debugger=true ;;
@@ -34,6 +36,18 @@ while (($#)); do
     shift
 done
 
+root=
+if [[ -n ${BASH_SOURCE[0]:-} ]]; then
+    root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+fi
+is_package=false
+if [[ -n $root && -f $root/chasm-package.txt ]] && [[ $(head -n 1 "$root/chasm-package.txt") == chasm-install-package-v1 ]]; then
+    is_package=true
+fi
+if $is_package && [[ $mode_explicit == false ]]; then
+    mode=with-debugger
+fi
+
 if $with_native_debugger && [[ $mode == release ]]; then
     die '--with-native-debugger requires a checkout install (--with-debugger or --native-only).'
 fi
@@ -42,13 +56,21 @@ if $with_legacy_python_debugger && [[ $mode != with-debugger ]]; then
 fi
 install_native=$with_native_debugger
 if [[ $mode == with-debugger ]]; then install_native=true; fi
-if [[ $mode == release ]]; then
+if $is_package; then
+    if $with_legacy_python_debugger; then
+        die 'The installation package does not include the optional legacy Python worker. Use the checkout installer for that mode.'
+    fi
+    prefix=${prefix:-"$HOME/.local"}
+    source_binary=$root/bin/chasm
+    source_worker=$root/share/chasm/debugger
+    source_native=$root/share/chasm/native-debugger/bin
+elif [[ $mode == release ]]; then
     prefix=${prefix:-/usr/local}
     source_binary=https://github.com/ChasmHQ/chasm/releases/download/pre-release/chasm
     [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'The published binary is macOS ARM64 only. On Linux/macOS, build this checkout with cargo build --release --locked, then use --with-debugger or --native-only.'
 else
     [[ -n ${BASH_SOURCE[0]:-} ]] || die 'Run the checkout installer from its file, not standard input.'
-    root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    root=${root:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)}
     prefix=${prefix:-"$HOME/.local"}
     source_binary=$root/target/release/chasm
     source_worker=$root/debugger
@@ -60,6 +82,7 @@ dest=$bin_dir/chasm
 worker=${prefix%/}/share/chasm/debugger
 native_worker=${prefix%/}/share/chasm/native-debugger
 assets=(examples/mainnet/synthetic-replay.json examples/web-debugger/{source-replay.json,build-info.json,WorkshopVault.sol})
+if $is_package; then printf 'Installation package: %s\n' "$root"; fi
 printf 'Binary: %s -> %s\n' "$source_binary" "$dest"
 if $with_legacy_python_debugger; then
     printf 'Legacy Python worker: %s -> %s (private venv; dependencies may be downloaded)\n' "$source_worker" "$worker"
@@ -70,6 +93,58 @@ if $install_native; then
 else
     printf 'No debugger will be installed or updated.\n'
 fi
+
+check_prerequisites() {
+    local missing='' foundry_missing='' legacy_missing='' tool
+    printf 'Checking prerequisites...\n'
+    if $with_legacy_python_debugger; then
+        for tool in uv cargo; do
+            if command -v "$tool" >/dev/null 2>&1; then
+                printf '  [ok] %s is available in PATH.\n' "$tool"
+            else
+                printf '  [warn] %s is missing from PATH.\n' "$tool"
+                legacy_missing="${legacy_missing:+$legacy_missing, }$tool"
+            fi
+        done
+        if [[ -n $legacy_missing ]]; then
+            if $dry_run; then
+                printf '  Dry run: a real legacy install would stop because uv and cargo are required.\n'
+            else
+                die 'Install uv and Rust 1.91+ before setting up the worker.'
+            fi
+        fi
+        printf '  [info] Legacy Python worker: Python 3.12 is required only for this optional mode.\n'
+    else
+        printf '  [ok] Python: not required for the native install (desktop and Rust debugger need no Python runtime).\n'
+    fi
+    for tool in forge anvil cast; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            foundry_missing="${foundry_missing:+$foundry_missing, }$tool"
+        fi
+    done
+    if [[ -n $foundry_missing ]]; then
+        printf '  [warn] Foundry: missing %s in PATH. Chasm requires Foundry: https://getfoundry.sh\n' "$foundry_missing"
+        missing="Foundry ($foundry_missing)"
+    else
+        printf '  [ok] Foundry: forge, anvil and cast are available in PATH.\n'
+    fi
+    if command -v git >/dev/null 2>&1; then
+        printf '  [ok] Git is available in PATH (needed to install Solidity libraries).\n'
+    else
+        printf '  [warn] Git is missing from PATH. Git is required to install Solidity libraries.\n'
+        missing="${missing:+$missing, }Git"
+    fi
+    if [[ -n $missing ]]; then
+        if $dry_run; then
+            printf 'Dry run: a real install would ask to continue without: %s\n' "$missing"
+        else
+            read -r -p "Missing prerequisites: $missing. Continue installation anyway? (y/N) " answer || exit 1
+            [[ $answer == [yY] ]] || exit 1
+        fi
+    fi
+}
+
+check_prerequisites
 $dry_run && exit 0
 
 # Do not create or replace an installation through a linked parent directory.
@@ -103,12 +178,6 @@ if $with_legacy_python_debugger; then
     for file in uv.lock Cargo.lock pyproject.toml rust/python/Cargo.toml "${assets[@]}"; do
         [[ -f $source_worker/$file ]] || die "Missing checkout file: debugger/$file"
     done
-    command -v uv >/dev/null && command -v cargo >/dev/null || die 'Install uv and Rust 1.91+ before setting up the worker.'
-fi
-if ! command -v forge >/dev/null; then
-    printf 'Chasm requires Foundry (anvil, cast, forge): https://getfoundry.sh\n'
-    read -r -p 'Continue installation anyway? (y/N) ' answer || exit 1
-    [[ $answer == [yY] ]] || exit 1
 fi
 
 run_install() {

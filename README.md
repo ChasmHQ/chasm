@@ -138,8 +138,10 @@ No command ever returns a private key, mnemonic or password. See
 ## Installation
 
 **Prerequisites:**
-- [Foundry](https://getfoundry.sh) (`anvil`, `cast`, `forge`) in PATH.
-- Git, to install Solidity libraries.
+- [Foundry](https://getfoundry.sh) (`anvil`, `cast`, `forge`) in PATH. The installers check all three and warn if any are missing; they do not install Foundry.
+- Git, to install Solidity libraries. The installers check for Git in PATH.
+- Python is not required for the native desktop app and Rust debugger. Python 3.12 and `uv` are needed only for the optional legacy worker (`-WithLegacyPythonDebugger` / `--with-legacy-python-debugger`).
+- Chasm's own compiler downloads a missing locked `solc` version into the svm cache on demand. Foundry builds run offline and require the matching `solc` to be installed already; Chasm does not download it in that mode.
 
 ### Quick install
 
@@ -157,6 +159,31 @@ iwr -useb https://raw.githubusercontent.com/ChasmHQ/chasm/main/install.ps1 | iex
 ```
 
 Uninstall with `uninstall.sh` / `uninstall.ps1` from the same location.
+
+### Single installation package
+
+After building the release desktop and native debugger from the same revision,
+assemble one package that contains both native binaries, the offline fixtures,
+and the install/uninstall scripts:
+
+```powershell
+# Windows PowerShell, from the checkout
+.\package.ps1
+```
+
+```bash
+# Linux / macOS, from the checkout
+bash package.sh
+```
+
+The packagers write `dist/chasm-<revision>-<platform>/` plus a `.zip` (Windows)
+or `.tar.gz` (Unix) archive and its `.sha256` file. Extract the archive and run
+`.\install.ps1` (Windows) or `bash install.sh` (Unix). Inside a package, the
+installer defaults to the bundled desktop and native debugger with no Python
+and no download; `-NativeOnly` / `--native-only` still installs only the
+desktop, and the optional legacy Python worker is checkout-only. The package
+also runs in place: `chasm.exe` on Windows, `./bin/chasm` on Unix. See
+`SHA256SUMS.txt` in the package for payload hashes.
 
 ### Build from source
 

@@ -5,6 +5,10 @@
 Chasm is now a native Rust + Slint desktop app. The Axum + React web UI,
 the `ui/` folder and the npm build are gone.
 
+### Installation
+- `package.ps1` and `package.sh` assemble one installation package containing `chasm`, `chasm-native`, `chasm-native-worker`, the offline fixtures, install/uninstall scripts and `SHA256SUMS.txt`, with a `.zip` or `.tar.gz` archive beside it. `install.ps1` / `install.sh` detect an extracted `chasm-package.txt` package and default to installing its bundled desktop and native debugger without download or Python; the package can also run in place (`chasm.exe` on Windows, `./bin/chasm` on Unix).
+- `install.ps1` and `install.sh` now check `forge`, `anvil`, `cast` and `git` before installing, report missing prerequisites by name, and prompt once to continue (or report without prompting on `--dry-run`). Native installs state that no Python runtime is required; `uv` and `cargo` are required only for the optional legacy Python worker. The README also documents that Chasm's own compiler downloads a missing locked `solc`, while Foundry builds stay offline and require local `solc`.
+
 ### Workspace
 - Live Wallet adds a local preview and one-time Sign & Send approval for native-asset EIP-1559 transfers to an external HTTPS RPC. It requires a locally unlocked personal keystore and checks the selected chain ID, genesis and nonce before signing and broadcast. An ambiguous send reports only a public hash and is not retried. The workspace, Investigation and control API retain their existing execution boundaries.
 - Investigation can read block headers and public account summaries directly from an external RPC specified by a process-local `CHASM_REMOTE_RPC_` alias. It requires the expected chain ID, keeps the URL and result out of saved state, and does not change the execution node or enable remote signing. Control Send, Deploy, and Macro write runs require local approval even at Full tier; Macro execution refuses an unknown chain identity.

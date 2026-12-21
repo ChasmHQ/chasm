@@ -1,6 +1,9 @@
 <#
 .SYNOPSIS
-Download the published Chasm binary, or install the native app from this checkout.
+Download the published Chasm binary, install a local installation package, or install the native app from this checkout.
+.EXAMPLE
+.\install.ps1
+From an extracted Chasm installation package, install the bundled desktop and native debugger.
 .EXAMPLE
 .\install.ps1 -WithDebugger
 Install target\release\chasm.exe and the locally built Rust debugger, without Python.
@@ -21,6 +24,17 @@ param(
     [switch]$NoPath
 )
 $ErrorActionPreference = 'Stop'
+
+function Test-ChasmInstallPackage([string]$Directory) {
+    if (-not $Directory) { return $false }
+    $marker = Join-Path $Directory 'chasm-package.txt'
+    if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return $false }
+    $first = Get-Content -LiteralPath $marker -TotalCount 1 -ErrorAction SilentlyContinue
+    return ($null -ne $first -and $first.Trim() -ceq 'chasm-install-package-v1')
+}
+
+$packageRoot = if ($PSScriptRoot -and (Test-ChasmInstallPackage $PSScriptRoot)) { $PSScriptRoot } else { $null }
+if ($packageRoot -and -not ($WithDebugger -or $NativeOnly)) { $WithDebugger = $true }
 if ($WithDebugger -and $NativeOnly) { throw 'Choose either -WithDebugger or -NativeOnly.' }
 $installDir = Join-Path $env:LOCALAPPDATA 'Chasm'
 $destination = Join-Path $installDir 'chasm.exe'
@@ -30,7 +44,14 @@ $checkout = $WithDebugger -or $NativeOnly
 if ($WithNativeDebugger -and -not $checkout) { throw '-WithNativeDebugger requires a checkout install (-WithDebugger or -NativeOnly).' }
 if ($WithLegacyPythonDebugger -and -not $WithDebugger) { throw '-WithLegacyPythonDebugger requires -WithDebugger.' }
 $installNative = $WithDebugger -or $WithNativeDebugger
-if ($checkout) {
+if ($packageRoot) {
+    if ($WithLegacyPythonDebugger) {
+        throw 'The installation package does not include the optional legacy Python worker. Use the checkout installer for that mode.'
+    }
+    $sourceBinary = Join-Path $packageRoot 'chasm.exe'
+    $sourceWorker = Join-Path $packageRoot 'debugger'
+    $sourceNative = Join-Path $packageRoot 'native-debugger'
+} elseif ($checkout) {
     if (-not $PSScriptRoot) { throw 'Run install.ps1 from a complete checkout for -WithDebugger or -NativeOnly.' }
     $sourceBinary = Join-Path $PSScriptRoot 'target\release\chasm.exe'
     $sourceWorker = Join-Path $PSScriptRoot 'debugger'
@@ -40,6 +61,7 @@ if ($checkout) {
 }
 $assets = @('examples\mainnet\synthetic-replay.json', 'examples\web-debugger\source-replay.json',
     'examples\web-debugger\build-info.json', 'examples\web-debugger\WorkshopVault.sol')
+if ($packageRoot) { Write-Host "Installation package: $packageRoot" }
 Write-Host "Binary: $sourceBinary -> $destination"
 if ($WithLegacyPythonDebugger) {
     Write-Host "Legacy Python worker: $sourceWorker -> $worker (private venv; dependencies may be downloaded)"
@@ -50,6 +72,54 @@ if ($installNative) {
 } else {
     Write-Host 'No debugger will be installed or updated.'
 }
+
+function Get-ApplicationCommand([string]$Name) {
+    return Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue
+}
+
+function Test-Prerequisites {
+    $missing = @()
+    Write-Host 'Checking prerequisites...'
+    if ($WithLegacyPythonDebugger) {
+        $missingLegacy = @()
+        foreach ($tool in @('uv', 'cargo')) {
+            if (Get-ApplicationCommand $tool) { Write-Host "  [ok] $tool is available in PATH." }
+            else { Write-Host "  [warn] $tool is missing from PATH."; $missingLegacy += $tool }
+        }
+        if ($missingLegacy.Count -gt 0) {
+            if ($DryRun) { Write-Host '  Dry run: a real legacy install would stop because uv and cargo are required.' }
+            else { throw 'Install uv and Rust 1.91+ (including the MSVC build tools) before setting up the worker.' }
+        }
+        Write-Host '  [info] Legacy Python worker: Python 3.12 is required only for this optional mode.'
+    } else {
+        Write-Host '  [ok] Python: not required for the native install (desktop and Rust debugger need no Python runtime).'
+    }
+    $missingFoundry = @()
+    foreach ($tool in @('forge', 'anvil', 'cast')) {
+        if (-not (Get-ApplicationCommand $tool)) { $missingFoundry += $tool }
+    }
+    if ($missingFoundry.Count -eq 0) {
+        Write-Host '  [ok] Foundry: forge, anvil and cast are available in PATH.'
+    } else {
+        Write-Host ("  [warn] Foundry: missing {0} in PATH. Chasm requires Foundry: https://getfoundry.sh" -f ($missingFoundry -join ', '))
+        $missing += 'Foundry (' + ($missingFoundry -join ', ') + ')'
+    }
+    if (Get-ApplicationCommand 'git') {
+        Write-Host '  [ok] Git is available in PATH (needed to install Solidity libraries).'
+    } else {
+        Write-Host '  [warn] Git is missing from PATH. Git is required to install Solidity libraries.'
+        $missing += 'Git'
+    }
+    if ($missing.Count -gt 0) {
+        if ($DryRun) {
+            Write-Host ("Dry run: a real install would ask to continue without: {0}" -f ($missing -join ', '))
+        } elseif ((Read-Host ("Missing prerequisites: {0}. Continue installation anyway? (y/N)" -f ($missing -join ', '))) -notmatch '^[Yy]$') {
+            throw 'Installation cancelled.'
+        }
+    }
+}
+
+Test-Prerequisites
 if ($DryRun) { return }
 
 # Refuse any linked destination or parent before creating directories or files.
@@ -91,15 +161,6 @@ if ($WithLegacyPythonDebugger) {
     foreach ($file in (@('uv.lock', 'Cargo.lock', 'pyproject.toml', 'rust\python\Cargo.toml') + $assets)) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceWorker $file) -PathType Leaf)) { throw "Missing checkout file: debugger\$file" }
     }
-    foreach ($tool in 'uv', 'cargo') {
-        if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
-            throw 'Install uv and Rust 1.91+ (including the MSVC build tools) before setting up the worker.'
-        }
-    }
-}
-if (-not (Get-Command forge -ErrorAction SilentlyContinue)) {
-    Write-Warning 'Chasm requires Foundry (anvil, cast, forge): https://getfoundry.sh'
-    if ((Read-Host 'Continue installation anyway? (y/N)') -notmatch '^[Yy]$') { throw 'Installation cancelled.' }
 }
 
 $parentItem = Get-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
