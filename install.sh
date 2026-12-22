@@ -4,12 +4,12 @@ set -euo pipefail
 usage() {
     printf '%s\n' \
         'Usage: bash install.sh [--with-debugger | --native-only] [--with-native-debugger] [--with-legacy-python-debugger] [--prefix PATH] [--dry-run]' \
-        '  No mode: download the published pre-release (macOS ARM64, /usr/local); from an extracted installation package, install the bundled desktop and Rust debugger.' \
+        '  No mode: download the latest release package, check its SHA-256 and install it; from an extracted package, install that package.' \
         '  --with-debugger: install the desktop and locally built Rust debugger, without Python.' \
         '  --native-only: install only the desktop from this checkout.' \
         '  --with-native-debugger: also install the locally built Rust debugger with --native-only.' \
         '  --with-legacy-python-debugger: additionally install the Python worker (requires uv and Python 3.12).' \
-        '  Checkout and package installs default to ~/.local; choose a user-writable prefix for the worker.' \
+        '  Installs go to ~/.local by default; --prefix chooses another user-writable folder.' \
         '  --dry-run: print inputs and destinations without installing or downloading anything.'
 }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -65,9 +65,33 @@ if $is_package; then
     source_worker=$root/share/chasm/debugger
     source_native=$root/share/chasm/native-debugger/bin
 elif [[ $mode == release ]]; then
-    prefix=${prefix:-/usr/local}
-    source_binary=https://github.com/ChasmHQ/chasm/releases/download/pre-release/chasm
-    [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'The published binary is macOS ARM64 only. On Linux/macOS, build this checkout with cargo build --release --locked, then use --with-debugger or --native-only.'
+    case $(uname -s)-$(uname -m) in
+        Darwin-arm64) platform=macos-arm64 ;;
+        Linux-x86_64) platform=linux-x64 ;;
+        *) die "No release package for $(uname -s) $(uname -m). Build from source: https://github.com/ChasmHQ/chasm#build-from-source" ;;
+    esac
+    archive=chasm-$platform.tar.gz
+    base=${CHASM_RELEASE_URL:-https://github.com/ChasmHQ/chasm/releases/latest/download}
+    printf 'Release package: %s/%s\n' "$base" "$archive"
+    if $dry_run; then
+        printf 'Dry run: a real install would check its SHA-256 and install to %s\n' "${prefix:-$HOME/.local}"
+        exit 0
+    fi
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    curl --fail --location --silent --show-error "$base/$archive.sha256" -o "$tmp/$archive.sha256" &&
+        curl --fail --location --progress-bar "$base/$archive" -o "$tmp/$archive" ||
+        die 'Could not download the release package. If no release is published yet, build from source: https://github.com/ChasmHQ/chasm#build-from-source'
+    if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$tmp/$archive"); else actual=$(shasum -a 256 "$tmp/$archive"); fi
+    expected=$(<"$tmp/$archive.sha256")
+    [[ ${expected%% *} =~ ^[0-9a-f]{64}$ && ${actual%% *} == "${expected%% *}" ]] || die 'The downloaded package does not match its SHA-256. Nothing was installed.'
+    mkdir "$tmp/package"
+    tar -xzf "$tmp/$archive" -C "$tmp/package" --strip-components=1
+    [[ -f $tmp/package/chasm-package.txt && -f $tmp/package/install.sh ]] || die 'The downloaded archive is not a Chasm installation package.'
+    # Piped into bash, standard input is this script; the package installer asks on the terminal.
+    if [[ ! -t 0 ]] && (: < /dev/tty) 2>/dev/null; then exec 0</dev/tty; fi
+    bash "$tmp/package/install.sh" ${prefix:+--prefix "$prefix"}
+    exit
 else
     [[ -n ${BASH_SOURCE[0]:-} ]] || die 'Run the checkout installer from its file, not standard input.'
     root=${root:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)}
@@ -171,7 +195,7 @@ if $install_native; then
         [[ -f $source_worker/$asset ]] || die "Missing debugger asset: $asset"
     done
 fi
-if [[ $mode != release && ! -x $source_binary ]]; then
+if [[ ! -x $source_binary ]]; then
     die 'No matching release executable. Run cargo build --release --locked in this checkout first.'
 fi
 if $with_legacy_python_debugger; then
@@ -180,19 +204,12 @@ if $with_legacy_python_debugger; then
     done
 fi
 
-run_install() {
-    if [[ $mode == release && ! -w $bin_dir && ( -d $bin_dir || ! -w $prefix ) ]]; then sudo "$@"; else "$@"; fi
-}
-run_install mkdir -p "$bin_dir"
+mkdir -p "$bin_dir"
 [[ ! -L $dest && ! -d $dest ]] || die "Refusing to overwrite non-regular destination: $dest"
-[[ $mode == release || -w $bin_dir ]] || die "Choose a user-writable --prefix (cannot write $bin_dir)."
+[[ -w $bin_dir ]] || die "Choose a user-writable --prefix (cannot write $bin_dir)."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if [[ $mode == release ]]; then
-    curl --fail --location --progress-bar "$source_binary" -o "$tmp/chasm"
-else
-    cp "$source_binary" "$tmp/chasm"
-fi
+cp "$source_binary" "$tmp/chasm"
 chmod 755 "$tmp/chasm"
 
 if $install_native; then
@@ -222,6 +239,6 @@ if $install_native; then
     mkdir "$native_worker/bin"
     cp "$source_native/chasm-native" "$source_native/chasm-native-worker" "$native_worker/bin/"
 fi
-run_install mv -f "$tmp/chasm" "$dest"
+mv -f "$tmp/chasm" "$dest"
 printf 'Installed %s. Run: "%s" .\n' "$dest" "$dest"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) printf 'To run by name, add %s to PATH.\n' "$bin_dir" ;; esac

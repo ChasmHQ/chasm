@@ -4,13 +4,101 @@ Every target and sentinel is created inside one fresh temporary directory. A lin
 parent must be rejected before either script can create or remove any installation.
 """
 
+import functools
+import hashlib
+import http.server
+import io
 import os
+import platform
 import subprocess
+import tarfile
 import tempfile
+import threading
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+MARKER = b"chasm-install-package-v1\n"
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+class ReleaseDownloadTests(unittest.TestCase):
+    """The no-argument installer against a local stand-in for the release page."""
+
+    def setUp(self):
+        windows = os.name == "nt"
+        if not windows and (platform.system(), platform.machine()) not in {("Darwin", "arm64"), ("Linux", "x86_64")}:
+            self.skipTest("no release package exists for this platform")
+        temporary = tempfile.TemporaryDirectory(prefix="chasm-release-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.site = self.root / "site"
+        self.home = self.root / "home"
+        self.site.mkdir()
+        self.home.mkdir()
+        handler = functools.partial(QuietHandler, directory=str(self.site))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        keep = ("SystemRoot", "WINDIR", "SystemDrive", "PATH", "PATHEXT", "PSModulePath", "PROCESSOR_ARCHITECTURE", "ProgramFiles")
+        self.env = {key: os.environ[key] for key in keep if key in os.environ}
+        self.env.update(CHASM_RELEASE_URL=f"http://127.0.0.1:{server.server_port}", HOME=str(self.home), USERPROFILE=str(self.home),
+                        LOCALAPPDATA=str(self.home), TEMP=str(self.root), TMP=str(self.root), TMPDIR=str(self.root))
+        if windows:
+            self.archive = self.site / "chasm-windows-x64.zip"
+            powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            self.command = [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1"), "-NoPath"]
+        else:
+            name = "chasm-macos-arm64" if platform.system() == "Darwin" else "chasm-linux-x64"
+            self.archive = self.site / f"{name}.tar.gz"
+            self.command = ["bash", str(ROOT / "install.sh")]
+
+    def publish(self, checksum=None):
+        """A package whose installer only records that it ran."""
+        if os.name == "nt":
+            script = b"param([switch]$NoPath)\nSet-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'ran.txt') -Value 'yes'\n"
+            with zipfile.ZipFile(self.archive, "w") as package:
+                package.writestr("chasm-test/chasm-package.txt", MARKER)
+                package.writestr("chasm-test/install.ps1", script)
+        else:
+            with tarfile.open(self.archive, "w:gz") as package:
+                for name, data in (("chasm-package.txt", MARKER), ("install.sh", b'echo yes > "$HOME/ran.txt"\n')):
+                    entry = tarfile.TarInfo(f"chasm-test/{name}")
+                    entry.size = len(data)
+                    package.addfile(entry, io.BytesIO(data))
+        digest = checksum or hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.archive.with_name(self.archive.name + ".sha256").write_text(f"{digest}  {self.archive.name}\n", encoding="ascii")
+
+    def install(self):
+        result = subprocess.run(self.command, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+        return result.returncode, " ".join(result.stdout.decode(errors="replace").split()), (self.home / "ran.txt").exists()
+
+    def test_a_matching_package_is_installed(self):
+        self.publish()
+        code, output, ran = self.install()
+        self.assertEqual((code, ran), (0, True), output)
+        self.assertEqual([path.name for path in self.root.iterdir() if path.name not in {"site", "home"}], [], "the download was left behind")
+
+    def test_a_changed_package_is_refused(self):
+        self.publish(checksum="0" * 64)
+        code, output, ran = self.install()
+        self.assertNotEqual(code, 0)
+        self.assertFalse(ran)
+        self.assertIn("does not match its SHA-256", output)
+
+    def test_a_missing_release_points_to_the_source_build(self):
+        code, output, ran = self.install()
+        self.assertNotEqual(code, 0)
+        self.assertFalse(ran)
+        self.assertIn("build from source", output)
 
 
 class InstallerSafetyTests(unittest.TestCase):

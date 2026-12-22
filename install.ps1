@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-Download the published Chasm binary, install a local installation package, or install the native app from this checkout.
+Install Chasm from the latest release package, from an extracted package, or from this checkout.
 .EXAMPLE
 .\install.ps1
-From an extracted Chasm installation package, install the bundled desktop and native debugger.
+Download the latest release package, check its SHA-256 and install it. From an extracted package, install that package.
 .EXAMPLE
 .\install.ps1 -WithDebugger
 Install target\release\chasm.exe and the locally built Rust debugger, without Python.
@@ -12,7 +12,7 @@ Install target\release\chasm.exe and the locally built Rust debugger, without Py
 Also install the optional legacy Python worker; this requires uv and Python 3.12.
 .EXAMPLE
 .\install.ps1 -NativeOnly -WithNativeDebugger -DryRun
-Preview a checkout install with the locally built native debugger. With no mode, the installer downloads the published binary.
+Preview a checkout install with the locally built native debugger.
 #>
 [CmdletBinding()]
 param(
@@ -57,7 +57,43 @@ if ($packageRoot) {
     $sourceWorker = Join-Path $PSScriptRoot 'debugger'
     $sourceNative = Join-Path $PSScriptRoot 'native-debugger\target\release'
 } else {
-    $sourceBinary = 'https://github.com/ChasmHQ/chasm/releases/download/pre-release/chasm.exe'
+    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') {
+        throw 'The release package is for x64 Windows. Build from source: https://github.com/ChasmHQ/chasm#build-from-source'
+    }
+    $base = if ($env:CHASM_RELEASE_URL) { $env:CHASM_RELEASE_URL } else { 'https://github.com/ChasmHQ/chasm/releases/latest/download' }
+    $archive = 'chasm-windows-x64.zip'
+    Write-Host "Release package: $base/$archive"
+    if ($DryRun) {
+        Write-Host "Dry run: a real install would check its SHA-256 and install to $installDir"
+        return
+    }
+    $download = Join-Path ([IO.Path]::GetTempPath()) ('chasm-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $download | Out-Null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            foreach ($name in @("$archive.sha256", $archive)) {
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile (Join-Path $download $name)
+            }
+        } catch {
+            throw "Could not download the release package ($($_.Exception.Message)). If no release is published yet, build from source: https://github.com/ChasmHQ/chasm#build-from-source"
+        }
+        $expected = ((Get-Content -LiteralPath (Join-Path $download "$archive.sha256") -TotalCount 1) -split '\s')[0]
+        $actual = (Get-FileHash -LiteralPath (Join-Path $download $archive) -Algorithm SHA256).Hash
+        if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $actual -ne $expected) { throw 'The downloaded package does not match its SHA-256. Nothing was installed.' }
+        Expand-Archive -LiteralPath (Join-Path $download $archive) -DestinationPath (Join-Path $download 'package')
+        $package = @(Get-ChildItem -LiteralPath (Join-Path $download 'package') -Directory)
+        if ($package.Count -ne 1 -or -not (Test-ChasmInstallPackage $package[0].FullName)) { throw 'The downloaded archive is not a Chasm installation package.' }
+        # A separate process, so that this policy applies to the package's own script only.
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $package[0].FullName 'install.ps1'))
+        if ($NoPath) { $arguments += '-NoPath' }
+        & (Join-Path $PSHOME 'powershell.exe') @arguments
+        if ($LASTEXITCODE -ne 0) { throw 'The package installer did not finish.' }
+    } finally {
+        Remove-Item -LiteralPath $download -Recurse -Force
+    }
+    return
 }
 # Visual C++ runtime DLLs that an installation package carries beside each program.
 $runtime = @(if ($packageRoot) {
@@ -166,7 +202,7 @@ if ($installNative) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceWorker $asset) -PathType Leaf)) { throw "Missing debugger asset: $asset" }
     }
 }
-if ($checkout -and -not (Test-Path -LiteralPath $sourceBinary -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath $sourceBinary -PathType Leaf)) {
     throw 'No matching release executable. Run cargo build --release --locked in this checkout first.'
 }
 if ($WithLegacyPythonDebugger) {
@@ -188,8 +224,7 @@ $tmp = Join-Path $installDir ([Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     $staged = Join-Path $tmp 'chasm.exe'
-    if ($checkout) { Copy-Item -LiteralPath $sourceBinary -Destination $staged }
-    else { Invoke-WebRequest -UseBasicParsing -Uri $sourceBinary -OutFile $staged }
+    Copy-Item -LiteralPath $sourceBinary -Destination $staged
 
     if ($installNative) {
         New-Item -ItemType Directory -Path $worker | Out-Null
