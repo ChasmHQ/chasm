@@ -1188,9 +1188,9 @@ fn welcome_cancel_and_first_project_do_not_act_like_a_switch() {
     let path = fixture.path().to_path_buf();
     assert!(state.accept_project_folder(path.clone()));
     assert!(state.pending_workspace.is_none());
-    assert_eq!(state.next_workspace, Some(path.clone()));
-    assert!(state.project_opening);
-    assert!(!state.can_change_workspace());
+    // The exit that follows is refused unless the state can still change.
+    assert!(!state.project_opening);
+    assert!(state.can_change_workspace());
     let mut ready = DesktopState::new(path.clone(), 1.0);
     assert!(!ready.accept_project_folder(path));
     assert!(ready.pending_workspace.is_none());

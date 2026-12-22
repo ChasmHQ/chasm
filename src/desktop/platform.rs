@@ -92,6 +92,11 @@ pub fn visible_panel_geometry(geometry: super::layout::Geometry, scale: f32) -> 
 
 /// Blocking. Once the desktop event loop is running, call from a worker thread.
 pub fn pick_folder(initial: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    // A headless session answers the dialog from a file; no file means Cancel.
+    #[cfg(test)]
+    if let Some(directory) = std::env::var_os("CHASM_UX_DIR") {
+        return Ok(std::fs::read_to_string(Path::new(&directory).join("pick.txt")).ok().map(PathBuf::from));
+    }
     pick_folder_with_owner(initial, None)
 }
 

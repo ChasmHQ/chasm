@@ -365,6 +365,8 @@ impl DesktopState {
         state
     }
 
+    /// True when the folder can open right away. An open project asks first.
+    /// `request_exit` does the opening, so nothing may mark the state busy here.
     pub fn accept_project_folder(&mut self, path: PathBuf) -> bool {
         if !self.can_change_workspace() {
             return false;
@@ -375,9 +377,6 @@ impl DesktopState {
             }
             false
         } else {
-            self.next_workspace = Some(path);
-            self.project_opening = true;
-            self.status_left = "Opening project…".into();
             true
         }
     }

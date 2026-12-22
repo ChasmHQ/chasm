@@ -159,5 +159,6 @@ fn ux_session() {
     });
     use clap::Parser;
     let cli = Cli::try_parse_from([std::ffi::OsStr::new("chasm"), workspace.as_os_str()]).unwrap();
-    run(cli, true).unwrap();
+    // Without an explicit path the app starts on its welcome screen.
+    run(cli, std::env::var_os("CHASM_UX_WELCOME").is_none()).unwrap();
 }

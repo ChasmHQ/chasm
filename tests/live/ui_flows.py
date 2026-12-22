@@ -282,6 +282,42 @@ def contract(options):
     session(options, "reopen", second, root=session(options, "contract", first))
 
 
+def welcome(options):
+    """Start without a folder: cancel, a failed open, a retry, then another project."""
+    def pick(u, folder):
+        (u.root / "pick.txt").write_text(str(folder), encoding="utf-8")
+
+    def body(u):
+        u.wait("Open a project to begin", 30)
+        u.click("Open Project / Folder")
+        time.sleep(1)
+        check("cancelling the dialog changes nothing", u.has("Open a project to begin") and u.find("Open Project / Folder")["enabled"] is not False)
+
+        pick(u, u.workspace)
+        with socket.socket() as owner:
+            owner.bind(("127.0.0.1", 8545))
+            owner.listen()
+            u.click("Open Project / Folder")
+            u.wait("8545 is already in use", 60)
+        check("a failed open can be retried", u.has("Could not open project"))
+        u.click("Open Project / Folder")
+        u.wait("Deploy SimpleVault", 120)
+        check("a folder chosen on the first screen opens", True)
+
+        other = u.root / "other"
+        other.mkdir()
+        (other / "Second.sol").write_text("// SPDX-License-Identifier: MIT\npragma solidity 0.8.28;\ncontract Second { uint256 public value; }\n")
+        pick(u, other)
+        u.key("ctrl+o")
+        u.wait("Open another project?")
+        u.click("Open project", nth=1 if u.find("Open project", role="Button", nth=1) else 0)
+        u.wait("Deploy Second", 120)
+        check("another project replaces the first", not u.has("Deploy SimpleVault"))
+        u.shot("second")
+
+    session(options, "welcome", body, env={"CHASM_UX_WELCOME": "1"})
+
+
 def debugger(options):
     """The failing line and opcode are in view, small windows, floating panels."""
     def body(u):
@@ -507,7 +543,7 @@ def fork(options):
         upstream.wait(15)
 
 
-FLOWS = {flow.__name__: flow for flow in (contract, debugger, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, debugger, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():

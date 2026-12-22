@@ -250,6 +250,8 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
         let control_timer = native_control::wire(&ui, &state, &control_hub, &control_host, control_runtime.handle().clone());
         native_investigation::wire(&ui, &state, &investigation, control_runtime.handle().clone());
         panels::bind(&ui, &state, runtime.handle().clone(), investigation.clone());
+        // The opening screen had the keyboard focus and is gone once a project is ready.
+        if services.is_some() { ui.invoke_focus_workspace_shortcuts(); }
         let foundry = native_foundry::FoundryController::for_session(&state, runtime.handle().clone());
         let mut retry_foundry_cleanup = false;
         let ui_result = loop {
