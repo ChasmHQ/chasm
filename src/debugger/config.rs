@@ -64,7 +64,7 @@ impl Config {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
         // Cargo's OUT_DIR is <profile>/build/<package>/out, including for a custom target dir.
         let profile = Path::new(env!("OUT_DIR")).ancestors().nth(3).unwrap();
-        let service_dir = std::env::current_exe()
+        let service_dir = crate::native_payload::current_exe()
             .map(|exe| service_dir(&exe, checkout, profile))
             .unwrap_or_else(|_| checkout.join("debugger"));
         let default_python = service_dir.join(WORKER_PYTHON);

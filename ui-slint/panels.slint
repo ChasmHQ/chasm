@@ -1,4 +1,4 @@
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -293,7 +293,7 @@ export component ConsoleView inherits Rectangle {
                 if event.modifiers.control && (event.text == " " || event.text == Key.Space) { PanelLogic.console-complete(); return accept; }
                 return reject;
             }
-            prompt := LineEdit { width: parent.width; height: parent.height; text <=> PanelData.console-input; enabled: !PanelData.blocked; font-family: "Cascadia Mono"; font-size: 0.8125rem; placeholder-text: "(chasm) help"; accessible-label: "Debugger console command"; edited => { PanelLogic.console-input-edited(self.text); } accepted => { PanelLogic.console-submit(self.text); } }
+            prompt := LineEdit { width: parent.width; height: parent.height; text <=> PanelData.console-input; enabled: !PanelData.blocked; font-family: "Cascadia Mono"; font-size: 0.8125rem; hint: "(chasm) help"; label: "Debugger console command"; edited => { PanelLogic.console-input-edited(self.text); } accepted => { PanelLogic.console-submit(self.text); } }
         }
     }
 }

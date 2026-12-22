@@ -160,6 +160,14 @@ iwr -useb https://raw.githubusercontent.com/ChasmHQ/chasm/main/install.ps1 | iex
 
 Uninstall with `uninstall.sh` / `uninstall.ps1` from the same location.
 
+### macOS and Linux limits
+
+The native app is developed and tested on Windows. The scripts and file paths
+were checked on Linux; the app has not been run on a Mac yet. On both systems:
+
+- Deploy and Send are disabled, because Chasm can only confirm that it owns the local Anvil node on Windows.
+- There are no native folder, open or save dialogs. Open a project with `chasm <folder>`.
+
 ### Single installation package
 
 After building the release desktop and native debugger from the same revision,
@@ -185,8 +193,8 @@ desktop, and the optional legacy Python worker is checkout-only. The package
 also runs in place: `chasm.exe` on Windows, `./bin/chasm` on Unix. The Windows
 package carries the Visual C++ runtime DLLs beside each program, so it does not
 need a separate redistributable; `package.ps1` takes them from the installed
-Visual Studio build tools. To update an installed copy, run `uninstall.ps1`
-first. It keeps workspaces and wallets. See
+Visual Studio build tools. To update an installed copy, run `uninstall.ps1` or
+`uninstall.sh` first. It keeps workspaces and wallets. See
 `SHA256SUMS.txt` in the package for payload hashes.
 
 ### Build from source

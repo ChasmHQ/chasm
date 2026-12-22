@@ -162,8 +162,8 @@ if $install_native; then
 fi
 
 if $install_native; then
-    [[ ! -e $native_worker && ! -L $native_worker ]] || die "Refusing to replace $native_worker."
-    [[ ! -e $worker && ! -L $worker ]] || die "Refusing to replace $worker; the debugger install needs a clean asset directory."
+    [[ ! -e $native_worker && ! -L $native_worker ]] || die "Refusing to replace $native_worker. To update Chasm, run uninstall.sh first; it keeps workspaces and wallets."
+    [[ ! -e $worker && ! -L $worker ]] || die "Refusing to replace $worker. To update Chasm, run uninstall.sh first; it keeps workspaces and wallets."
     for name in chasm-native chasm-native-worker; do
         [[ -x $source_native/$name ]] || die "Missing native debugger binary: $name"
     done

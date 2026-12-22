@@ -1,6 +1,6 @@
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, SideHeader, SideRow, Theme } from "theme.slint";
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { BoundLineEdit } from "bound-input.slint";
 import { SelectableText } from "selectable-text.slint";
 
@@ -304,7 +304,7 @@ export component MacroWorkspace inherits Rectangle {
                                 for param in MacroData.call-params: Text { text: "\{param.label}  \{param.detail}"; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.75rem; }
                                 if MacroData.call-params.length > 0: LineEdit {
                                     font-size: 0.8125rem;
-                                    placeholder-text: "Arguments as a JSON array, e.g. [\"1000000000000000000\"]";
+                                    hint: "Arguments as a JSON array, e.g. [\"1000000000000000000\"]";
                                     text <=> MacroData.call-arguments;
                                 }
                                 if MacroData.call-error != "": Text { text: MacroData.call-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; }

@@ -1,4 +1,4 @@
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { IconButton, SideRow, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -81,8 +81,8 @@ component Field inherits VerticalLayout {
             width: parent.width;
             height: parent.height;
             font-size: 0.8125rem;
-            placeholder-text: root.placeholder;
-            accessible-label: root.label;
+            hint: root.placeholder;
+            label: root.label;
             text <=> root.text;
             edited => { InvestigationLogic.draft-edited(root.draft-id, self.text); }
         }

@@ -60,19 +60,36 @@ fn valid_pipe_name(name: &str) -> bool {
     })
 }
 
+/// Foundry's own folder first, then PATH, where Chasm also finds Anvil.
+/// Relative PATH entries are skipped: they could name a file in the workspace.
+fn installed_forge(default: PathBuf, path: Option<&OsStr>) -> PathBuf {
+    if default.is_file() {
+        return default;
+    }
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join("forge.exe"))
+        .find(|forge| forge.is_file())
+        .unwrap_or(default)
+}
+
 pub(super) fn selected_forge(workspace: &std::path::Path) -> Result<PathBuf, String> {
     let forge = if let Some(configured) = std::env::var_os("CHASM_FORGE_EXE") {
         PathBuf::from(configured)
     } else {
         let home =
             std::env::var_os("USERPROFILE").ok_or("Cannot locate the local Forge installation")?;
-        PathBuf::from(home).join(".foundry/bin/forge.exe")
+        installed_forge(
+            PathBuf::from(home).join(r".foundry\bin\forge.exe"),
+            std::env::var_os("PATH").as_deref(),
+        )
     };
     if !forge.is_absolute() || forge.file_name() != Some(OsStr::new("forge.exe")) {
         return Err("CHASM_FORGE_EXE must name an absolute forge.exe executable".into());
     }
     foundry_build::no_links(&forge)?;
-    let metadata = std::fs::symlink_metadata(&forge).map_err(|error| format!("Cannot inspect local Forge at {}: {error}. Install Forge in the default Foundry bin directory or set CHASM_FORGE_EXE to an absolute forge.exe path.", forge.display()))?;
+    let metadata = std::fs::symlink_metadata(&forge).map_err(|error| format!("Cannot inspect local Forge at {}: {error}. It is not in PATH either. Install Foundry from https://getfoundry.sh or set CHASM_FORGE_EXE to an absolute forge.exe path.", forge.display()))?;
     if !metadata.is_file() {
         return Err("Local Forge must be a regular executable file".into());
     }
@@ -514,6 +531,21 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forge_is_found_in_its_own_folder_then_in_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let (own, other) = (temp.path().join("own"), temp.path().join("other"));
+        std::fs::create_dir(&own).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let default = own.join("forge.exe");
+        let path = std::env::join_paths([PathBuf::from("relative"), other.clone()]).unwrap();
+        assert_eq!(installed_forge(default.clone(), Some(&path)), default);
+        std::fs::write(other.join("forge.exe"), "").unwrap();
+        assert_eq!(installed_forge(default.clone(), Some(&path)), other.join("forge.exe"));
+        std::fs::write(&default, "").unwrap();
+        assert_eq!(installed_forge(default.clone(), Some(&path)), default);
+    }
 
     #[test]
     fn invalid_dispatch_never_falls_through_to_desktop() {

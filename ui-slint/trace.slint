@@ -1,7 +1,7 @@
 // Transaction and call step debugger for the workspace node. Layout follows
 // disassembler tools: source and opcode listings side by side, machine state
 // on the right, the step timeline along the bottom.
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, SideHeader, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -234,20 +234,23 @@ export component TraceOpsPane inherits Rectangle {
         if !TraceData.loaded: NoTrace { vertical-stretch: 1; }
         if TraceData.loaded: VerticalLayout {
             vertical-stretch: 1;
-            // The list has no height yet when it is created; follow the cursor once it does.
-            Timer { interval: 30ms; running: true; triggered => { ops-list.follow(); self.running = false; } }
+            // The list gets its height and rows over the first frames; follow the cursor until they settle.
+            // A ListView snaps a long jump to a row edge, so follow() only asks for whole rows.
+            Timer { interval: 30ms; running: ops-list.settled < 10; triggered => { ops-list.settled += 1; ops-list.follow(); } }
             ops-list := ListView {
+                property <int> settled;
+                changed visible-height => { self.follow(); }
                 property <int> current: TraceData.ops-current;
                 function follow() {
                     if self.current >= 0 {
-                        self.content-y = min(0px, max(self.visible-height - TraceData.ops.length * root.step-row, self.visible-height / 2 - self.current * root.step-row));
+                        self.content-y = -root.step-row * max(0, min(ceil(TraceData.ops.length - self.visible-height / root.step-row), round(self.current - self.visible-height / root.step-row / 2)));
                     }
                 }
                 changed current => {
                     if self.current >= 0 {
                         let top = self.current * root.step-row;
                         if top + self.content-y < 2rem || top + self.content-y > self.visible-height - 3rem {
-                            self.content-y = min(0px, max(self.visible-height - self.content-height, self.visible-height / 2 - top));
+                            self.follow();
                         }
                     }
                 }
@@ -359,8 +362,8 @@ export component TraceConsolePane inherits Rectangle {
                 console-prompt := LineEdit {
                     width: parent.width; height: parent.height;
                     font-family: "Cascadia Mono"; font-size: 0.8125rem;
-                    placeholder-text: "Type a command, for example: n, b 28, p stack[0], help";
-                    accessible-label: "Trace console command";
+                    hint: "Type a command, for example: n, b 28, p stack[0], help";
+                    label: "Trace console command";
                     text <=> TraceData.console-input;
                     accepted => { TraceLogic.console-run(self.text); }
                 }
@@ -410,7 +413,7 @@ export component TraceDebugger inherits Rectangle {
                     LineEdit {
                         horizontal-stretch: 1; min-width: 0px;
                         font-size: 0.8125rem;
-                        placeholder-text: "Transaction hash, or empty for the last one";
+                        hint: "Transaction hash, or empty for the last one";
                         text <=> TraceData.input;
                         accepted => { TraceLogic.load(self.text); }
                     }
@@ -533,19 +536,21 @@ export component TraceDebugger inherits Rectangle {
                         background: Theme.inset;
                         VerticalLayout {
                             SideHeader { title: TraceData.file == "" ? "Source (no matching workspace contract)" : TraceData.file; trailing: root.narrow ? "" : "click a line number for a breakpoint"; }
-                            Timer { interval: 30ms; running: true; triggered => { source-list.follow(); self.running = false; } }
+                            Timer { interval: 30ms; running: source-list.settled < 10; triggered => { source-list.settled += 1; source-list.follow(); } }
                             source-list := ListView {
+                                property <int> settled;
+                                changed visible-height => { self.follow(); }
                                 property <int> current: TraceData.source-current;
                                 function follow() {
                                     if self.current >= 0 {
-                                        self.content-y = min(0px, max(self.visible-height - TraceData.source.length * root.step-row, self.visible-height / 2 - self.current * root.step-row));
+                                        self.content-y = -root.step-row * max(0, min(ceil(TraceData.source.length - self.visible-height / root.step-row), round(self.current - self.visible-height / root.step-row / 2)));
                                     }
                                 }
                                 changed current => {
                                     if self.current >= 0 {
                                         let top = self.current * root.step-row;
                                         if top + self.content-y < 2rem || top + self.content-y > self.visible-height - 3rem {
-                                            self.content-y = min(0px, max(self.visible-height - self.content-height, 6rem - top));
+                                            self.follow();
                                         }
                                     }
                                 }

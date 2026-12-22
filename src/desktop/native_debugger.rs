@@ -189,18 +189,6 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
     let weak = ui.as_weak();
     let held = state.clone();
     let rt = runtime.clone();
-    ui.global::<Logic>().on_read_fee(move || {
-        command(
-            weak.clone(),
-            held.clone(),
-            rt.clone(),
-            "evaluate",
-            json!({"expression":"feeBps","keep":false}),
-        )
-    });
-    let weak = ui.as_weak();
-    let held = state.clone();
-    let rt = runtime.clone();
     ui.global::<DebugLogic>().on_read_window(move || {
         let Some(ui) = weak.upgrade() else { return };
         let data = ui.global::<DebugData>();

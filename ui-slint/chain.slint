@@ -1,6 +1,6 @@
 // Explorer > Timeline: a snapshot before every Send, Deploy and cheat, with
 // Revert to here, and cheatcodes for the local node.
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { ListView } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, SideHeader, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -43,7 +43,7 @@ component CheatField inherits VerticalLayout {
     in-out property <string> text;
     spacing: 0.25rem;
     Text { text: root.label; color: Theme.muted; font-size: 0.75rem; }
-    LineEdit { text <=> root.text; placeholder-text: root.placeholder; font-size: 0.8125rem; min-width: 0px; }
+    LineEdit { text <=> root.text; hint: root.placeholder; font-size: 0.8125rem; min-width: 0px; }
 }
 
 export component TimelineView inherits Rectangle {

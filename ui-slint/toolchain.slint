@@ -1,6 +1,6 @@
 // Workspace > Compiler and libraries: the solc version and the Solidity
 // libraries the project imports.
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { ScrollView } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, SideHeader, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -156,7 +156,7 @@ export component ToolchainWorkspace inherits ScrollView {
         }
         HorizontalLayout {
             spacing: 0.375rem;
-            LineEdit { text <=> ToolchainData.profile-name; placeholder-text: "name for a new profile, e.g. Ethereum mainnet"; font-size: 0.8125rem; horizontal-stretch: 1; }
+            LineEdit { text <=> ToolchainData.profile-name; hint: "name for a new profile, e.g. Ethereum mainnet"; font-size: 0.8125rem; horizontal-stretch: 1; }
             Small { text: "New profile"; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.cancel-fresh(); ToolchainLogic.profile-add(ToolchainData.profile-name); } }
         }
         HorizontalLayout {
@@ -168,8 +168,8 @@ export component ToolchainWorkspace inherits ScrollView {
         }
         HorizontalLayout {
             spacing: 0.375rem;
-            LineEdit { text <=> ToolchainData.fork-url; placeholder-text: "https://… RPC to fork, empty for a local chain"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 3; }
-            LineEdit { text <=> ToolchainData.fork-block; placeholder-text: "block (latest)"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; }
+            LineEdit { text <=> ToolchainData.fork-url; hint: "https://… RPC to fork, empty for a local chain"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 3; }
+            LineEdit { text <=> ToolchainData.fork-block; hint: "block (latest)"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; }
         }
         HorizontalLayout {
             spacing: 0.375rem;
@@ -187,7 +187,7 @@ export component ToolchainWorkspace inherits ScrollView {
             IconButton { icon: @image-url("icons/save.svg"); label: "Save profile"; primary: true; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.profile-save(ToolchainData.selected-profile, ToolchainData.profile-name, ToolchainData.fork-url, ToolchainData.fork-block, ToolchainData.chain-mode == 1 ? "source" : "local"); } }
         }
         if ToolchainData.fork-saved != ToolchainData.fork-running: SelectableText { text: "Saved setting: \{ToolchainData.fork-saved}. It applies when the project reopens."; color: Theme.warn; font-size: 0.75rem; wrap: word-wrap; }
-        SelectableText { text: "Public RPCs rate-limit heavy use; a provider URL with a key belongs in a fork_url_env variable (set fork_url in the form to store it here instead). Reopening resets the local chain; deployments and signer are restored per network in a later phase."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+        SelectableText { text: "Public RPCs rate-limit heavy use; a provider URL with a key belongs in a fork_url_env variable (set fork_url in the form to store it here instead)."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
         Rectangle { height: 1px; background: Theme.line; }
 
         SelectableText { text: "Build source"; font-weight: 600; font-size: 0.9375rem; }
@@ -212,7 +212,7 @@ export component ToolchainWorkspace inherits ScrollView {
         }
         HorizontalLayout {
             spacing: 0.5rem;
-            LineEdit { text <=> ToolchainData.import-input; placeholder-text: "Folder with foundry.toml, e.g. C:/code/protocol"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { ToolchainLogic.add-import(self.text); } }
+            LineEdit { text <=> ToolchainData.import-input; hint: "folder that contains foundry.toml"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { ToolchainLogic.add-import(self.text); } }
             Small { text: "Add Foundry build"; enabled: !ToolchainData.busy && ToolchainData.import-input != ""; clicked => { ToolchainLogic.add-import(ToolchainData.import-input); } }
         }
         Rectangle { height: 1px; background: Theme.line; }
@@ -226,7 +226,7 @@ export component ToolchainWorkspace inherits ScrollView {
         }
         HorizontalLayout {
             spacing: 0.375rem;
-            LineEdit { text <=> ToolchainData.solc-input; placeholder-text: "0.8.24, or empty for Auto"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { ToolchainLogic.lock-solc(self.text); } }
+            LineEdit { text <=> ToolchainData.solc-input; hint: "0.8.24, or empty for Auto"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { ToolchainLogic.lock-solc(self.text); } }
             IconButton { icon: @image-url("icons/refresh.svg"); label: ToolchainData.solc-input == "" ? "Use Auto" : "Lock and recompile"; primary: true; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.lock-solc(ToolchainData.solc-input); } }
         }
         SelectableText { text: "Settings: \{ToolchainData.settings-summary}. Deployed code only shows its source when these match how it was built (see foundry.toml)."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
@@ -235,10 +235,10 @@ export component ToolchainWorkspace inherits ScrollView {
             DockTab { label: "Optimizer default"; selected: ToolchainData.optimizer == 0; clicked => { ToolchainData.optimizer = 0; } }
             DockTab { label: "On"; selected: ToolchainData.optimizer == 1; clicked => { ToolchainData.optimizer = 1; } }
             DockTab { label: "Off"; selected: ToolchainData.optimizer == 2; clicked => { ToolchainData.optimizer = 2; } }
-            LineEdit { text <=> ToolchainData.optimizer-runs; placeholder-text: "runs (200)"; font-size: 0.8125rem; width: 7rem; }
+            LineEdit { text <=> ToolchainData.optimizer-runs; hint: "runs (200)"; font-size: 0.8125rem; width: 7rem; }
             DockTab { label: "via-IR"; selected: ToolchainData.via-ir; clicked => { ToolchainData.via-ir = !ToolchainData.via-ir; } }
-            LineEdit { text <=> ToolchainData.evm-version; placeholder-text: "evm (default)"; font-size: 0.8125rem; width: 8rem; }
-            LineEdit { text <=> ToolchainData.bytecode-hash; placeholder-text: "metadata hash (ipfs)"; font-size: 0.8125rem; width: 10rem; }
+            LineEdit { text <=> ToolchainData.evm-version; hint: "evm (default)"; font-size: 0.8125rem; width: 8rem; }
+            LineEdit { text <=> ToolchainData.bytecode-hash; hint: "metadata hash (ipfs)"; font-size: 0.8125rem; width: 10rem; }
             IconButton { icon: @image-url("icons/save.svg"); label: "Save settings and recompile"; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.save-settings(ToolchainData.optimizer, ToolchainData.optimizer-runs, ToolchainData.via-ir, ToolchainData.evm-version, ToolchainData.bytecode-hash); } }
         }
         SideHeader { title: "Installed"; trailing: "click to use"; }
@@ -264,7 +264,7 @@ export component ToolchainWorkspace inherits ScrollView {
         HorizontalLayout {
             spacing: 0.375rem;
             Text { text: "Version tag"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-            LineEdit { text <=> ToolchainData.tag-input; placeholder-text: "empty for the default release"; font-size: 0.8125rem; width: 14rem; }
+            LineEdit { text <=> ToolchainData.tag-input; hint: "empty for the default release"; font-size: 0.8125rem; width: 14rem; }
         }
         for library in ToolchainData.libraries: Rectangle {
             height: library-row.preferred-height;

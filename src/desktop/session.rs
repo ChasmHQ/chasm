@@ -721,6 +721,7 @@ impl DesktopState {
     pub fn set_converter_tool(&mut self, index: i32) {
         self.converter_tool = index.clamp(0, 3);
         self.open_tool_document(5, "Converter");
+        self.status_left = format!("Opened {}", self.heading());
         self.converter_mode = 0;
         self.recalculate_converter();
     }

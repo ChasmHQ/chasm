@@ -117,7 +117,7 @@ impl FoundryPreflight {
     pub fn profile_summary(&self) -> String {
         format!(
             "Workspace: {}\n{}\nReview digest: {}\n{}",
-            self.workspace.display(),
+            self.workspace.display().to_string().trim_start_matches(r"\\?\"),
             self.settings.profile_summary(),
             self.digest,
             self.trust_warning,
@@ -1040,12 +1040,7 @@ pub(super) fn local_solc(version: &str) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let data_cache = std::env::var_os("APPDATA").map(|v| PathBuf::from(v).join("svm"));
     #[cfg(not(windows))]
-    let data_cache = Some(
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("svm"),
-    );
+    let data_cache = Some(crate::config::unix_data_dir(cfg!(target_os = "macos"), &home, std::env::var_os("XDG_DATA_HOME")).join("svm"));
     let mut caches = vec![default_cache];
     if let Some(cache) = data_cache {
         if !caches.contains(&cache) {
@@ -2198,8 +2193,9 @@ pub(crate) async fn build(
     }
     // Forge on Windows rejects verbatim (`\\?\`) output paths even though the
     // canonical path is useful for confinement checks. TempDir's original path
-    // names the same directory without that prefix.
-    let temp_cli = temp_dir.path().to_path_buf();
+    // names the same directory without that prefix. On macOS that original path
+    // runs through the /var link, which the no-links check below refuses.
+    let temp_cli = if cfg!(windows) { temp_dir.path().to_path_buf() } else { temp_root.clone() };
     #[cfg(not(windows))]
     let plan = command_plan(review, &temp_cli, &solc);
     #[cfg(windows)]
@@ -2263,7 +2259,7 @@ pub(crate) async fn build(
     match report {
         Ok(result) => result,
         #[cfg(not(windows))]
-        Err(()) => Err(cleanup_after_failure("Foundry build worker failed unexpectedly.".into(), owner).await),
+        Err(()) => Err("Foundry report worker failed unexpectedly after Forge exited.".into()),
         #[cfg(windows)]
         Err(()) => Err("Foundry report worker failed unexpectedly after Forge job cleanup was confirmed.".into()),
     }

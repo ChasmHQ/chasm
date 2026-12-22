@@ -560,6 +560,26 @@ pub fn generate_remapping(oz_path: &Path, _root_dir: &Path) -> String {
 }
 
 
+/// Per-user data folder on macOS and other Unix systems, as Foundry's svm
+/// resolves it. A relative XDG_DATA_HOME is ignored, as the XDG spec requires.
+#[cfg(any(not(windows), test))]
+pub fn unix_data_dir(macos: bool, home: &Path, xdg: Option<std::ffi::OsString>) -> PathBuf {
+    if macos {
+        return home.join("Library/Application Support");
+    }
+    xdg.map(PathBuf::from).filter(|path| path.has_root()).unwrap_or_else(|| home.join(".local/share"))
+}
+
+/// Where Chasm keeps its own per-user data, outside any project.
+pub fn app_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_absolute())
+        .map(|home| unix_data_dir(cfg!(target_os = "macos"), &home, std::env::var_os("XDG_DATA_HOME")));
+    base.map(|base| base.join("Chasm"))
+}
+
 /// Path ke direktori global chasm lib: ~/.chasm/lib/
 pub fn global_lib_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE")
@@ -571,6 +591,15 @@ pub fn global_lib_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unix_data_folders_match_the_platform() {
+        let home = Path::new("/Users/me");
+        assert_eq!(unix_data_dir(true, home, Some("/ignored".into())), home.join("Library/Application Support"));
+        assert_eq!(unix_data_dir(false, home, None), home.join(".local/share"));
+        assert_eq!(unix_data_dir(false, home, Some("/data".into())), Path::new("/data"));
+        assert_eq!(unix_data_dir(false, home, Some("relative".into())), home.join(".local/share"));
+    }
 
     fn write(root: &Path, text: &str) -> PathBuf {
         let path = root.join(".chasm").join("chasm.toml");

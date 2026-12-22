@@ -9,6 +9,8 @@ the `ui/` folder and the npm build are gone.
 - The Windows package includes the Visual C++ runtime DLLs, so Chasm starts on a PC without the redistributable. Installs that do not include them check for the runtime and link to it. `uninstall.ps1` removes the copies it installed.
 - `package.ps1` and `package.sh` assemble one installation package containing `chasm`, `chasm-native`, `chasm-native-worker`, the offline fixtures, install/uninstall scripts and `SHA256SUMS.txt`, with a `.zip` or `.tar.gz` archive beside it. `install.ps1` / `install.sh` detect an extracted `chasm-package.txt` package and default to installing its bundled desktop and native debugger without download or Python; the package can also run in place (`chasm.exe` on Windows, `./bin/chasm` on Unix).
 - `install.ps1` and `install.sh` now check `forge`, `anvil`, `cast` and `git` before installing, report missing prerequisites by name, and prompt once to continue (or report without prompting on `--dry-run`). Native installs state that no Python runtime is required; `uv` and `cargo` are required only for the optional legacy Python worker. The README also documents that Chasm's own compiler downloads a missing locked `solc`, while Foundry builds stay offline and require local `solc`.
+- `uninstall.sh` finds the installation in `~/.local` or `/usr/local` and asks for `--prefix` when both have one. Installing over an existing copy says to run `uninstall.sh` first. The shell scripts always keep LF line endings.
+- On macOS and Linux, Investigation cases are stored in the user's data folder (`~/Library/Application Support/Chasm` or `~/.local/share/Chasm`) instead of the temporary folder. The solc folders of svm and solcx are looked up where those tools put them on each system, and Chasm finds its debugger when it is started through a link.
 
 ### Workspace
 - Live Wallet adds a local preview and one-time Sign & Send approval for native-asset EIP-1559 transfers to an external HTTPS RPC. It requires a locally unlocked personal keystore and checks the selected chain ID, genesis and nonce before signing and broadcast. An ambiguous send reports only a public hash and is not retried. The workspace, Investigation and control API retain their existing execution boundaries.
@@ -112,6 +114,11 @@ the `ui/` folder and the npm build are gone.
 - **Contracts** leaves the Wallet and returns to the last contract tab. The Wallet icon is no longer highlighted while the debugger is open.
 - A missing Anvil names Foundry and where to install it, instead of "program not found". The notice bar grows to show a compiler error with its source line.
 - Ctrl+K finds the Wallet and Investigation.
+- The current opcode is always a whole, visible row when the debugger opens.
+- Moving a panel to its own window, or hiding it, no longer collapses the main window.
+- Example text in an empty field is dimmer, italic and the same size as typed text, so an empty field no longer looks filled in.
+- When port 3000 is taken, Chasm uses another free port for its debugger gateway instead of failing to open the project.
+- Trusted Foundry Build finds `forge.exe` in PATH when it is not in `~/.foundry/bin`.
 - Macros show the outcome of a run or dry run instead of the earlier validation message.
 - Local chain, config, keystore and layout persistence bugs.
 - Macro, panel and debugger ownership bugs in the native workspace.

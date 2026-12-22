@@ -11,7 +11,7 @@ inspect contracts. It can also fork a live chain and debug real transactions.
 
 There is no web UI any more. The React/Vite app, `ui/`, the Axum API server
 and the file watcher were removed. The only HTTP servers are:
-- the debugger gateway on `127.0.0.1:3000`, used internally by the offline sevm engine;
+- the debugger gateway on `127.0.0.1:3000` (another free port when that is taken), used internally by the offline sevm engine;
 - the opt-in local control API for AI clients.
 
 ## Build and run

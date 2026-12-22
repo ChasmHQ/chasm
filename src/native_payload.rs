@@ -12,6 +12,13 @@ fn executable_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// The running program. macOS reports the path it was started by, so a link
+/// such as `/usr/local/bin/chasm` has to be followed to find the payload.
+pub(crate) fn current_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    if cfg!(windows) { Ok(exe) } else { exe.canonicalize() }
+}
+
 fn payload(exe: &Path, checkout: &Path, cargo_profile: &Path, name: &str) -> PathBuf {
     let bin = exe.parent().unwrap_or(exe);
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -28,7 +35,7 @@ fn payload(exe: &Path, checkout: &Path, cargo_profile: &Path, name: &str) -> Pat
 }
 
 fn resolve(name: &str) -> std::io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let exe = current_exe()?;
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
     // OUT_DIR is <target>/<profile>/build/<package>/out, also with a custom target dir.
     let profile = Path::new(env!("OUT_DIR")).ancestors().nth(3).expect("Cargo profile directory");

@@ -180,7 +180,7 @@ fn workspace_label(state: &DesktopState) -> String {
     if state.workspace_ready {
         format!(
             "Workspace {}, reads use its selected node",
-            state.workspace.display().to_string().trim_start_matches("\\?\\")
+            state.workspace.display().to_string().trim_start_matches(r"\\?\")
         )
     } else {
         "No workspace open, chain reads need one; cases still work offline".into()

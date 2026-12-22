@@ -2,7 +2,7 @@
 set -euo pipefail
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-prefix=/usr/local
+prefix=
 worker_only=false
 dry_run=false
 while (($#)); do
@@ -12,13 +12,20 @@ while (($#)); do
         --dry-run) dry_run=true ;;
         -h|--help)
             printf '%s\n' 'Usage: bash uninstall.sh [--prefix PATH] [--worker-only] [--dry-run]' \
-                'Default: /usr/local (published binary). Use --prefix "$HOME/.local" for a default checkout install.' \
+                'Default: the prefix that has Chasm, ~/.local (package or checkout install) or /usr/local (published binary).' \
                 'Only installer-managed worker directories are removed. User data is kept.'
             exit 0 ;;
         *) die "Unknown option: $1 (see --help)." ;;
     esac
     shift
 done
+if [[ -z $prefix ]]; then
+    prefix=/usr/local
+    if [[ -e $HOME/.local/bin/chasm ]]; then
+        [[ ! -e /usr/local/bin/chasm ]] || die 'Chasm is installed in both ~/.local and /usr/local. Choose one with --prefix.'
+        prefix=$HOME/.local
+    fi
+fi
 [[ $prefix == /* ]] || die '--prefix must be an absolute path.'
 bin=${prefix%/}/bin/chasm
 worker=${prefix%/}/share/chasm/debugger

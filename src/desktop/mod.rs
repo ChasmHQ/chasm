@@ -222,8 +222,7 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
     let control_runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let control_hub = control::Hub::new();
     let investigation_root = std::env::var_os("CHASM_CASE_DIR").map(std::path::PathBuf::from).filter(|path|path.is_absolute())
-        .unwrap_or_else(||std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir).join("Chasm").join("investigations"));
+        .unwrap_or_else(||crate::config::app_data_dir().unwrap_or_else(||std::env::temp_dir().join("Chasm")).join("investigations"));
     let investigation = Arc::new(investigation::Investigation::new(investigation_root));
     control_hub.set_investigation(investigation.clone());
     let control_host = control_http::ControlHost::new(control_hub.clone());
@@ -666,16 +665,16 @@ async fn start_network(anvil: &mut AnvilNode, network: &crate::config::NetworkSe
 }
 
 async fn bind_gateway(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
-    for _ in 0..75 {
+    // A reopened project may still be releasing the port; after that another
+    // program owns it. Only this window uses the gateway, so any port will do.
+    for _ in 0..5 {
         match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
             Ok(listener) => return Ok(listener),
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
         }
     }
-    if port == 3000 {
-        anyhow::bail!("Port 3000 stayed busy; close other Chasm instances.");
-    }
-    anyhow::bail!("Could not bind the local debugger gateway.")
+    tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await
+        .map_err(|error| anyhow::anyhow!("Could not bind the local debugger gateway: {error}"))
 }
 
 fn gateway_authority(listener: &tokio::net::TcpListener) -> anyhow::Result<debug_transport::DebuggerAuthority> {
@@ -687,6 +686,14 @@ fn gateway_authority(listener: &tokio::net::TcpListener) -> anyhow::Result<debug
 #[cfg(test)]
 mod gateway_authority_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_busy_gateway_port_falls_back_to_a_free_one() {
+        let owner = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = owner.local_addr().unwrap().port();
+        let listener = bind_gateway(busy).await.unwrap();
+        assert!(![0, busy].contains(&gateway_authority(&listener).unwrap().port()));
+    }
 
     #[tokio::test]
     async fn bound_gateway_authority_reaches_desktop_state() {
@@ -1070,8 +1077,14 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                                 ui.global::<AppData>().set_keystore_import("".into());
                             }
                         }
-                        Ok(Err(error)) => state.notice = error,
-                        Err(_) => state.notice = "Keystore creation failed.".into(),
+                        Ok(Err(error)) => {
+                            state.status_left = "Keystore not created".into();
+                            state.notice = error;
+                        }
+                        Err(_) => {
+                            state.status_left = "Keystore not created".into();
+                            state.notice = "Keystore creation failed.".into();
+                        }
                     }
                     drop(state);
                     paint(&weak_task, &held_task);
@@ -2231,12 +2244,12 @@ fn render(ui: &MainWindow, state: &DesktopState) {
     data.set_project_opening(state.project_opening);
     data.set_workspace_busy(state.workspace_busy);
     data.set_folder_picker_busy(state.folder_picker_busy);
-    data.set_pending_workspace(state.pending_workspace.as_ref().map(|path| path.display().to_string()).unwrap_or_default().into());
+    data.set_pending_workspace(state.pending_workspace.as_ref().map(|path| path.display().to_string().trim_start_matches(r"\\?\").to_string()).unwrap_or_default().into());
     data.set_wallet_busy(state.wallet_busy);
     data.set_keystore_error(state.keystore_error.clone().into());
     data.set_keystore_folder(state.keystore_root.as_ref().map(|path| path.display().to_string()).unwrap_or_default().into());
     data.set_pending_keystore_delete(state.pending_keystore_delete.as_ref().map(|pending| pending.name().to_string()).unwrap_or_default().into());
-    data.set_pending_keystore_path(state.pending_keystore_delete.as_ref().map(|pending| pending.path().display().to_string()).unwrap_or_default().into());
+    data.set_pending_keystore_path(state.pending_keystore_delete.as_ref().map(|pending| pending.path().display().to_string().trim_start_matches(r"\\?\").to_string()).unwrap_or_default().into());
     data.set_sidebar_width(state.sidebar_width);
     data.set_sidebar_collapsed(state.sidebar_collapsed);
     data.set_call_status(state.operation_status(Operation::Call).into());

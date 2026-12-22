@@ -1,4 +1,4 @@
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 
 // A one-way `text: model.value` binding is dropped at the first keystroke, so a
 // later change of the value (ether to wei, another function, Repeat) would run
@@ -16,9 +16,9 @@ export component BoundLineEdit inherits VerticalLayout {
     forward-focus: input;
     input := LineEdit {
         text: root.value;
-        accessible-label: root.label;
+        label: root.label;
         enabled: root.enabled;
-        placeholder-text: root.placeholder-text;
+        hint: root.placeholder-text;
         font-size: 0.8125rem;
         min-width: 0px;
         edited(text) => { root.edited(text); }

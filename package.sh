@@ -102,7 +102,8 @@ if ! $no_archive; then
     archive=$dist/$package_name.tar.gz
     [[ ! -L $archive ]] || die "Refusing to package through a linked path: $archive"
     rm -f -- "$archive" "$archive.sha256"
-    tar -C "$dist" -czf "$archive" "$package_name"
+    # Keep macOS from adding ._ metadata files to the archive.
+    COPYFILE_DISABLE=1 tar -C "$dist" -czf "$archive" "$package_name"
     if ((${#hash_cmd[@]})); then
         (cd "$dist" && "${hash_cmd[@]}" "$package_name.tar.gz") > "$archive.sha256"
     fi

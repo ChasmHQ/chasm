@@ -1,0 +1,48 @@
+import { LineEdit as StdLineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// The stock placeholder is nearly as bright as typed text and ignores the font
+// size, so an empty field looks filled in. `hint` is dimmer, italic and sized
+// like the input; it also names the field when there is no `label`.
+export component LineEdit inherits Rectangle {
+    in property <string> hint;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <InputType> input-type: InputType.text;
+    in property <length> font-size: 0.8125rem;
+    in property <string> font-family;
+    in-out property <string> text <=> input.text;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    min-height: input.min-height;
+    preferred-height: input.preferred-height;
+    forward-focus: input;
+    input := StdLineEdit {
+        width: parent.width;
+        height: parent.height;
+        accessible-label: root.label != "" ? root.label : root.hint;
+        accessible-placeholder-text: root.hint;
+        enabled: root.enabled;
+        input-type: root.input-type;
+        font-size: root.font-size;
+        font-family: root.font-family;
+        edited(text) => { root.edited(text); }
+        accepted(text) => { root.accepted(text); }
+    }
+    Text {
+        x: 12px;
+        width: max(0px, parent.width - 24px);
+        height: parent.height;
+        visible: root.text == "";
+        text: root.hint;
+        color: Theme.hint;
+        font-size: root.font-size;
+        font-italic: true;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}

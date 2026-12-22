@@ -62,14 +62,26 @@ fn executable_name() -> &'static str {
     if cfg!(windows) { "solc.exe" } else { "solc" }
 }
 
-/// Python's `binary_path(version)`: `~/.solcx/solc-v{version}/solc[.exe]`.
-fn solcx_path(version: &str) -> Option<PathBuf> {
-    Some(home()?.join(".solcx").join(format!("solc-v{version}")).join(executable_name()))
+/// Python's `binary_path(version)`: a bare file, or a folder holding solc.exe on Windows.
+fn solcx_path(home: &Path, version: &str) -> PathBuf {
+    let path = home.join(".solcx").join(format!("solc-v{version}"));
+    if cfg!(windows) { path.join(executable_name()) } else { path }
 }
 
-/// svm's layout, which Python checks second.
-fn svm_path(version: &str) -> Option<PathBuf> {
-    Some(home()?.join(".svm").join(version).join(format!("solc-{version}")))
+/// svm's folders: `~/.svm`, or the user's data folder on machines without it.
+fn svm_paths(home: &Path, version: &str) -> Vec<PathBuf> {
+    let absolute = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let data = if cfg!(windows) {
+        absolute("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        Some(home.join("Library/Application Support"))
+    } else {
+        absolute("XDG_DATA_HOME").or_else(|| Some(home.join(".local/share")))
+    };
+    std::iter::once(home.join(".svm"))
+        .chain(data.map(|data| data.join("svm")))
+        .map(|root| root.join(version).join(format!("solc-{version}")))
+        .collect()
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -93,8 +105,9 @@ pub fn find(version: &str) -> Option<PathBuf> {
             return Some(chosen);
         }
     }
-    let candidates = [solcx_path(version), svm_path(version), which(executable_name())];
-    candidates.into_iter().flatten().find(|path| path.is_file() && version_of(path).as_deref() == Some(version))
+    let home = home();
+    let installed = home.iter().flat_map(|home| std::iter::once(solcx_path(home, version)).chain(svm_paths(home, version)));
+    installed.chain(which(executable_name())).find(|path| path.is_file() && version_of(path).as_deref() == Some(version))
 }
 
 /// Build the standard-JSON payload, as Python's `compile_standard` does.
@@ -153,4 +166,22 @@ pub fn run(payload: Value, solc_version: &str) -> Result<Value, CompileError> {
         }
     }
     Ok(document)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_compilers_are_looked_up_where_each_tool_puts_them() {
+        let home = std::env::temp_dir().join("home");
+        let solcx = home.join(".solcx/solc-v0.8.28");
+        assert_eq!(solcx_path(&home, "0.8.28"), if cfg!(windows) { solcx.join("solc.exe") } else { solcx });
+        let svm = svm_paths(&home, "0.8.28");
+        assert_eq!(svm[0], home.join(".svm/0.8.28/solc-0.8.28"));
+        assert!(svm.len() == 2 && svm[1].ends_with("svm/0.8.28/solc-0.8.28"));
+        if cfg!(target_os = "macos") {
+            assert!(svm[1].starts_with(home.join("Library/Application Support")));
+        }
+    }
 }

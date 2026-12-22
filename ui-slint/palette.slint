@@ -1,6 +1,6 @@
 // Ctrl+K command palette: jump to a deployed function, contract, recent
 // transaction, view or action by typing part of its name.
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { ListView } from "scroll.slint";
 import { ActionControl, Theme } from "theme.slint";
 
@@ -45,8 +45,8 @@ export component CommandPalette inherits Rectangle {
                 padding: 0.5rem; spacing: 0.375rem;
                 input := LineEdit {
                     font-size: 0.9375rem;
-                    placeholder-text: "Go to a function, contract, transaction or action…";
-                    accessible-label: "Command palette";
+                    hint: "Go to a function, contract, transaction or action…";
+                    label: "Command palette";
                     text <=> PaletteData.query;
                     edited => { PaletteData.selected = 0; PaletteLogic.query-edited(self.text); }
                 }

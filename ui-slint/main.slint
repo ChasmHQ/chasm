@@ -1,4 +1,5 @@
-import { ComboBox, LineEdit, Palette } from "std-widgets.slint";
+import { ComboBox, Palette } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { BoundLineEdit } from "bound-input.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, CloseButton, DocTabChip, DockTab, IconButton, MenuRow, MenuTitle, RailIcon, SideHeader, SideNote, SideRow, Theme } from "theme.slint";
@@ -224,7 +225,6 @@ export global Logic {
     callback start-lab();
     callback debug-continue();
     callback debug-cancel();
-    callback read-fee();
     callback dismiss-notice();
     // Runs the notice's suggested next step (see notice_action.rs).
     callback notice-action(string);
@@ -334,8 +334,8 @@ component Field inherits Rectangle {
         font-size: 0.8125rem;
         enabled: root.enabled;
         input-type: root.input-type;
-        placeholder-text: root.placeholder-text;
-        accessible-label: root.label;
+        hint: root.placeholder-text;
+        label: root.label;
         text <=> root.text;
         accepted => { root.accepted(self.text); }
         edited => { root.edited(self.text); }
@@ -405,7 +405,7 @@ component WalletWorkspace inherits ScrollView {
         SelectableText { text: "Send as any address (a governor, a whale, a contract) without its key: the local node impersonates it. Works only on the workspace node, on the chain id the active profile runs. Give it the native token for gas with Explorer > Timeline > Deal. tx.origin becomes this address even for a contract, which a real chain never allows."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 0.5rem;
-            LineEdit { text <=> AppData.impersonate-input; placeholder-text: "0x… address to act as"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { Logic.impersonate(self.text); } }
+            LineEdit { text <=> AppData.impersonate-input; hint: "0x… address to act as"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { Logic.impersonate(self.text); } }
             IconButton { icon: @image-url("icons/account.svg"); label: "Act as"; enabled: !AppData.wallet-busy && !AppData.deploy-busy && AppData.impersonate-input != ""; clicked => { Logic.impersonate(AppData.impersonate-input); } }
         }
         Rectangle { height: 1px; background: Theme.edge; }
@@ -610,7 +610,7 @@ component NavigationView inherits Rectangle {
                 SideRow { icon: @image-url("icons/plus.svg"); label: AppData.template-open ? "Cancel new contract" : "New contract from template"; selected: AppData.template-open; clicked => { AppData.template-open = !AppData.template-open; } }
                 if AppData.template-open: VerticalLayout {
                     padding-left: Theme.pad; padding-right: Theme.pad; padding-bottom: 0.375rem; spacing: 0.25rem;
-                    LineEdit { text <=> AppData.template-name; placeholder-text: "Contract name, e.g. MyToken"; font-size: 0.8125rem; min-width: 0px; }
+                    LineEdit { text <=> AppData.template-name; hint: "Contract name, e.g. MyToken"; font-size: 0.8125rem; min-width: 0px; }
                     HorizontalLayout {
                         spacing: 0.25rem;
                         for template in [{ id: "erc20", label: "ERC20" }, { id: "erc721", label: "ERC721" }, { id: "ownable", label: "Ownable" }]: DockTab {
@@ -1269,6 +1269,13 @@ export component MainWindow inherits Window {
                                     vertical-stretch: 1;
                                 }
 
+                                // Something has to fill the window while the document is hidden or in its own window.
+                                if !(AppData.activity == 4 && AppData.debugger-mode == 0) && !PanelData.center-visible && PanelData.maximized == "": Rectangle {
+                                    vertical-stretch: 1;
+                                    background: Theme.canvas;
+                                    Text { width: parent.width - 2 * Theme.pad; text: "This panel is hidden or in its own window. Panels > Reset layout brings it back."; color: Theme.faint; font-size: 0.8125rem; wrap: word-wrap; horizontal-alignment: center; }
+                                }
+
                                 if PanelData.bottom-visible && PanelData.maximized == "": Splitter {
                                     horizontal: true; zone: 3; extent: PanelData.bottom-height;
                                     height: 6 * Theme.unit; vertical-stretch: 0;
@@ -1426,7 +1433,6 @@ export component MainWindow inherits Window {
                         if AppData.menu-open == 2: VerticalLayout {
                             MenuRow { label: "Start selected debug session"; enabled: !AppData.debugger-live; clicked => { Logic.start-lab(); Logic.close-menu(); } }
                             MenuRow { label: "Continue"; enabled: DebugData.can-command; clicked => { Logic.debug-continue(); Logic.close-menu(); } }
-                            MenuRow { label: "Read demo feeBps"; enabled: AppData.debugger-live; clicked => { Logic.read-fee(); Logic.close-menu(); } }
                             MenuRow { label: "Cancel session"; enabled: AppData.debugger-live; clicked => { Logic.debug-cancel(); Logic.close-menu(); } }
                         }
                         if AppData.menu-open == 3: VerticalLayout {

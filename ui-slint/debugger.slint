@@ -1,4 +1,4 @@
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "line-edit.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { DockTab, IconButton, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -106,7 +106,7 @@ component DebugField inherits HorizontalLayout {
             enabled: root.enabled;
             font-family: "Cascadia Mono";
             font-size: 0.75rem;
-            accessible-label: root.label;
+            label: root.label;
             text <=> root.text;
             edited => { DebugLogic.draft-edited(root.draft-id, self.text); }
         }
@@ -130,7 +130,7 @@ component DebugLaunchField inherits HorizontalLayout {
             enabled: root.enabled;
             font-family: "Cascadia Mono";
             font-size: 0.75rem;
-            accessible-label: root.label;
+            label: root.label;
             text <=> root.text;
             edited => { DebugLogic.launch-edited(); }
         }
