@@ -184,7 +184,7 @@ export component ToolchainWorkspace inherits ScrollView {
         HorizontalLayout {
             spacing: 0.375rem;
             IconButton { icon: @image-url("icons/search.svg"); label: "Test RPC"; enabled: !ToolchainData.busy && ToolchainData.fork-url != ""; clicked => { ToolchainLogic.test-rpc(ToolchainData.fork-url, ToolchainData.fork-block); } }
-            IconButton { icon: @image-url("icons/refresh.svg"); label: "Save profile"; primary: true; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.profile-save(ToolchainData.selected-profile, ToolchainData.profile-name, ToolchainData.fork-url, ToolchainData.fork-block, ToolchainData.chain-mode == 1 ? "source" : "local"); } }
+            IconButton { icon: @image-url("icons/save.svg"); label: "Save profile"; primary: true; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.profile-save(ToolchainData.selected-profile, ToolchainData.profile-name, ToolchainData.fork-url, ToolchainData.fork-block, ToolchainData.chain-mode == 1 ? "source" : "local"); } }
         }
         if ToolchainData.fork-saved != ToolchainData.fork-running: SelectableText { text: "Saved setting: \{ToolchainData.fork-saved}. It applies when the project reopens."; color: Theme.warn; font-size: 0.75rem; wrap: word-wrap; }
         SelectableText { text: "Public RPCs rate-limit heavy use; a provider URL with a key belongs in a fork_url_env variable (set fork_url in the form to store it here instead). Reopening resets the local chain; deployments and signer are restored per network in a later phase."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
@@ -239,7 +239,7 @@ export component ToolchainWorkspace inherits ScrollView {
             DockTab { label: "via-IR"; selected: ToolchainData.via-ir; clicked => { ToolchainData.via-ir = !ToolchainData.via-ir; } }
             LineEdit { text <=> ToolchainData.evm-version; placeholder-text: "evm (default)"; font-size: 0.8125rem; width: 8rem; }
             LineEdit { text <=> ToolchainData.bytecode-hash; placeholder-text: "metadata hash (ipfs)"; font-size: 0.8125rem; width: 10rem; }
-            IconButton { icon: @image-url("icons/refresh.svg"); label: "Save settings and recompile"; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.save-settings(ToolchainData.optimizer, ToolchainData.optimizer-runs, ToolchainData.via-ir, ToolchainData.evm-version, ToolchainData.bytecode-hash); } }
+            IconButton { icon: @image-url("icons/save.svg"); label: "Save settings and recompile"; enabled: !ToolchainData.busy; clicked => { ToolchainLogic.save-settings(ToolchainData.optimizer, ToolchainData.optimizer-runs, ToolchainData.via-ir, ToolchainData.evm-version, ToolchainData.bytecode-hash); } }
         }
         SideHeader { title: "Installed"; trailing: "click to use"; }
         if ToolchainData.installed-solc.length == 0: SelectableText { text: "No solc installed yet. One is downloaded on the first compile."; color: Theme.faint; font-size: 0.75rem; }

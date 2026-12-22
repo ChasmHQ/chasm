@@ -182,7 +182,11 @@ or `.tar.gz` (Unix) archive and its `.sha256` file. Extract the archive and run
 installer defaults to the bundled desktop and native debugger with no Python
 and no download; `-NativeOnly` / `--native-only` still installs only the
 desktop, and the optional legacy Python worker is checkout-only. The package
-also runs in place: `chasm.exe` on Windows, `./bin/chasm` on Unix. See
+also runs in place: `chasm.exe` on Windows, `./bin/chasm` on Unix. The Windows
+package carries the Visual C++ runtime DLLs beside each program, so it does not
+need a separate redistributable; `package.ps1` takes them from the installed
+Visual Studio build tools. To update an installed copy, run `uninstall.ps1`
+first. It keeps workspaces and wallets. See
 `SHA256SUMS.txt` in the package for payload hashes.
 
 ### Build from source

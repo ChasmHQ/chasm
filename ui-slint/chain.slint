@@ -57,7 +57,7 @@ export component TimelineView inherits Rectangle {
             HorizontalLayout {
                 spacing: 0.5rem;
                 SelectableText { text: "Snapshots, newest first"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                IconButton { icon: @image-url("icons/storage.svg"); label: "Snapshot now"; enabled: !ChainData.busy; clicked => { ChainLogic.snapshot(); } }
+                IconButton { icon: @image-url("icons/camera.svg"); label: "Snapshot now"; enabled: !ChainData.busy; clicked => { ChainLogic.snapshot(); } }
             }
             SelectableText { text: "Chasm takes a snapshot before every Send, Deploy and cheat. Revert to here returns the chain to that moment: later blocks, deployments and snapshots are gone. The list lasts while the node runs."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
             if ChainData.status != "": SelectableText { text: ChainData.status; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }

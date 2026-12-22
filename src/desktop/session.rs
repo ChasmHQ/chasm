@@ -660,7 +660,7 @@ impl DesktopState {
             0 if self
                 .documents
                 .get(self.active_document as usize)
-                .is_none_or(|doc| (4..=8).contains(&doc.kind)) =>
+                .is_none_or(|doc| doc.kind == 2 || (4..=8).contains(&doc.kind)) =>
             {
                 let index = self
                     .last_contracts_document
@@ -668,12 +668,12 @@ impl DesktopState {
                     .and_then(|id| {
                         self.documents
                             .iter()
-                            .position(|doc| doc.id == id && (0..=3).contains(&doc.kind))
+                            .position(|doc| doc.id == id && matches!(doc.kind, 0 | 1 | 3))
                     })
                     .or_else(|| {
                         self.documents
                             .iter()
-                            .rposition(|doc| (0..=3).contains(&doc.kind))
+                            .rposition(|doc| matches!(doc.kind, 0 | 1 | 3))
                     });
                 if let Some(index) = index {
                     self.select_document(index as i32);
@@ -1810,7 +1810,7 @@ impl DesktopState {
                 _ => 0,
             };
             self.active_document = index;
-            if (0..=3).contains(&doc.kind) {
+            if matches!(doc.kind, 0 | 1 | 3) {
                 self.last_contracts_document = Some(doc.id.clone());
             }
             if matches!(doc.kind, 0 | 1) {
@@ -3655,6 +3655,20 @@ mod tests {
             items[0].constructor_sig,
             "constructor((address,(bool))[][2])"
         );
+    }
+
+    #[test]
+    fn contracts_leaves_the_wallet_for_the_last_contract() {
+        let mut state = deployment_state();
+        state.open_wallet_doc();
+        state.open_activity(0);
+        assert_eq!(state.active_document, -1, "no contract tab is open yet");
+        state.select_contract(0);
+        let contract = state.current_document_id();
+        state.open_wallet_doc();
+        state.open_activity(4);
+        state.open_activity(0);
+        assert_eq!(state.current_document_id(), contract);
     }
 
     #[test]

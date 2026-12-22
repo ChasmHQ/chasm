@@ -397,6 +397,9 @@ export component DocTabChip inherits ActionControl {
 export component DockTab inherits ActionControl {
     // A flat tab leaves its background and underline to the enclosing tab.
     in property <bool> flat;
+    // Narrow strips: less padding, and a shorter text; `label` stays the accessible name.
+    in property <bool> dense;
+    in property <string> short-label;
     transparent-background: root.flat;
     checkable: true;
     height: Theme.tab-height;
@@ -411,10 +414,10 @@ export component DockTab inherits ActionControl {
         visible: root.selected && !root.flat;
     }
     content := HorizontalLayout {
-        padding-left: Theme.pad;
-        padding-right: Theme.pad;
+        padding-left: root.dense ? 0.3125rem : Theme.pad;
+        padding-right: root.dense ? 0.3125rem : Theme.pad;
         Text {
-            text: root.label;
+            text: root.dense && root.short-label != "" ? root.short-label : root.label;
             color: root.selected ? Theme.text : Theme.muted;
             font-size: 0.8125rem;
             vertical-alignment: center;

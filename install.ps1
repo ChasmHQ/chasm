@@ -59,6 +59,10 @@ if ($packageRoot) {
 } else {
     $sourceBinary = 'https://github.com/ChasmHQ/chasm/releases/download/pre-release/chasm.exe'
 }
+# Visual C++ runtime DLLs that an installation package carries beside each program.
+$runtime = @(if ($packageRoot) {
+    'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $packageRoot $_) -PathType Leaf }
+})
 $assets = @('examples\mainnet\synthetic-replay.json', 'examples\web-debugger\source-replay.json',
     'examples\web-debugger\build-info.json', 'examples\web-debugger\WorkshopVault.sol')
 if ($packageRoot) { Write-Host "Installation package: $packageRoot" }
@@ -93,6 +97,14 @@ function Test-Prerequisites {
         Write-Host '  [info] Legacy Python worker: Python 3.12 is required only for this optional mode.'
     } else {
         Write-Host '  [ok] Python: not required for the native install (desktop and Rust debugger need no Python runtime).'
+    }
+    if ($runtime.Count -gt 0) {
+        Write-Host '  [ok] Visual C++ runtime: included in this package.'
+    } elseif (@('msvcp140.dll', 'vcruntime140.dll') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\$_") -PathType Leaf) }) {
+        Write-Host '  [warn] Visual C++ runtime is missing. Chasm will not start without it: https://aka.ms/vs/17/release/vc_redist.x64.exe'
+        $missing += 'Visual C++ runtime'
+    } else {
+        Write-Host '  [ok] Visual C++ runtime is installed.'
     }
     $missingFoundry = @()
     foreach ($tool in @('forge', 'anvil', 'cast')) {
@@ -142,10 +154,10 @@ if ($installNative) {
 
 if ($installNative) {
     if (Get-Item -LiteralPath $nativeWorker -Force -ErrorAction SilentlyContinue) {
-        throw "Refusing to replace $nativeWorker. Move the existing directory yourself or choose a clean installation."
+        throw "Refusing to replace $nativeWorker. To update Chasm, run uninstall.ps1 first; it keeps workspaces and wallets."
     }
     if (Get-Item -LiteralPath $worker -Force -ErrorAction SilentlyContinue) {
-        throw "Refusing to replace $worker; the debugger install needs a clean asset directory."
+        throw "Refusing to replace $worker. To update Chasm, run uninstall.ps1 first; it keeps workspaces and wallets."
     }
     foreach ($name in @('chasm-native.exe', 'chasm-native-worker.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceNative $name) -PathType Leaf)) { throw "Missing native debugger binary: $name" }
@@ -218,6 +230,17 @@ try {
         foreach ($name in @('chasm-native.exe', 'chasm-native-worker.exe')) {
             Copy-Item -LiteralPath (Join-Path $sourceNative $name) -Destination (Join-Path $nativeWorker $name)
         }
+        foreach ($name in $runtime) {
+            Copy-Item -LiteralPath (Join-Path $sourceNative $name) -Destination (Join-Path $nativeWorker $name)
+        }
+    }
+    foreach ($name in $runtime) {
+        $target = Join-Path $installDir $name
+        $targetItem = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if ($targetItem -and ($targetItem.PSIsContainer -or ($targetItem.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "Refusing to overwrite non-regular destination: $target"
+        }
+        Copy-Item -LiteralPath (Join-Path $packageRoot $name) -Destination $target -Force
     }
     if ($destItem) { [IO.File]::Replace($staged, $destination, (Join-Path $tmp 'previous.exe')) }
     else { [IO.File]::Move($staged, $destination) }

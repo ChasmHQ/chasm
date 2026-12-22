@@ -62,6 +62,8 @@ export global TraceData {
     in-out property <bool> show-state: true;
     in-out property <bool> show-console: true;
     in-out property <bool> compact;
+    // A narrow debugger shows one side pane: 0 opcodes, 1 state, 2 neither.
+    in-out property <int> narrow-pane: 1;
     // Console transcript and prompt.
     in property <string> console-text;
     in property <[string]> console-lines;
@@ -142,6 +144,9 @@ component ToolButton inherits ActionControl {
     in property <string> key;
     // What the button does, shown in the summary row while hovered.
     in property <string> tip;
+    // Narrow toolbars drop the key and may shorten the text.
+    in property <bool> dense;
+    in property <string> short-text;
     callback hover-tip(string);
     changed hovered => { root.hover-tip(self.hovered ? root.tip : ""); }
     label: root.text;
@@ -150,9 +155,9 @@ component ToolButton inherits ActionControl {
     horizontal-stretch: 0;
     border-radius: Theme.radius;
     content := HorizontalLayout {
-        padding-left: 0.5rem; padding-right: 0.5rem; spacing: 0.25rem;
-        Text { text: root.text; color: root.enabled ? Theme.text : Theme.faint; font-size: 0.8125rem; vertical-alignment: center; }
-        if root.key != "": Text { text: root.key; color: Theme.faint; font-size: 0.6875rem; vertical-alignment: center; }
+        padding-left: root.dense ? 0.375rem : 0.5rem; padding-right: root.dense ? 0.375rem : 0.5rem; spacing: 0.25rem;
+        Text { text: root.dense && root.short-text != "" ? root.short-text : root.text; color: root.enabled ? Theme.text : Theme.faint; font-size: 0.8125rem; vertical-alignment: center; }
+        if root.key != "" && !root.dense: Text { text: root.key; color: Theme.faint; font-size: 0.6875rem; vertical-alignment: center; }
     }
 }
 
@@ -184,6 +189,7 @@ component StateList inherits Rectangle {
     in property <string> empty;
     in property <bool> stacked;
     background: Theme.inset;
+    clip: true;
     if root.items.length == 0: Text { x: Theme.pad; y: Theme.pad; text: root.empty; color: Theme.faint; font-size: 0.75rem; width: parent.width - 2 * Theme.pad; wrap: word-wrap; }
     if !root.stacked: ListView {
         for item in root.items: StateRow { item: item; }
@@ -267,21 +273,25 @@ export component TraceOpsPane inherits Rectangle {
 // Stack, memory, storage, calls and variables at the cursor.
 export component TraceStatePane inherits Rectangle {
     in property <bool> embedded;
+    private property <bool> dense: root.width < 23.5rem;
+    private property <length> step-height: root.height < 22rem ? 4.5rem : TraceData.compact ? 7rem : 8.5rem;
     min-width: 0px; min-height: 0px;
     background: Theme.panel;
     VerticalLayout {
+        // Placed by hand: `dense` depends on this width, so the tabs must not feed back into it.
+        x: 0px; y: 0px; width: root.width; height: root.height;
         if !TraceData.loaded: NoTrace { vertical-stretch: 1; }
         if root.embedded: TracePaneHeader { title: "Machine state"; key: "trace_state"; dock-zone: 2; }
         if TraceData.loaded: VerticalLayout {
             vertical-stretch: 1;
             HorizontalLayout {
                 height: Theme.tab-height;
-                DockTab { label: "Stack"; selected: TraceData.state-tab == 0; clicked => { TraceData.state-tab = 0; TraceLogic.refresh(); } }
-                DockTab { label: "Memory"; selected: TraceData.state-tab == 1; clicked => { TraceData.state-tab = 1; TraceLogic.refresh(); } }
-                DockTab { label: "Storage"; selected: TraceData.state-tab == 2; clicked => { TraceData.state-tab = 2; TraceLogic.refresh(); } }
-                DockTab { label: "Calls"; selected: TraceData.state-tab == 3; clicked => { TraceData.state-tab = 3; TraceLogic.refresh(); } }
-                DockTab { label: "Variables"; selected: TraceData.state-tab == 4; clicked => { TraceData.state-tab = 4; TraceLogic.refresh(); } }
-                DockTab { label: "Gas"; selected: TraceData.state-tab == 5; clicked => { TraceData.state-tab = 5; TraceLogic.refresh(); } }
+                DockTab { label: "Stack"; dense: root.dense; selected: TraceData.state-tab == 0; clicked => { TraceData.state-tab = 0; TraceLogic.refresh(); } }
+                DockTab { label: "Memory"; short-label: "Mem"; dense: root.dense; selected: TraceData.state-tab == 1; clicked => { TraceData.state-tab = 1; TraceLogic.refresh(); } }
+                DockTab { label: "Storage"; short-label: "Store"; dense: root.dense; selected: TraceData.state-tab == 2; clicked => { TraceData.state-tab = 2; TraceLogic.refresh(); } }
+                DockTab { label: "Calls"; dense: root.dense; selected: TraceData.state-tab == 3; clicked => { TraceData.state-tab = 3; TraceLogic.refresh(); } }
+                DockTab { label: "Variables"; short-label: "Vars"; dense: root.dense; selected: TraceData.state-tab == 4; clicked => { TraceData.state-tab = 4; TraceLogic.refresh(); } }
+                DockTab { label: "Gas"; dense: root.dense; selected: TraceData.state-tab == 5; clicked => { TraceData.state-tab = 5; TraceLogic.refresh(); } }
             }
             if TraceData.state-tab == 0: StateList { items: TraceData.stack; empty: "Stack is empty."; vertical-stretch: 1; }
             if TraceData.state-tab == 1: StateList { items: TraceData.memory; empty: "No memory used yet."; vertical-stretch: 1; }
@@ -306,7 +316,7 @@ export component TraceStatePane inherits Rectangle {
             // The Gas tab needs the height; the step is still in the summary row.
             if TraceData.state-tab != 5: SideHeader { title: "This step"; }
             // Shrinks before the tab's list when the window is short.
-            if TraceData.state-tab != 5: StateList { items: TraceData.step-info; empty: ""; min-height: 0px; preferred-height: TraceData.compact ? 7rem : 8.5rem; max-height: TraceData.compact ? 7rem : 8.5rem; vertical-stretch: 0.4; }
+            if TraceData.state-tab != 5: StateList { items: TraceData.step-info; empty: ""; min-height: 0px; preferred-height: root.step-height; max-height: root.step-height; vertical-stretch: 0.4; }
         }
     }
 }
@@ -349,7 +359,7 @@ export component TraceConsolePane inherits Rectangle {
                 console-prompt := LineEdit {
                     width: parent.width; height: parent.height;
                     font-family: "Cascadia Mono"; font-size: 0.8125rem;
-                    placeholder-text: "(trace) s, n, si, fin, c, rc, b 28, p stack[0], x 0x40, sload 0, find SSTORE, help";
+                    placeholder-text: "Type a command, for example: n, b 28, p stack[0], help";
                     accessible-label: "Trace console command";
                     text <=> TraceData.console-input;
                     accepted => { TraceLogic.console-run(self.text); }
@@ -360,12 +370,18 @@ export component TraceConsolePane inherits Rectangle {
 
 export component TraceDebugger inherits Rectangle {
     private property <string> tip;
+    // Too narrow for source, opcodes and state side by side.
+    private property <bool> narrow: root.width < 52rem;
+    private property <bool> ops-shown: !TraceData.ops-docked && (root.narrow ? TraceData.narrow-pane == 0 : TraceData.show-opcodes);
+    private property <bool> state-shown: !TraceData.state-docked && (root.narrow ? TraceData.narrow-pane == 1 : TraceData.show-state);
     private property <length> step-row: TraceData.compact ? 1.125rem : 1.375rem;
     private property <length> mono: TraceData.compact ? 0.6875rem : 0.75rem;
     background: Theme.canvas;
     min-width: 0px; min-height: 0px;
     forward-focus: keys;
     keys := FocusScope {
+        // Placed by hand: the content depends on this width, so it must not feed back into it.
+        x: 0px; y: 0px; width: root.width; height: root.height;
         key-pressed(event) => {
             if !TraceData.loaded { return reject; }
             // Ctrl reverses any step key.
@@ -399,7 +415,7 @@ export component TraceDebugger inherits Rectangle {
                         accepted => { TraceLogic.load(self.text); }
                     }
                     IconButton { icon: @image-url("icons/debugger.svg"); label: TraceData.busy ? "Tracing…" : "Debug"; primary: true; enabled: !TraceData.busy; clicked => { TraceLogic.load(TraceData.input); } }
-                    if TraceData.loaded: IconButton { icon: @image-url("icons/stop.svg"); label: "Close session"; clicked => { TraceLogic.clear(); } }
+                    if TraceData.loaded: IconButton { icon: @image-url("icons/close.svg"); label: "Close session"; clicked => { TraceLogic.clear(); } }
                 }
             }
             if !TraceData.loaded: Rectangle {
@@ -450,20 +466,21 @@ export component TraceDebugger inherits Rectangle {
                     content-width: max(self.visible-width, tools.preferred-width);
                     content-height: self.visible-height;
                     tools := HorizontalLayout {
-                        padding-left: 0.375rem; padding-right: Theme.pad; spacing: 0.125rem;
-                        ToolButton { text: "Back"; key: "Shift+F5"; tip: "Run backwards to the previous breakpoint, or the start."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("back"); } }
-                        ToolButton { text: "Continue"; key: "F5"; tip: "Run to the next breakpoint, or the end."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("continue"); } }
+                        padding-left: 0.375rem; padding-right: Theme.pad; padding-top: 0.25rem; padding-bottom: 0.25rem; spacing: 0.125rem;
+                        ToolButton { text: "Back"; key: "Shift+F5"; dense: root.narrow; tip: "Run backwards to the previous breakpoint, or the start."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("back"); } }
+                        ToolButton { text: "Continue"; key: "F5"; dense: root.narrow; tip: "Run to the next breakpoint, or the end."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("continue"); } }
                         Rectangle { width: 1px; background: Theme.line; }
-                        ToolButton { text: "Step into"; key: "F11"; tip: "Next source line, entering any call or internal function it makes."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step"); } }
-                        ToolButton { text: "Step over"; key: "F10"; tip: "Next line in this function. Calls and internal functions on this line run to completion."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("next"); } }
-                        ToolButton { text: "Step out"; key: "Shift+F11"; tip: "Run until this function returns, then stop in its caller."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish"); } }
-                        ToolButton { text: "Step instruction"; key: "F7"; tip: "Exactly one EVM instruction forward (sevm stepi)."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op"); } }
+                        if root.narrow: Text { text: "Step"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
+                        ToolButton { text: "Step into"; key: "F11"; short-text: "Into"; dense: root.narrow; tip: "Next source line, entering any call or internal function it makes."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step"); } }
+                        ToolButton { text: "Step over"; key: "F10"; short-text: "Over"; dense: root.narrow; tip: "Next line in this function. Calls and internal functions on this line run to completion."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("next"); } }
+                        ToolButton { text: "Step out"; key: "Shift+F11"; short-text: "Out"; dense: root.narrow; tip: "Run until this function returns, then stop in its caller."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish"); } }
+                        ToolButton { text: "Step instruction"; key: "F7"; short-text: "Instr"; dense: root.narrow; tip: "Exactly one EVM instruction forward (sevm stepi)."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op"); } }
                         Rectangle { width: 1px; background: Theme.line; }
                         Text { text: "Reverse"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-                        ToolButton { text: "Into"; key: "Ctrl+F11"; tip: "Reverse step into: the previous source line, wherever it ran."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step-back"); } }
-                        ToolButton { text: "Over"; key: "Ctrl+F10"; tip: "Reverse step over: the previous line in this function, skipping calls."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("prev-next"); } }
-                        ToolButton { text: "Out"; key: "Ctrl+Shift+F11"; tip: "Reverse step out: back to the step that called this function."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish-back"); } }
-                        ToolButton { text: "Instruction"; key: "F8"; tip: "Exactly one EVM instruction back."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op-back"); } }
+                        ToolButton { text: "Into"; key: "Ctrl+F11"; dense: root.narrow; tip: "Reverse step into: the previous source line, wherever it ran."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step-back"); } }
+                        ToolButton { text: "Over"; key: "Ctrl+F10"; dense: root.narrow; tip: "Reverse step over: the previous line in this function, skipping calls."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("prev-next"); } }
+                        ToolButton { text: "Out"; key: "Ctrl+Shift+F11"; dense: root.narrow; tip: "Reverse step out: back to the step that called this function."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish-back"); } }
+                        ToolButton { text: "Instruction"; key: "F8"; short-text: "Instr"; dense: root.narrow; tip: "Exactly one EVM instruction back."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op-back"); } }
                     }
                     }
                 }
@@ -477,23 +494,23 @@ export component TraceDebugger inherits Rectangle {
                     content-height: self.visible-height;
                     summary-row := HorizontalLayout {
                         padding-left: Theme.pad; padding-right: 0.375rem; spacing: 1rem;
-                        Text { text: TraceData.title; font-weight: 600; font-size: 0.8125rem; color: Theme.text; horizontal-stretch: 0; min-width: 0px; max-width: 16rem; overflow: elide; vertical-alignment: center; }
+                        if !root.narrow: Text { text: TraceData.title; font-weight: 600; font-size: 0.8125rem; color: Theme.text; horizontal-stretch: 0; min-width: 0px; max-width: 16rem; overflow: elide; vertical-alignment: center; }
                         Text { text: TraceData.location; color: Theme.accent; font-family: "Cascadia Mono"; font-size: 0.75rem; horizontal-stretch: 0; min-width: 0px; max-width: 22rem; overflow: elide; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; min-width: 0px; }
                         HorizontalLayout {
                             horizontal-stretch: 0; spacing: 0.125rem;
-                            Rectangle { width: 1px; background: Theme.line; }
+                            if !root.narrow: Rectangle { width: 1px; background: Theme.line; }
                             Text { text: "Find"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
                             LineEdit { width: 5.5rem; font-size: 0.75rem; text <=> TraceData.opcode-filter; accepted => { TraceLogic.next-opcode(self.text, true); } }
-                            ToolButton { text: "Prev"; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, false); } }
-                            ToolButton { text: "Next"; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, true); } }
+                            ToolButton { text: "Prev"; dense: root.narrow; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, false); } }
+                            ToolButton { text: "Next"; dense: root.narrow; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, true); } }
                             Rectangle { width: 1px; background: Theme.line; }
-                            Text { text: "Panes"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-                            DockTab { label: "Ops"; min-width: self.preferred-width; selected: TraceData.show-opcodes; clicked => { TraceData.show-opcodes = !TraceData.show-opcodes; } }
-                            DockTab { label: "State"; min-width: self.preferred-width; selected: TraceData.show-state; clicked => { TraceData.show-state = !TraceData.show-state; } }
-                            DockTab { label: "Console"; min-width: self.preferred-width; selected: TraceData.show-console; clicked => { TraceData.show-console = !TraceData.show-console; } }
-                            DockTab { label: "Compact"; min-width: self.preferred-width; selected: TraceData.compact; clicked => { TraceData.compact = !TraceData.compact; } }
-                            Text { text: "Step \{TraceData.cursor + 1} of \{TraceData.total}"; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.75rem; vertical-alignment: center; }
+                            if !root.narrow: Text { text: "Panes"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
+                            DockTab { label: "Ops"; dense: root.narrow; min-width: self.preferred-width; selected: root.narrow ? TraceData.narrow-pane == 0 : TraceData.show-opcodes; clicked => { if root.narrow { TraceData.narrow-pane = TraceData.narrow-pane == 0 ? 2 : 0; } else { TraceData.show-opcodes = !TraceData.show-opcodes; } } }
+                            DockTab { label: "State"; dense: root.narrow; min-width: self.preferred-width; selected: root.narrow ? TraceData.narrow-pane == 1 : TraceData.show-state; clicked => { if root.narrow { TraceData.narrow-pane = TraceData.narrow-pane == 1 ? 2 : 1; } else { TraceData.show-state = !TraceData.show-state; } } }
+                            DockTab { label: "Console"; dense: root.narrow; min-width: self.preferred-width; selected: TraceData.show-console; clicked => { TraceData.show-console = !TraceData.show-console; } }
+                            DockTab { label: "Compact"; dense: root.narrow; min-width: self.preferred-width; selected: TraceData.compact; clicked => { TraceData.compact = !TraceData.compact; } }
+                            Text { text: root.narrow ? "\{TraceData.cursor + 1}/\{TraceData.total}" : "Step \{TraceData.cursor + 1} of \{TraceData.total}"; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.75rem; vertical-alignment: center; }
                         }
                     }
                     }
@@ -515,7 +532,7 @@ export component TraceDebugger inherits Rectangle {
                         horizontal-stretch: 5; min-width: 0px;
                         background: Theme.inset;
                         VerticalLayout {
-                            SideHeader { title: TraceData.file == "" ? "Source (no matching workspace contract)" : TraceData.file; trailing: "click a line number for a breakpoint"; }
+                            SideHeader { title: TraceData.file == "" ? "Source (no matching workspace contract)" : TraceData.file; trailing: root.narrow ? "" : "click a line number for a breakpoint"; }
                             Timer { interval: 30ms; running: true; triggered => { source-list.follow(); self.running = false; } }
                             source-list := ListView {
                                 property <int> current: TraceData.source-current;
@@ -552,29 +569,31 @@ export component TraceDebugger inherits Rectangle {
                                                 Text { text: line.number; color: line.current ? Theme.accent : Theme.faint; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; }
                                             }
                                         }
-                                        Text { text: line.current ? "›" : " "; width: 0.75rem; color: Theme.accent; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; }
-                                        Text { text: line.text; color: line.hits > 0 ? Theme.text : Theme.muted; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                        if line.hits > 0: Text { text: "\{line.hits}×"; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.625rem; vertical-alignment: center; width: 2.5rem; horizontal-alignment: right; }
+                                        Text { text: line.hits > 0 ? "\{line.hits}×" : ""; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.625rem; vertical-alignment: center; width: 2rem; horizontal-alignment: right; }
+                                        Text { text: line.current ? "›" : " "; width: 1rem; horizontal-alignment: center; color: Theme.accent; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; }
+                                        Text { text: line.text; color: line.hits > 0 ? Theme.text : Theme.muted; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; }
                                     }
                                 }
                             }
                         }
                     }
-                    if TraceData.show-opcodes && !TraceData.ops-docked: PaneSplitter { extent: TraceData.opcodes-width; sign: -1; minimum: 220; maximum: 700; resized(value) => { TraceData.opcodes-width = value; } }
-                    if TraceData.show-opcodes && !TraceData.ops-docked: TraceOpsPane {
+                    if root.ops-shown && !root.narrow: PaneSplitter { extent: TraceData.opcodes-width; sign: -1; minimum: 220; maximum: 700; resized(value) => { TraceData.opcodes-width = value; } }
+                    if root.narrow && (root.ops-shown || root.state-shown): Rectangle { width: 1px; background: Theme.edge; }
+                    if root.ops-shown: TraceOpsPane {
                         embedded: true;
-                        horizontal-stretch: 0; width: min(TraceData.opcodes-width * Theme.unit, TraceData.window-width * (TraceData.show-state ? 0.2 : 0.3));
+                        horizontal-stretch: 0; width: root.narrow ? root.width * 0.45 : min(TraceData.opcodes-width * Theme.unit, TraceData.window-width * (TraceData.show-state ? 0.2 : 0.3));
                     }
-                    if TraceData.show-state && !TraceData.state-docked: PaneSplitter { extent: TraceData.state-width; sign: -1; minimum: 200; maximum: 900; resized(value) => { TraceData.state-width = value; } }
-                    if TraceData.show-state && !TraceData.state-docked: TraceStatePane {
+                    if root.state-shown && !root.narrow: PaneSplitter { extent: TraceData.state-width; sign: -1; minimum: 200; maximum: 900; resized(value) => { TraceData.state-width = value; } }
+                    if root.state-shown: TraceStatePane {
                         embedded: true;
-                        horizontal-stretch: 0; width: min(TraceData.state-width * Theme.unit, TraceData.window-width * (TraceData.show-opcodes ? 0.28 : 0.4));
+                        horizontal-stretch: 0; width: root.narrow ? root.width * 0.45 : min(TraceData.state-width * Theme.unit, TraceData.window-width * (TraceData.show-opcodes ? 0.28 : 0.4));
                     }
                 }
                 if TraceData.show-console && !TraceData.console-docked: PaneSplitter { horizontal: true; extent: TraceData.console-height; sign: -1; minimum: 70; maximum: 600; resized(value) => { TraceData.console-height = value; } }
                 if TraceData.show-console && !TraceData.console-docked: TraceConsolePane {
                     embedded: true;
-                    height: min(TraceData.console-height * Theme.unit, TraceData.window-height * 0.22);
+                    // An empty console in a short window keeps only its prompt.
+                    height: TraceData.window-height < 42rem && TraceData.console-lines.length == 0 ? 1.75rem + Theme.control-height : min(TraceData.console-height * Theme.unit, TraceData.window-height * 0.22);
                 }
                 // Timeline: click anywhere to jump to that step.
                 Rectangle {

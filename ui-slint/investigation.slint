@@ -220,7 +220,7 @@ export component InvestigationPanel inherits Rectangle {
                                 HorizontalLayout {
                                     alignment: end;
                                     spacing: 0.25rem;
-                                    IconButton { icon: @image-url("icons/contracts.svg"); label: "Copy output"; enabled: InvestigationData.output != ""; clicked => { output.select-all(); output.copy(); } }
+                                    IconButton { icon: @image-url("icons/copy.svg"); label: "Copy output"; enabled: InvestigationData.output != ""; clicked => { output.select-all(); output.copy(); } }
                                 }
                                 output := TextEdit {
                                     text: InvestigationData.output;
@@ -250,7 +250,7 @@ export component InvestigationPanel inherits Rectangle {
                         HorizontalLayout {
                             alignment: start;
                             spacing: 0.5rem;
-                            IconButton { icon: @image-url("icons/storage.svg"); label: "Save selected capture to loaded case"; enabled: !InvestigationData.busy && InvestigationData.case-loaded && InvestigationData.selected-capture >= 0; clicked => { InvestigationLogic.save-capture-to-case(); } }
+                            IconButton { icon: @image-url("icons/save.svg"); label: "Save selected capture to loaded case"; enabled: !InvestigationData.busy && InvestigationData.case-loaded && InvestigationData.selected-capture >= 0; clicked => { InvestigationLogic.save-capture-to-case(); } }
                         }
                         HorizontalLayout {
                             SelectableText { text: "Cases (offline, in the local investigations store; survive workspace switches)"; color: Theme.text; font-size: 0.8125rem; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
@@ -263,7 +263,7 @@ export component InvestigationPanel inherits Rectangle {
                                 width: 9rem;
                                 horizontal-stretch: 0;
                                 SelectableText { text: " "; color: Theme.muted; font-size: 0.75rem; }
-                                IconButton { icon: @image-url("icons/contracts.svg"); label: "Create case"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.create-case(); } }
+                                IconButton { icon: @image-url("icons/plus.svg"); label: "Create case"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.create-case(); } }
                             }
                         }
                         RowList {
@@ -293,13 +293,13 @@ export component InvestigationPanel inherits Rectangle {
                                 width: 9rem;
                                 horizontal-stretch: 0;
                                 SelectableText { text: " "; color: Theme.muted; font-size: 0.75rem; }
-                                IconButton { icon: @image-url("icons/macros.svg"); label: "Save note"; enabled: !InvestigationData.busy && InvestigationData.case-loaded && InvestigationData.selected-evidence >= 0; clicked => { InvestigationLogic.save-note(); } }
+                                IconButton { icon: @image-url("icons/save.svg"); label: "Save note"; enabled: !InvestigationData.busy && InvestigationData.case-loaded && InvestigationData.selected-evidence >= 0; clicked => { InvestigationLogic.save-note(); } }
                             }
                         }
                         HorizontalLayout {
                             alignment: start;
                             spacing: 0.5rem;
-                            IconButton { icon: @image-url("icons/logs.svg"); label: "Bookmark selected evidence"; enabled: !InvestigationData.busy && InvestigationData.case-loaded && InvestigationData.selected-evidence >= 0; clicked => { InvestigationLogic.bookmark-evidence(); } }
+                            IconButton { icon: @image-url("icons/bookmark.svg"); label: "Bookmark selected evidence"; enabled: !InvestigationData.busy && InvestigationData.case-loaded && InvestigationData.selected-evidence >= 0; clicked => { InvestigationLogic.bookmark-evidence(); } }
                         }
                         HorizontalLayout {
                             spacing: 0.5rem;
@@ -325,7 +325,7 @@ export component InvestigationPanel inherits Rectangle {
                         HorizontalLayout {
                             alignment: start;
                             spacing: 0.5rem;
-                            IconButton { icon: @image-url("icons/converter.svg"); label: "Import pasted case JSON"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.import-case(); } }
+                            IconButton { icon: @image-url("icons/import.svg"); label: "Import pasted case JSON"; enabled: !InvestigationData.busy; clicked => { InvestigationLogic.import-case(); } }
                         }
                         HorizontalLayout {
                             SelectableText { text: "Passive project inventory"; color: Theme.text; font-size: 0.8125rem; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }

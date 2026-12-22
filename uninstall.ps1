@@ -72,6 +72,11 @@ if ($binaryItem) {
     }
     Remove-Item -LiteralPath $binary -Force
 }
+# Visual C++ runtime DLLs that an installation package placed beside the binary.
+foreach ($name in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+    $item = Get-Item -LiteralPath (Join-Path $installDir $name) -Force -ErrorAction SilentlyContinue
+    if ($item -and -not $item.PSIsContainer) { Remove-Item -LiteralPath $item.FullName -Force }
+}
 if ($parentItem -and -not (Get-ChildItem -LiteralPath $installDir -Force)) { [IO.Directory]::Delete($installDir) }
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';') -contains $installDir) {

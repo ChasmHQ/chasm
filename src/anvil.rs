@@ -22,6 +22,15 @@ pub struct AnvilNode {
     test_executable: Option<std::path::PathBuf>,
 }
 
+/// The bare error is only "program not found", which does not name the program.
+fn spawn_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        anyhow::anyhow!("Anvil was not found in PATH. Chasm needs Foundry (forge, anvil and cast): install it from https://getfoundry.sh, restart Chasm, then open the project again.")
+    } else {
+        anyhow::anyhow!("Anvil could not start: {error}")
+    }
+}
+
 impl AnvilNode {
     pub fn new(port: u16) -> Self {
         Self {
@@ -88,7 +97,7 @@ impl AnvilNode {
     pub fn start(&mut self) -> anyhow::Result<()> {
         let _lifecycle = lock_start(&LIFECYCLE, &UNCONFIRMED_CLEANUP)?;
         self.ensure_not_running()?;
-        let child = self.base_command().spawn()?;
+        let child = self.base_command().spawn().map_err(spawn_error)?;
         self.adopt(child)?;
         Ok(())
     }
@@ -98,7 +107,7 @@ impl AnvilNode {
         self.ensure_not_running()?;
         let child = self.fork_command(
             &settings.fork_url, settings.fork_block, settings.chain_id_mode, &settings.hardfork, resolved_optimism,
-        )?.spawn()?;
+        )?.spawn().map_err(spawn_error)?;
         self.adopt(child)
     }
 
@@ -108,7 +117,7 @@ impl AnvilNode {
     pub fn start_replay(&mut self, fork_url: &str, block: u64, hardfork: &str, optimism: bool) -> anyhow::Result<()> {
         let _lifecycle = lock_start(&LIFECYCLE, &UNCONFIRMED_CLEANUP)?;
         self.ensure_not_running()?;
-        let child = self.fork_command(fork_url, Some(block), ChainIdMode::Source, hardfork, optimism)?.spawn()?;
+        let child = self.fork_command(fork_url, Some(block), ChainIdMode::Source, hardfork, optimism)?.spawn().map_err(spawn_error)?;
         self.adopt(child)
     }
 

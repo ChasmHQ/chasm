@@ -57,7 +57,7 @@ export component AutomationPanel inherits Rectangle {
                 spacing: 0.75rem;
                 HorizontalLayout {
                     SelectableText { text: "Automation / AI Access"; font-size: 1rem; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    close-button := IconButton { icon: @image-url("icons/stop.svg"); label: "Close"; clicked => { AutomationLogic.close(); } }
+                    close-button := IconButton { icon: @image-url("icons/close.svg"); label: "Close"; clicked => { AutomationLogic.close(); } }
                 }
                 ScrollView {
                     min-width: 0px;
@@ -79,7 +79,7 @@ export component AutomationPanel inherits Rectangle {
                         permissions := ComboBox { model: ["Limited: read state and run analysis", "Partial: also control the UI; chain, build and macro actions need your approval", "Full: all actions without approval, including debugger"]; current-index: 0; accessible-label: "Client permissions"; enabled: AutomationData.enabled && !AutomationData.busy; }
                         HorizontalLayout {
                             alignment: start;
-                            IconButton { icon: @image-url("icons/wallet.svg"); label: "Create client token"; enabled: AutomationData.enabled && !AutomationData.busy; clicked => { AutomationLogic.pair(permissions.current-index); } }
+                            IconButton { icon: @image-url("icons/key.svg"); label: "Create client token"; enabled: AutomationData.enabled && !AutomationData.busy; clicked => { AutomationLogic.pair(permissions.current-index); } }
                         }
                         if AutomationData.pairing-token != "": VerticalLayout {
                             spacing: 0.375rem;
@@ -92,7 +92,7 @@ export component AutomationPanel inherits Rectangle {
                         for client in AutomationData.clients: VerticalLayout {
                             spacing: 0.25rem;
                             SelectableText { text: "\{client.id}\n\{client.scopes}"; }
-                            HorizontalLayout { alignment: start; IconButton { icon: @image-url("icons/stop.svg"); label: "Revoke client"; clicked => { AutomationLogic.revoke(client.id); } } }
+                            HorizontalLayout { alignment: start; IconButton { icon: @image-url("icons/trash.svg"); label: "Revoke client"; clicked => { AutomationLogic.revoke(client.id); } } }
                         }
                         SelectableText { text: "Available actions and the tier each needs are listed in app.catalog. This is not the Slint developer-inspection interface."; color: Theme.muted; }
                     }

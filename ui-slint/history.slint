@@ -48,7 +48,7 @@ export component HistoryView inherits Rectangle {
             DockTab { label: "Failures"; selected: HistoryData.filter == 2; horizontal-stretch: 0; clicked => { HistoryLogic.set-filter(2); } }
             DockTab { label: "All networks"; selected: HistoryData.filter == 3; horizontal-stretch: 0; clicked => { HistoryLogic.set-filter(3); } }
             Rectangle { horizontal-stretch: 1; }
-            IconButton { icon: @image-url("icons/stop.svg"); label: "Clear history"; enabled: HistoryData.rows.length > 0; clicked => { HistoryLogic.clear(); } }
+            IconButton { icon: @image-url("icons/trash.svg"); label: "Clear history"; enabled: HistoryData.rows.length > 0; clicked => { HistoryLogic.clear(); } }
         }
         SelectableText { text: "Every Send and Simulate in this project, newest first, saved in \{HistoryData.file}. Repeat refills the request tab; To macro adds the call as a step of the selected macro. Entries recorded on another network stay listed but their actions are disabled."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
         if HistoryData.status != "": SelectableText { text: HistoryData.status; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }

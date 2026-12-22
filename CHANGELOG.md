@@ -6,6 +6,7 @@ Chasm is now a native Rust + Slint desktop app. The Axum + React web UI,
 the `ui/` folder and the npm build are gone.
 
 ### Installation
+- The Windows package includes the Visual C++ runtime DLLs, so Chasm starts on a PC without the redistributable. Installs that do not include them check for the runtime and link to it. `uninstall.ps1` removes the copies it installed.
 - `package.ps1` and `package.sh` assemble one installation package containing `chasm`, `chasm-native`, `chasm-native-worker`, the offline fixtures, install/uninstall scripts and `SHA256SUMS.txt`, with a `.zip` or `.tar.gz` archive beside it. `install.ps1` / `install.sh` detect an extracted `chasm-package.txt` package and default to installing its bundled desktop and native debugger without download or Python; the package can also run in place (`chasm.exe` on Windows, `./bin/chasm` on Unix).
 - `install.ps1` and `install.sh` now check `forge`, `anvil`, `cast` and `git` before installing, report missing prerequisites by name, and prompt once to continue (or report without prompting on `--dry-run`). Native installs state that no Python runtime is required; `uv` and `cargo` are required only for the optional legacy Python worker. The README also documents that Chasm's own compiler downloads a missing locked `solc`, while Foundry builds stay offline and require local `solc`.
 
@@ -106,6 +107,11 @@ the `ui/` folder and the npm build are gone.
 - Editing the inputs or choosing another function clears the previous revert message and its **Debug this call**. An unknown or pending outcome stays visible. A result says "inputs changed since" only when they did.
 - The debugger opens with the failing source line and opcode in view, fills Calls, Variables and Gas as soon as their tab is opened, and shows the outcome with the revert reason on its own line.
 - The contract tab shows the sender and a button to choose an account. Wallet lists local accounts before Live Wallet. Result actions have their own row, so a narrow pane no longer cuts them off.
+- The debugger fits small windows: a narrow one shows the source with one side pane, chosen with **Ops** or **State**, and shorter toolbar labels. Long source lines scroll sideways instead of being cut.
+- Icons match their action: copy, save, delete, add, move up and down, accounts, folders and the step commands each have their own. The window, taskbar and `chasm.exe` have the Chasm icon.
+- **Contracts** leaves the Wallet and returns to the last contract tab. The Wallet icon is no longer highlighted while the debugger is open.
+- A missing Anvil names Foundry and where to install it, instead of "program not found". The notice bar grows to show a compiler error with its source line.
+- Ctrl+K finds the Wallet and Investigation.
 - Macros show the outcome of a run or dry run instead of the earlier validation message.
 - Local chain, config, keystore and layout persistence bugs.
 - Macro, panel and debugger ownership bugs in the native workspace.

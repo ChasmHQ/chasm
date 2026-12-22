@@ -15,6 +15,7 @@ pub enum Target {
     Activity(i32),
     ExplorerTab(i32),
     Toolchain,
+    Wallet,
     Deploy,
     Recompile,
     Snapshot,
@@ -56,13 +57,15 @@ pub fn entries(state: &DesktopState) -> Vec<Entry> {
     for row in state.recent_transactions.iter().take(20) {
         entries.push(Entry { title: row.title.clone(), detail: row.detail.clone(), kind: "tx", target: Target::Transaction(row.query.clone()) });
     }
-    let actions: [(&str, &str, Target); 11] = [
+    let actions: [(&str, &str, Target); 13] = [
         ("Deploy the selected contract", "Workspace", Target::Deploy),
         ("Recompile workspace", "Ctrl+B", Target::Recompile),
         ("Take a chain snapshot", "Timeline", Target::Snapshot),
         ("Timeline and cheats", "Explorer", Target::ExplorerTab(3)),
         ("History of calls", "Explorer", Target::ExplorerTab(2)),
         ("Chain explorer", "Explorer", Target::ExplorerTab(0)),
+        ("Investigation", "Explorer", Target::ExplorerTab(1)),
+        ("Wallet and accounts", "Workspace", Target::Wallet),
         ("Compiler, libraries and fork network", "Workspace", Target::Toolchain),
         ("Contracts", "Ctrl+1", Target::Activity(0)),
         ("Converter", "Ctrl+3", Target::Activity(2)),
@@ -164,6 +167,7 @@ pub fn run(ui: &MainWindow, weak: &Weak<MainWindow>, held: &State, runtime: &tok
             logic.invoke_open_activity(1);
         }
         Target::Toolchain => logic.invoke_open_toolchain(),
+        Target::Wallet => logic.invoke_open_wallet(),
         Target::Deploy => logic.invoke_open_deploy(),
         Target::Recompile => logic.invoke_recompile(),
         Target::Snapshot => ui.global::<super::ChainLogic>().invoke_snapshot(),
@@ -176,6 +180,12 @@ mod tests {
 
     fn entry(title: &str, detail: &str, kind: &'static str) -> Entry {
         Entry { title: title.into(), detail: detail.into(), kind, target: Target::Recompile }
+    }
+
+    #[test]
+    fn the_wallet_is_reachable() {
+        let state = DesktopState::new(std::path::PathBuf::from("."), 1.0);
+        assert_eq!(filter(entries(&state), "wallet")[0].target, Target::Wallet);
     }
 
     #[test]

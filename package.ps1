@@ -35,6 +35,20 @@ foreach ($file in @('install.ps1', 'uninstall.ps1', 'README.md')) {
     Require-PackageInput (Join-Path $root $file) 'The package includes the installer, uninstaller and README from this checkout.'
 }
 
+# The programs link the Visual C++ runtime dynamically and a fresh Windows does
+# not have it, so its redistributable DLLs travel beside each program.
+$runtimeNames = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+$runtimeArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } elseif ($env:PROCESSOR_ARCHITECTURE -eq 'x86') { 'x86' } else { 'x64' }
+if ($runtimeArch -eq 'x86') { $runtimeNames = @('msvcp140.dll', 'vcruntime140.dll') }
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$runtimeDir = $null
+if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+    $runtimeDir = & $vswhere -products '*' -latest -find "VC\Redist\MSVC\*\$runtimeArch\Microsoft.VC*.CRT" |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'vcruntime140.dll') -PathType Leaf } | Select-Object -Last 1
+}
+if (-not $runtimeDir) { throw 'Missing package input: the Visual C++ redistributable DLLs. Install the C++ build tools with their redistributable component.' }
+foreach ($name in $runtimeNames) { Require-PackageInput (Join-Path $runtimeDir $name) 'The Visual C++ redistributable folder is incomplete.' }
+
 if (-not $Version) {
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue
     if ($git) {
@@ -70,6 +84,10 @@ Copy-Item -LiteralPath $desktop -Destination (Join-Path $packageDir 'chasm.exe')
 foreach ($name in @('chasm-native.exe', 'chasm-native-worker.exe')) {
     Copy-Item -LiteralPath (Join-Path $nativeDir $name) -Destination (Join-Path $packageDir "native-debugger\$name")
 }
+foreach ($name in $runtimeNames) {
+    Copy-Item -LiteralPath (Join-Path $runtimeDir $name) -Destination (Join-Path $packageDir $name)
+    Copy-Item -LiteralPath (Join-Path $runtimeDir $name) -Destination (Join-Path $packageDir "native-debugger\$name")
+}
 foreach ($asset in $assets) {
     $target = Join-Path $packageDir (Join-Path 'debugger' $asset)
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
@@ -83,7 +101,7 @@ $marker = @('chasm-install-package-v1', "platform=$platform", "revision=$Version
 Set-Content -LiteralPath (Join-Path $packageDir 'chasm-package.txt') -Value ($marker + "`n") -Encoding Ascii -NoNewline
 
 $sumFiles = @('chasm.exe', 'native-debugger\chasm-native.exe', 'native-debugger\chasm-native-worker.exe') +
-    @($assets | ForEach-Object { "debugger\$_" })
+    @($runtimeNames | ForEach-Object { $_; "native-debugger\$_" }) + @($assets | ForEach-Object { "debugger\$_" })
 $sumLines = foreach ($relative in $sumFiles) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $packageDir $relative) -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $($relative -replace '\\', '/')"

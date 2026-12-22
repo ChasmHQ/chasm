@@ -305,8 +305,8 @@ export component Confirmation inherits Rectangle {
                 HorizontalLayout {
                     alignment: end;
                     spacing: 0.5rem;
-                    cancel-button := IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel"; clicked => { root.cancelled(); } }
-                    confirm-button := IconButton { icon: @image-url("icons/wallet.svg"); label: root.action-label; primary: true; clicked => { root.confirmed(); } }
+                    cancel-button := IconButton { icon: @image-url("icons/close.svg"); label: "Cancel"; clicked => { root.cancelled(); } }
+                    confirm-button := IconButton { icon: @image-url("icons/check.svg"); label: root.action-label; primary: true; clicked => { root.confirmed(); } }
                 }
             }
         }
@@ -363,8 +363,8 @@ component OutputPane inherits Rectangle {
         HorizontalLayout {
             alignment: end;
             spacing: 0.25rem;
-            IconButton { icon: @image-url("icons/contracts.svg"); label: "Copy output"; enabled: root.text != ""; clicked => { output.select-all(); output.copy(); } }
-            IconButton { icon: @image-url("icons/contracts.svg"); label: "Save output…"; enabled: root.text != ""; clicked => { Logic.save-output(root.text); } }
+            IconButton { icon: @image-url("icons/copy.svg"); label: "Copy output"; enabled: root.text != ""; clicked => { output.select-all(); output.copy(); } }
+            IconButton { icon: @image-url("icons/save.svg"); label: "Save output…"; enabled: root.text != ""; clicked => { Logic.save-output(root.text); } }
         }
         output := TextEdit {
             text: root.text;
@@ -397,16 +397,16 @@ component WalletWorkspace inherits ScrollView {
         SelectableText { text: "Public test accounts for the local Anvil node only."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
         HorizontalLayout {
             alignment: start; spacing: 0.5rem;
-            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #0"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(0); } }
-            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #1"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(1); } }
-            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #2"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(2); } }
+            IconButton { icon: @image-url("icons/account.svg"); label: "Anvil dev key #0"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(0); } }
+            IconButton { icon: @image-url("icons/account.svg"); label: "Anvil dev key #1"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(1); } }
+            IconButton { icon: @image-url("icons/account.svg"); label: "Anvil dev key #2"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(2); } }
         }
         SelectableText { text: "Act as an address"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
         SelectableText { text: "Send as any address (a governor, a whale, a contract) without its key: the local node impersonates it. Works only on the workspace node, on the chain id the active profile runs. Give it the native token for gas with Explorer > Timeline > Deal. tx.origin becomes this address even for a contract, which a real chain never allows."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 0.5rem;
             LineEdit { text <=> AppData.impersonate-input; placeholder-text: "0x… address to act as"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { Logic.impersonate(self.text); } }
-            IconButton { icon: @image-url("icons/wallet.svg"); label: "Act as"; enabled: !AppData.wallet-busy && !AppData.deploy-busy && AppData.impersonate-input != ""; clicked => { Logic.impersonate(AppData.impersonate-input); } }
+            IconButton { icon: @image-url("icons/account.svg"); label: "Act as"; enabled: !AppData.wallet-busy && !AppData.deploy-busy && AppData.impersonate-input != ""; clicked => { Logic.impersonate(AppData.impersonate-input); } }
         }
         Rectangle { height: 1px; background: Theme.edge; }
         SelectableText { text: "Live Wallet · native transfer"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
@@ -452,7 +452,7 @@ component WalletWorkspace inherits ScrollView {
         Field { label: "Amount in native units"; placeholder-text: "0.001"; enabled: !LiveWalletData.busy && !LiveWalletData.review-pending; text <=> LiveWalletData.amount-eth; edited => { LiveWalletLogic.draft-changed(); } }
         HorizontalLayout { alignment: start;
             IconButton { icon: @image-url("icons/wallet.svg"); label: "Review live transfer"; enabled: LiveWalletData.can-review && !LiveWalletData.busy && !LiveWalletData.review-pending; clicked => { LiveWalletLogic.review(LiveWalletData.use-custom-rpc, LiveWalletData.use-custom-rpc ? LiveWalletData.custom-rpc-url : LiveWalletData.endpoint-alias, LiveWalletData.expected-chain-id, LiveWalletData.expected-genesis, LiveWalletData.recipient, LiveWalletData.amount-eth); } }
-            if LiveWalletData.can-cancel && LiveWalletData.busy: IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel preparation"; clicked => { LiveWalletLogic.cancel-review(); } }
+            if LiveWalletData.can-cancel && LiveWalletData.busy: IconButton { icon: @image-url("icons/close.svg"); label: "Cancel preparation"; clicked => { LiveWalletLogic.cancel-review(); } }
         }
         if LiveWalletData.status != "": SelectableText { text: LiveWalletData.status; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
         Rectangle { height: 1px; background: Theme.edge; }
@@ -460,7 +460,7 @@ component WalletWorkspace inherits ScrollView {
         SelectableText { text: AppData.keystore-folder; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
         HorizontalLayout {
             alignment: start; spacing: 0.5rem;
-            IconButton { icon: @image-url("icons/wallet.svg"); label: "Open keystore folder"; enabled: !AppData.wallet-busy; clicked => { Logic.open-keystore-folder(); } }
+            IconButton { icon: @image-url("icons/folder.svg"); label: "Open keystore folder"; enabled: !AppData.wallet-busy; clicked => { Logic.open-keystore-folder(); } }
             IconButton { icon: @image-url("icons/refresh.svg"); label: "Reload keystores"; enabled: !AppData.wallet-busy; clicked => { Logic.refresh-wallet(); } }
         }
         if AppData.keystore-error != "": SelectableText { text: AppData.keystore-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
@@ -468,20 +468,20 @@ component WalletWorkspace inherits ScrollView {
         ListView {
             height: min(max(Theme.row-height, AppData.keystores.length * Theme.row-height), 8rem);
             min-width: 0px;
-            for item[index] in AppData.keystores: SideRow { icon: @image-url("icons/wallet.svg"); label: item.text; enabled: !AppData.wallet-busy; selected: AppData.selected-keystore == item.text; clicked => { Logic.select-keystore(index); } }
+            for item[index] in AppData.keystores: SideRow { icon: @image-url("icons/key.svg"); label: item.text; enabled: !AppData.wallet-busy; selected: AppData.selected-keystore == item.text; clicked => { Logic.select-keystore(index); } }
         }
         SelectableText { text: AppData.selected-keystore == "" ? "Select a keystore file to unlock, show or delete it." : "Selected file: \{AppData.selected-keystore}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
         SelectableText { text: "Keystore password"; color: Theme.muted; font-size: 0.75rem; }
         HorizontalLayout {
             spacing: 0.5rem;
             Field { label: "Keystore password"; input-type: password; enabled: !AppData.wallet-busy; text <=> AppData.wallet-password; accepted => { if AppData.selected-keystore != "" && !AppData.wallet-busy { Logic.unlock-wallet(); } } }
-            IconButton { icon: @image-url("icons/wallet.svg"); label: "Unlock keystore"; enabled: AppData.selected-keystore != "" && !AppData.wallet-busy; clicked => { Logic.unlock-wallet(); } }
+            IconButton { icon: @image-url("icons/key.svg"); label: "Unlock keystore"; enabled: AppData.selected-keystore != "" && !AppData.wallet-busy; clicked => { Logic.unlock-wallet(); } }
         }
         SelectableText { text: "Private key stays in memory; the debugger never uses it."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
         HorizontalLayout {
             alignment: start; spacing: 0.5rem;
-            IconButton { icon: @image-url("icons/wallet.svg"); label: "Show in folder"; enabled: AppData.selected-keystore != "" && !AppData.wallet-busy; clicked => { Logic.reveal-keystore(); } }
-            IconButton { icon: @image-url("icons/stop.svg"); label: "Delete keystore…"; enabled: AppData.selected-keystore != "" && !AppData.wallet-busy; clicked => { Logic.request-delete-keystore(); } }
+            IconButton { icon: @image-url("icons/folder.svg"); label: "Show in folder"; enabled: AppData.selected-keystore != "" && !AppData.wallet-busy; clicked => { Logic.reveal-keystore(); } }
+            IconButton { icon: @image-url("icons/trash.svg"); label: "Delete keystore…"; enabled: AppData.selected-keystore != "" && !AppData.wallet-busy; clicked => { Logic.request-delete-keystore(); } }
         }
         if AppData.wallet-busy: SelectableText { text: "Working on keystore…"; color: Theme.muted; font-size: 0.75rem; }
         Rectangle { height: 1px; background: Theme.edge; }
@@ -495,7 +495,7 @@ component WalletWorkspace inherits ScrollView {
         SelectableText { text: "Existing private key (optional)"; color: Theme.muted; font-size: 0.75rem; }
         Field { label: "Existing private key"; input-type: password; placeholder-text: "Leave empty to generate a random key"; text <=> AppData.keystore-import; accepted => { Logic.create-keystore(); } }
         SelectableText { text: "Leave this empty to generate a key with Foundry's OS random generator. A typed key is imported and then cleared."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
-        HorizontalLayout { alignment: start; IconButton { icon: @image-url("icons/wallet.svg"); label: "Create keystore"; primary: true; clicked => { Logic.create-keystore(); } } }
+        HorizontalLayout { alignment: start; IconButton { icon: @image-url("icons/plus.svg"); label: "Create keystore"; primary: true; clicked => { Logic.create-keystore(); } } }
     }
 }
 
@@ -505,7 +505,7 @@ component LogsView inherits Rectangle {
         HorizontalLayout {
             spacing: 0.375rem;
             Field { label: "Filter logs"; placeholder-text: "Filter logs"; text <=> AppData.log-filter; edited => { Logic.filter-logs(self.text); } }
-            IconButton { icon: @image-url("icons/stop.svg"); label: "Clear logs"; clicked => { Logic.clear-logs(); } }
+            IconButton { icon: @image-url("icons/trash.svg"); label: "Clear logs"; clicked => { Logic.clear-logs(); } }
         }
         TextEdit { text: AppData.log-text; placeholder-text: "No log messages yet."; accessible-label: "Logs"; read-only: true; font-family: "Cascadia Mono"; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; min-height: 0px; vertical-stretch: 1; }
     }
@@ -607,7 +607,7 @@ component NavigationView inherits Rectangle {
                         }
                     }
                 }
-                SideRow { icon: @image-url("icons/contracts.svg"); label: AppData.template-open ? "Cancel new contract" : "New contract from template"; selected: AppData.template-open; clicked => { AppData.template-open = !AppData.template-open; } }
+                SideRow { icon: @image-url("icons/plus.svg"); label: AppData.template-open ? "Cancel new contract" : "New contract from template"; selected: AppData.template-open; clicked => { AppData.template-open = !AppData.template-open; } }
                 if AppData.template-open: VerticalLayout {
                     padding-left: Theme.pad; padding-right: Theme.pad; padding-bottom: 0.375rem; spacing: 0.25rem;
                     LineEdit { text <=> AppData.template-name; placeholder-text: "Contract name, e.g. MyToken"; font-size: 0.8125rem; min-width: 0px; }
@@ -631,7 +631,7 @@ component NavigationView inherits Rectangle {
                 SideRow { icon: @image-url("icons/refresh.svg"); label: "Refresh chain"; clicked => { Logic.fetch-block(); } }
                 SideRow { icon: @image-url("icons/search.svg"); label: "Investigation"; selected: AppData.explorer-tab == 1; clicked => { AppData.explorer-tab = 1; InvestigationLogic.open-embedded(); } }
                 SideRow { icon: @image-url("icons/logs.svg"); label: "History"; selected: AppData.explorer-tab == 2; clicked => { AppData.explorer-tab = 2; } }
-                SideRow { icon: @image-url("icons/storage.svg"); label: "Timeline and cheats"; selected: AppData.explorer-tab == 3; clicked => { AppData.explorer-tab = 3; } }
+                SideRow { icon: @image-url("icons/jobs.svg"); label: "Timeline and cheats"; selected: AppData.explorer-tab == 3; clicked => { AppData.explorer-tab = 3; } }
             }
             if AppData.activity == 2: VerticalLayout {
                 SideHeader { title: "Tools"; }
@@ -642,7 +642,7 @@ component NavigationView inherits Rectangle {
             }
             if AppData.activity == 3: VerticalLayout {
                 SideHeader { title: "Macros"; }
-                SideRow { icon: @image-url("icons/macros.svg"); label: "New macro"; clicked => { Logic.new-macro(); } }
+                SideRow { icon: @image-url("icons/plus.svg"); label: "New macro"; clicked => { Logic.new-macro(); } }
             }
             if AppData.activity == 4: VerticalLayout {
                 SideHeader { title: "Debug"; }
@@ -765,7 +765,7 @@ component ConverterWorkspace inherits ScrollView {
         ComboBox { model: AppData.converter-modes; current-index: AppData.converter-mode; accessible-label: "Conversion mode"; selected(value) => { Logic.set-converter-mode(self.current-index); } }
         SelectableText { text: "Value to convert"; color: Theme.muted; font-size: 0.75rem; }
         Field { label: "Value to convert"; text <=> AppData.converter-input; edited => { Logic.converter-edited(self.text); } }
-        if AppData.converter-error != "": SelectableText { text: AppData.converter-error; color: Theme.danger; font-size: 0.8125rem; wrap: word-wrap; min-width: 0px; }
+        if AppData.converter-error != "" && AppData.converter-input != "": SelectableText { text: AppData.converter-error; color: Theme.danger; font-size: 0.8125rem; wrap: word-wrap; min-width: 0px; }
         OutputPane { text: AppData.converter-output; height: 16rem; }
     }
 }
@@ -908,6 +908,7 @@ component PanelZone inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    icon: @image-url("icons/app.png");
     in property <bool> panel-host: false;
     in property <int> host-pane: 0;
     in property <string> host-owner;
@@ -1117,13 +1118,15 @@ export component MainWindow inherits Window {
                         toolbar-content := HorizontalLayout {
                             padding-left: 0.375rem;
                             padding-right: 0.5rem;
+                            padding-top: (Theme.toolbar-height - Theme.control-height) / 2;
+                            padding-bottom: self.padding-top;
                             spacing: 0.25rem;
-                            IconButton { icon: @image-url("icons/contracts.svg"); label: "Open project"; enabled: !AppData.workspace-busy && !AppData.folder-picker-busy; clicked => { Logic.open-folder(); } }
+                            IconButton { icon: @image-url("icons/folder.svg"); label: "Open project"; enabled: !AppData.workspace-busy && !AppData.folder-picker-busy; clicked => { Logic.open-folder(); } }
                             if AppData.activity == 0: IconButton { icon: @image-url("icons/refresh.svg"); label: "Recompile"; clicked => { Logic.recompile(); } }
                             if AppData.activity == 0: IconButton { icon: @image-url("icons/deploy.svg"); label: "Deploy"; enabled: AppData.selected-contract != ""; clicked => { Logic.open-deploy(); } }
                             if AppData.activity == 0: IconButton { icon: @image-url("icons/storage.svg"); label: "Open storage"; enabled: AppData.selected-contract != ""; clicked => { Logic.open-storage(); } }
                             Rectangle { width: 1px; background: Theme.edge; horizontal-stretch: 0; }
-                            IconButton { icon: @image-url("icons/workspace.svg"); label: "Layout"; clicked => { Logic.toggle-menu(6); } }
+                            IconButton { icon: @image-url("icons/layout.svg"); label: "Layout"; clicked => { Logic.toggle-menu(6); } }
                             Rectangle { horizontal-stretch: 1; }
                             SelectableText { text: AppData.mode-label; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; }
                             SelectableText { text: AppData.chain-label; color: AppData.chain-warning == "" ? Theme.muted : Theme.warn; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; }
@@ -1170,7 +1173,7 @@ export component MainWindow inherits Window {
                                     RailIcon { icon: @image-url("icons/macros.svg"); label: "Macros"; selected: AppData.activity == 3; clicked => { Logic.open-activity(3); } pointer-entered(x, y) => { root.hover-label = "Macros"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                                     RailIcon { icon: @image-url("icons/debugger.svg"); label: "Debugger"; selected: AppData.activity == 4; clicked => { Logic.open-activity(4); } pointer-entered(x, y) => { root.hover-label = "Debugger"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                                     Rectangle { vertical-stretch: 1; }
-                                    RailIcon { icon: @image-url("icons/wallet.svg"); label: "Wallet"; selected: AppData.doc-kind == 2; clicked => { Logic.open-wallet(); } pointer-entered(x, y) => { root.hover-label = "Wallet"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
+                                    RailIcon { icon: @image-url("icons/wallet.svg"); label: "Wallet"; selected: AppData.activity == 0 && AppData.doc-kind == 2; clicked => { Logic.open-wallet(); } pointer-entered(x, y) => { root.hover-label = "Wallet"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                                 }
                             }
                         }
@@ -1300,7 +1303,8 @@ export component MainWindow inherits Window {
                 }
 
                 if AppData.notice != "": Rectangle {
-                    height: 4.5rem;
+                    // Tall enough for a compiler error with its source line.
+                    height: clamp(notice-text.preferred-height + 1.25rem, 3rem, 9rem);
                     border-width: 1px;
                     border-color: Theme.edge;
                     background: Theme.inset;
@@ -1313,7 +1317,7 @@ export component MainWindow inherits Window {
                             min-height: 0px;
                             content-width: self.visible-width;
                             horizontal-scrollbar-policy: always-off;
-                            SelectableText { text: AppData.notice; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+                            notice-text := SelectableText { text: AppData.notice; color: Theme.danger; font-size: 0.75rem; font-family: AppData.notice-action == "recompile" ? "Cascadia Mono" : ""; wrap: word-wrap; min-width: 0px; }
                         }
                         if AppData.notice-action != "": IconButton {
                             y: (parent.height - self.height) / 2;
@@ -1523,8 +1527,8 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     padding: Theme.pad; spacing: 0.5rem;
                     SelectableText { text: "Chasm"; color: Theme.text; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
-                    IconButton { icon: @image-url("icons/contracts.svg"); label: "Open Project / Folder"; enabled: !AppData.folder-picker-busy && !AppData.project-opening; clicked => { Logic.open-folder(); } }
-                    IconButton { icon: @image-url("icons/stop.svg"); label: "Close Investigation"; clicked => { InvestigationLogic.close(); } }
+                    IconButton { icon: @image-url("icons/folder.svg"); label: "Open Project / Folder"; enabled: !AppData.folder-picker-busy && !AppData.project-opening; clicked => { Logic.open-folder(); } }
+                    IconButton { icon: @image-url("icons/close.svg"); label: "Close Investigation"; clicked => { InvestigationLogic.close(); } }
                 }
                 InvestigationPanel { vertical-stretch: 1; }
             }
@@ -1550,10 +1554,10 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     alignment: start;
                     spacing: 0.75rem;
-                    open-project := IconButton { icon: @image-url("icons/contracts.svg"); label: "Open Project / Folder"; primary: true; enabled: !AppData.folder-picker-busy && !AppData.project-opening; clicked => { Logic.open-folder(); } }
+                    open-project := IconButton { icon: @image-url("icons/folder.svg"); label: "Open Project / Folder"; primary: true; enabled: !AppData.folder-picker-busy && !AppData.project-opening; clicked => { Logic.open-folder(); } }
                     IconButton { icon: @image-url("icons/search.svg"); label: "Investigation / Open for Analysis"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { InvestigationLogic.open(); } }
-                    IconButton { icon: @image-url("icons/wallet.svg"); label: "Automation / AI Access"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { AutomationLogic.open(); } }
-                    IconButton { icon: @image-url("icons/stop.svg"); label: "Quit Chasm"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { Logic.quit(); } }
+                    IconButton { icon: @image-url("icons/plug.svg"); label: "Automation / AI Access"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { AutomationLogic.open(); } }
+                    IconButton { icon: @image-url("icons/power.svg"); label: "Quit Chasm"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { Logic.quit(); } }
                 }
                 SelectableText { text: "Ctrl+O to open a project"; color: Theme.faint; font-size: 0.75rem; }
                 Rectangle { vertical-stretch: 1; }

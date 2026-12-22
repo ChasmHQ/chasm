@@ -164,14 +164,14 @@ export component MacroWorkspace inherits Rectangle {
                 content-width: max(self.visible-width, macro-tools.preferred-width);
                 content-height: self.visible-height;
                 macro-tools := HorizontalLayout {
-                    padding-left: 0.375rem; padding-right: Theme.pad; spacing: 0.25rem;
-                    IconButton { icon: @image-url("icons/macros.svg"); label: "New macro"; enabled: !MacroData.loading && !MacroData.run-busy; clicked => { MacroLogic.new-macro(); } }
-                    add-button := IconButton { icon: @image-url("icons/play.svg"); label: "Add step"; enabled: root.has-selection && !MacroData.run-busy; clicked => { root.adding = !root.adding; } }
-                    IconButton { icon: @image-url("icons/folder.svg"); label: "Import JSON"; enabled: !MacroData.loading && !MacroData.run-busy; clicked => { MacroLogic.import-macro(); } }
+                    padding-left: 0.375rem; padding-right: Theme.pad; padding-top: 0.25rem; padding-bottom: 0.25rem; spacing: 0.25rem;
+                    IconButton { icon: @image-url("icons/plus.svg"); label: "New macro"; enabled: !MacroData.loading && !MacroData.run-busy; clicked => { MacroLogic.new-macro(); } }
+                    add-button := IconButton { icon: @image-url("icons/plus.svg"); label: "Add step"; enabled: root.has-selection && !MacroData.run-busy; clicked => { root.adding = !root.adding; } }
+                    IconButton { icon: @image-url("icons/import.svg"); label: "Import JSON"; enabled: !MacroData.loading && !MacroData.run-busy; clicked => { MacroLogic.import-macro(); } }
                     IconButton { icon: @image-url("icons/deploy.svg"); label: "Export JSON"; enabled: root.has-selection; clicked => { MacroLogic.export-macro(); } }
                     Rectangle { width: 1px; background: Theme.line; }
-                    IconButton { icon: @image-url("icons/refresh.svg"); label: "Validate"; enabled: root.has-selection && !MacroData.run-busy; clicked => { MacroData.validation-ready = false; MacroLogic.validate(); } }
-                    IconButton { icon: @image-url("icons/search.svg"); label: "Dry run"; enabled: root.validation-current && MacroData.can-dry-run && !MacroData.run-busy; clicked => { MacroLogic.dry-run(); } }
+                    IconButton { icon: @image-url("icons/check.svg"); label: "Validate"; enabled: root.has-selection && !MacroData.run-busy; clicked => { MacroData.validation-ready = false; MacroLogic.validate(); } }
+                    IconButton { icon: @image-url("icons/eye.svg"); label: "Dry run"; enabled: root.validation-current && MacroData.can-dry-run && !MacroData.run-busy; clicked => { MacroLogic.dry-run(); } }
                     IconButton { icon: @image-url("icons/block.svg"); label: MacroData.bundle ? "Bundle on: grouped sends" : "Bundle off"; checkable: true; selected: MacroData.bundle; enabled: root.has-selection && !MacroData.run-busy; clicked => { MacroLogic.set-bundle(!MacroData.bundle); } }
                     IconButton { icon: @image-url("icons/play.svg"); label: MacroData.run-busy ? "Running…" : "Run"; primary: true; enabled: root.validation-current && MacroData.can-run && !MacroData.run-busy; clicked => { MacroLogic.run(); } }
                     if MacroData.run-busy: IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel"; clicked => { MacroLogic.cancel(); } }
@@ -267,10 +267,10 @@ export component MacroWorkspace inherits Rectangle {
                         // Wraps at high zoom instead of pushing buttons out of the pane.
                         if MacroData.selected-step >= 0: FlexboxLayout {
                             spacing: 0.25rem;
-                            IconButton { icon: @image-url("icons/chevron-right.svg"); label: "Move up"; clicked => { MacroLogic.move-step(MacroData.selected-step, -1); } }
-                            IconButton { icon: @image-url("icons/chevron-down.svg"); label: "Move down"; clicked => { MacroLogic.move-step(MacroData.selected-step, 1); } }
-                            IconButton { icon: @image-url("icons/refresh.svg"); label: MacroData.selected-step < MacroData.steps.length && MacroData.steps[MacroData.selected-step].enabled ? "Disable" : "Enable"; clicked => { MacroLogic.toggle-step(MacroData.selected-step); } }
-                            IconButton { icon: @image-url("icons/stop.svg"); label: "Remove"; clicked => { MacroLogic.remove-step(MacroData.selected-step); } }
+                            IconButton { icon: @image-url("icons/arrow-up.svg"); label: "Move up"; clicked => { MacroLogic.move-step(MacroData.selected-step, -1); } }
+                            IconButton { icon: @image-url("icons/arrow-down.svg"); label: "Move down"; clicked => { MacroLogic.move-step(MacroData.selected-step, 1); } }
+                            IconButton { icon: @image-url("icons/power.svg"); label: MacroData.selected-step < MacroData.steps.length && MacroData.steps[MacroData.selected-step].enabled ? "Disable" : "Enable"; clicked => { MacroLogic.toggle-step(MacroData.selected-step); } }
+                            IconButton { icon: @image-url("icons/trash.svg"); label: "Remove"; clicked => { MacroLogic.remove-step(MacroData.selected-step); } }
                         }
                         if MacroData.form-error != "": Text { text: MacroData.form-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; }
                         for field in MacroData.form-fields: BuilderField { field: field; step: MacroData.selected-step; references: MacroData.references; }
@@ -311,7 +311,7 @@ export component MacroWorkspace inherits Rectangle {
                                 HorizontalLayout {
                                     alignment: start; spacing: 0.375rem;
                                     IconButton { icon: @image-url("icons/play.svg"); label: "Use as transaction"; primary: true; clicked => { MacroLogic.encode-call(MacroData.selected-step, MacroData.call-arguments, true); } }
-                                    IconButton { icon: @image-url("icons/search.svg"); label: "Use as read"; clicked => { MacroLogic.encode-call(MacroData.selected-step, MacroData.call-arguments, false); } }
+                                    IconButton { icon: @image-url("icons/eye.svg"); label: "Use as read"; clicked => { MacroLogic.encode-call(MacroData.selected-step, MacroData.call-arguments, false); } }
                                 }
                             }
                         }
