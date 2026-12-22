@@ -12,6 +12,7 @@ Chasm can prove it owns.
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -444,7 +445,8 @@ def no_foundry(options):
 def foundry(options):
     """A Foundry project compiles, and Trusted Foundry Build runs forge."""
     # The app starts forge through a second copy of itself; a test binary cannot be that copy.
-    folder = options.exe.parent.parent
+    # Newer Cargo versions keep test binaries deeper than target/debug/deps.
+    folder = next(parent for parent in options.exe.parents if parent.name == "debug")
     app = next((folder / name for name in ("chasm.exe", "chasm-desktop-stage.exe") if (folder / name).exists()), None)
     if app is None:
         raise SystemExit(f"No app binary in {folder}. Run: cargo build --locked")
@@ -509,7 +511,9 @@ FLOWS = {flow.__name__: flow for flow in (contract, debugger, pages, keystore, b
 
 
 def newest_test_binary():
-    found = [path for pattern in ("target/debug/deps/chasm*-*.exe", "target/*/debug/deps/chasm*-*.exe") for path in REPO.glob(pattern)]
+    places = ("deps", "build/chainsmith/*/out")
+    found = [path for target in ("target", "target/*") for place in places for path in REPO.glob(f"{target}/debug/{place}/chasm*.exe")
+             if re.search(r"-[0-9a-f]{16}$", path.stem)]
     if not found:
         raise SystemExit("No test binary. Run: SLINT_EMIT_DEBUG_INFO=1 cargo test --locked --no-run")
     return max(found, key=lambda path: path.stat().st_mtime)

@@ -69,6 +69,10 @@ mod tests {
             eprintln!("Skipping build-info check: run `uv sync --project debugger --locked` to install the worker");
             return;
         }
+        if !foundry_compilers::solc::Solc::installed_versions().iter().any(|version| version.to_string() == "0.8.26") {
+            eprintln!("Skipping: solc 0.8.26 must be installed");
+            return;
+        }
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir(project.path().join("contracts")).unwrap();
         std::fs::write(

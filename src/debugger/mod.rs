@@ -2156,10 +2156,8 @@ mod invalid_session_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut manager = synthetic_manager(synthetic_session());
         let config = &mut Arc::get_mut(&mut manager).unwrap().config;
-        config.native_worker = Some(PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-        config.worker_script = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src/debugger/mock_native_worker.ps1"));
+        config.native_worker = Some(std::env::current_exe().unwrap());
+        config.worker_script = Some(PathBuf::from(worker::MOCK_NATIVE_WORKER));
         config.service_dir = dir.path().to_path_buf();
         let mut registry = manager.registry.lock().unwrap();
         let session = registry.session.as_mut().unwrap();

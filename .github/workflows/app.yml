@@ -51,6 +51,15 @@ jobs:
       - run: uv sync --project debugger --locked
       - name: Test the native debugger
         run: cargo test --locked --manifest-path native-debugger/Cargo.toml -p chasm-revm-debugger
+      # Tests that compile offline skip themselves without these versions.
+      - name: Install the solc versions the tests use
+        run: |
+          for version in 0.8.26 0.8.28; do
+            mkdir -p "solc-$version/src"
+            echo "pragma solidity $version; contract A {}" > "solc-$version/src/A.sol"
+            forge build --root "solc-$version" --use "$version"
+            rm -r "solc-$version"
+          done
       - name: Test the app
         run: cargo test --locked --bin chasm
       - name: Check the installers
@@ -58,9 +67,12 @@ jobs:
       - name: Run the UI flows
         if: runner.os == 'Windows'
         run: |
+          cargo build --locked --manifest-path native-debugger/Cargo.toml -p chasm-revm-debugger --bins
           cargo build --locked --bin chasm
-          uv run --no-project python tests/live/ui_flows.py --shots ui-shots
-      - uses: actions/upload-artifact@v4
+          cargo test --locked --bin chasm --no-run --message-format=json > build.json
+          exe=$(uv run --no-project python -c "import json; print([m['executable'] for m in map(json.loads, open('build.json', encoding='utf-8')) if m.get('executable') and m['profile']['test']][-1])")
+          uv run --no-project python tests/live/ui_flows.py --exe "$exe" --shots ui-shots
+      - uses: actions/upload-artifact@v7
         if: failure() && runner.os == 'Windows'
         with:
           name: ui-screenshots

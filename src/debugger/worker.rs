@@ -358,6 +358,13 @@ async fn spawn_native(command: &Command, owners: Arc<NativeOwners>) -> Result<(A
 #[derive(Clone, Copy)]
 enum StartupFailure { Assign, Resume }
 
+/// The test binary plays the native worker by running this one test. Everything
+/// after `--` is a test filter that matches nothing; the test reads it itself.
+#[cfg(test)]
+pub(super) const MOCK_NATIVE_WORKER: &str = "debugger::worker::tests::mock_native_worker";
+#[cfg(test)]
+const MOCK_NATIVE_ARGS: [&str; 5] = ["--ignored", "--exact", "--nocapture", MOCK_NATIVE_WORKER, "--"];
+
 #[cfg(windows)]
 async fn spawn_native_with_options(command: &Command, owners: Arc<NativeOwners>, connect_limit: std::time::Duration, failure: Option<StartupFailure>, test_impostor: bool)
     -> Result<(Arc<OwnedHandle>, WindowsJob, tokio::net::windows::named_pipe::NamedPipeServer), GatewayError> {
@@ -368,7 +375,7 @@ async fn spawn_native_with_options(command: &Command, owners: Arc<NativeOwners>,
     let job = WindowsJob::create()?;
     let std_command = command.as_std();
     #[cfg(test)]
-    let test_pause = std_command.get_args().any(|arg| arg.to_string_lossy().ends_with("mock_native_worker.ps1"));
+    let test_pause = std_command.get_args().any(|arg| arg == MOCK_NATIVE_WORKER);
     let program: Vec<u16> = std_command.get_program().encode_wide().chain(Some(0)).collect();
     let cwd: Vec<u16> = std_command.get_current_dir().ok_or_else(|| GatewayError::worker("Missing debugger service directory."))?
         .as_os_str().encode_wide().chain(Some(0)).collect();
@@ -555,8 +562,8 @@ impl Worker {
             }
             let mut command = Command::new(native);
             #[cfg(test)]
-            if let Some(script) = &config.worker_script {
-                command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script);
+            if config.worker_script.as_deref() == Some(std::path::Path::new(MOCK_NATIVE_WORKER)) {
+                command.args(MOCK_NATIVE_ARGS);
             }
             command
         } else {
@@ -1082,6 +1089,29 @@ mod tests {
         drop(client);
     }
 
+    /// Starts a descendant, reports its process ID over the pipe and stays alive.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by other tests as a stand-in native worker"]
+    fn mock_native_worker() {
+        use std::io::Write;
+        let args: Vec<String> = std::env::args().collect();
+        let Some(index) = args.iter().position(|arg| arg == "--pipe") else { return };
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut descendant = std::process::Command::new(system.join("System32/ping.exe"))
+            .args(["-n", "31", "127.0.0.1"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        // The pipe is busy until the host has rejected an impostor.
+        let mut pipe = (0..500).find_map(|_| {
+            let opened = std::fs::OpenOptions::new().read(true).write(true).open(&args[index + 1]);
+            if opened.is_err() { std::thread::sleep(Duration::from_millis(20)); }
+            opened.ok()
+        }).unwrap();
+        writeln!(pipe, "{}", descendant.id()).unwrap();
+        descendant.wait().unwrap();
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn early_descendant_is_contained_and_job_kill_reaps_it() {
@@ -1092,15 +1122,9 @@ mod tests {
             Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
             System::{JobObjects::IsProcessInJob, Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION}},
         };
-        let system = std::env::var_os("SystemRoot").unwrap();
-        let powershell = std::path::PathBuf::from(&system)
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src/debugger/mock_native_worker.ps1");
         let dir = tempfile::tempdir().unwrap();
-        let mut command = tokio::process::Command::new(powershell);
-        command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(fixture).current_dir(dir.path()).env_clear().env("TEMP", dir.path());
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.args(super::MOCK_NATIVE_ARGS).current_dir(dir.path()).env_clear().env("TEMP", dir.path());
         for key in ["SystemRoot", "WINDIR", "PATH"] {
             if let Some(value) = std::env::var_os(key) { command.env(key, value); }
         }
