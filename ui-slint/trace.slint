@@ -237,35 +237,42 @@ export component TraceOpsPane inherits Rectangle {
             // The list gets its height and rows over the first frames; follow the cursor until they settle.
             // A ListView snaps a long jump to a row edge, so follow() only asks for whole rows.
             Timer { interval: 30ms; running: ops-list.settled < 10; triggered => { ops-list.settled += 1; ops-list.follow(); } }
-            ops-list := ListView {
-                property <int> settled;
-                changed visible-height => { self.follow(); }
-                property <int> current: TraceData.ops-current;
-                function follow() {
-                    if self.current >= 0 {
-                        self.content-y = -root.step-row * max(0, min(ceil(TraceData.ops.length - self.visible-height / root.step-row), round(self.current - self.visible-height / root.step-row / 2)));
-                    }
-                }
-                changed current => {
-                    if self.current >= 0 {
-                        let top = self.current * root.step-row;
-                        if top + self.content-y < 2rem || top + self.content-y > self.visible-height - 3rem {
-                            self.follow();
+            // A whole number of rows, so the last one is never cut off.
+            Rectangle {
+                vertical-stretch: 1; min-height: 0px;
+                ops-list := ListView {
+                    y: 0;
+                    width: parent.width;
+                    height: max(1, floor(parent.height / root.step-row)) * root.step-row;
+                    property <int> settled;
+                    changed visible-height => { self.follow(); }
+                    property <int> current: TraceData.ops-current;
+                    function follow() {
+                        if self.current >= 0 {
+                            self.content-y = -root.step-row * max(0, min(ceil(TraceData.ops.length - self.visible-height / root.step-row), round(self.current - self.visible-height / root.step-row / 2)));
                         }
                     }
-                }
-                for op in TraceData.ops: ActionControl {
-                    label: "\{op.pc} \{op.op}";
-                    height: root.step-row;
-                    selected: op.current;
-                    transparent-background: !op.current && !self.hovered;
-                    clicked => { TraceLogic.seek(op.index); }
-                    HorizontalLayout {
-                        padding-left: 0.5rem; padding-right: 0.75rem; spacing: 0.5rem;
-                        Text { text: op.depth > 1 ? "\{op.depth}" : " "; width: 1rem; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.6875rem; vertical-alignment: center; }
-                        Text { text: op.pc; width: 3.5rem; color: Theme.faint; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; }
-                        Text { text: op.op; color: op.current ? Theme.accent : op.op == "SSTORE" || op.op == "SLOAD" ? Theme.warn : op.op == "CALL" || op.op == "DELEGATECALL" || op.op == "STATICCALL" || op.op == "REVERT" ? Theme.danger : Theme.text; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; horizontal-stretch: 1; }
-                        Text { text: op.gas; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.6875rem; vertical-alignment: center; }
+                    changed current => {
+                        if self.current >= 0 {
+                            let top = self.current * root.step-row;
+                            if top + self.content-y < 2rem || top + self.content-y > self.visible-height - 3rem {
+                                self.follow();
+                            }
+                        }
+                    }
+                    for op in TraceData.ops: ActionControl {
+                        label: "\{op.pc} \{op.op}";
+                        height: root.step-row;
+                        selected: op.current;
+                        transparent-background: !op.current && !self.hovered;
+                        clicked => { TraceLogic.seek(op.index); }
+                        HorizontalLayout {
+                            padding-left: 0.5rem; padding-right: 0.75rem; spacing: 0.5rem;
+                            Text { text: op.depth > 1 ? "\{op.depth}" : " "; width: 1rem; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.6875rem; vertical-alignment: center; }
+                            Text { text: op.pc; width: 3.5rem; color: Theme.faint; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; }
+                            Text { text: op.op; color: op.current ? Theme.accent : op.op == "SSTORE" || op.op == "SLOAD" ? Theme.warn : op.op == "CALL" || op.op == "DELEGATECALL" || op.op == "STATICCALL" || op.op == "REVERT" ? Theme.danger : Theme.text; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: op.gas; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.6875rem; vertical-alignment: center; }
+                        }
                     }
                 }
             }

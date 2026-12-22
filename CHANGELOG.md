@@ -54,7 +54,7 @@ build are gone. Technical detail for each area is in the
 - **ether to wei** and similar helpers show the converted value in the field.
 - The block number follows every change of the chain.
 - An old revert message disappears when the inputs change.
-- The debugger opens with the failing line and the current opcode in view.
+- The debugger opens with the failing line and the current opcode in view, at any window height.
 - Moving a panel to its own window no longer collapses the main window.
 - A busy port 3000 no longer stops a project from opening.
 - Trusted Foundry Build finds `forge` in PATH.

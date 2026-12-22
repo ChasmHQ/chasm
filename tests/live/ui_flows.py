@@ -459,9 +459,15 @@ def debugger(options):
         u.shot("opening")
         time.sleep(0.5)
         u.shot("debugger")
-        bottom = min(item["y"] for item in u.shown() if item["label"] == "Trace console")
-        rows = [item for item in u.shown() if item["label"] == "716 REVERT"]
-        check("the current opcode is a whole row in view", bool(rows) and all(170 < row["y"] and row["y"] + row["h"] <= bottom for row in rows), (rows, bottom))
+        # 720 is the height a new window opens with.
+        for height in (720, 790, 820):
+            u.send("resize", w=1360, h=height)
+            time.sleep(0.8)
+            u.shot(f"debugger-high-{height}")
+            time.sleep(0.3)
+            bottom = min(item["y"] for item in u.shown() if item["label"] == "Trace console")
+            rows = [item for item in u.shown() if item["label"] == "716 REVERT"]
+            check(f"the current opcode is a whole row in view, {height} px high", bool(rows) and all(170 < row["y"] and row["y"] + row["h"] <= bottom for row in rows), (rows, bottom))
         lines = [item for item in u.shown() if "require(balanceOf[msg.sender]" in item["label"]]
         check("the failing line is in view", any(170 < line["y"] < bottom for line in lines), lines)
         check("the revert reason is readable", any("Insufficient balance" in item["label"] and item["w"] > 300 for item in u.shown()))
