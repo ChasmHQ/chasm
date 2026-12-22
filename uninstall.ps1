@@ -6,9 +6,11 @@ $installDir = Join-Path $env:LOCALAPPDATA 'Chasm'
 $binary = Join-Path $installDir 'chasm.exe'
 $worker = Join-Path $installDir 'debugger'
 $nativeWorker = Join-Path $installDir 'native-debugger'
+$skills = Join-Path $installDir 'skills'
 if (-not $WorkerOnly) { Write-Host "Binary: $binary" }
 Write-Host "Managed worker: $worker"
 Write-Host "Managed native debugger: $nativeWorker"
+if (-not $WorkerOnly) { Write-Host "Managed AI skill: $skills" }
 if ($DryRun) { return }
 
 # Windows PowerShell 5.1 can follow nested junctions during recursive removal.
@@ -33,35 +35,26 @@ while ($current) {
     $current = if ($parent) { $parent.FullName } else { $null }
 }
 $parentItem = Get-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
-$workerItem = Get-Item -LiteralPath $worker -Force -ErrorAction SilentlyContinue
-if ($workerItem) {
-    $markerPath = Join-Path $worker '.chasm-installed'
-    $managed = $workerItem.PSIsContainer -and -not ($workerItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
+$managedFolders = @(
+    @{ Path = $worker; Marker = 'chasm-desktop-worker-v1'; Label = 'worker' }
+    @{ Path = $nativeWorker; Marker = 'chasm-native-debugger-v1'; Label = 'native debugger' }
+)
+if (-not $WorkerOnly) { $managedFolders += @{ Path = $skills; Marker = 'chasm-skills-v1'; Label = 'AI skill' } }
+foreach ($folder in $managedFolders) {
+    $folderItem = Get-Item -LiteralPath $folder.Path -Force -ErrorAction SilentlyContinue
+    if (-not $folderItem) { continue }
+    $markerPath = Join-Path $folder.Path '.chasm-installed'
+    $managed = $folderItem.PSIsContainer -and -not ($folderItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
     if ($managed) {
         $marker = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
         $managed = $marker -and -not $marker.PSIsContainer -and -not ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-            $marker.Length -gt 0 -and $marker.Length -lt 64 -and (Get-Content -LiteralPath $markerPath -Raw).Trim() -ceq 'chasm-desktop-worker-v1'
+            $marker.Length -gt 0 -and $marker.Length -lt 64 -and (Get-Content -LiteralPath $markerPath -Raw).Trim() -ceq $folder.Marker
     }
     if ($managed) {
-        Remove-WorkerTree $worker
-        Write-Host 'Removed the worker.'
-    } elseif ($WorkerOnly) { throw "Not an installer-managed worker: $worker" }
-    else { Write-Warning "Left unrecognized directory or link untouched: $worker" }
-}
-$nativeItem = Get-Item -LiteralPath $nativeWorker -Force -ErrorAction SilentlyContinue
-if ($nativeItem) {
-    $markerPath = Join-Path $nativeWorker '.chasm-installed'
-    $managed = $nativeItem.PSIsContainer -and -not ($nativeItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
-    if ($managed) {
-        $marker = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
-        $managed = $marker -and -not $marker.PSIsContainer -and -not ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-            $marker.Length -gt 0 -and $marker.Length -lt 64 -and (Get-Content -LiteralPath $markerPath -Raw).Trim() -ceq 'chasm-native-debugger-v1'
-    }
-    if ($managed) {
-        Remove-WorkerTree $nativeWorker
-        Write-Host 'Removed the native debugger.'
-    } elseif ($WorkerOnly) { throw "Not an installer-managed native debugger: $nativeWorker" }
-    else { Write-Warning "Left unrecognized directory or link untouched: $nativeWorker" }
+        Remove-WorkerTree $folder.Path
+        Write-Host "Removed the $($folder.Label)."
+    } elseif ($WorkerOnly) { throw "Not an installer-managed $($folder.Label): $($folder.Path)" }
+    else { Write-Warning "Left unrecognized directory or link untouched: $($folder.Path)" }
 }
 if ($WorkerOnly) { return }
 

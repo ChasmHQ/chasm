@@ -9,6 +9,7 @@ mod contract_service;
 mod native_contract;
 mod live_wallet_service;
 mod native_live_wallet;
+mod wallet_balance;
 #[cfg(test)]
 mod contract_owner_interaction_tests;
 mod console;
@@ -248,6 +249,7 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
         render(&ui, &state.lock().unwrap());
         wire(&ui, &state, runtime.handle().clone());
         let control_timer = native_control::wire(&ui, &state, &control_hub, &control_host, control_runtime.handle().clone());
+        let balance_timer = wallet_balance::wire(&ui, &state, runtime.handle().clone());
         native_investigation::wire(&ui, &state, &investigation, control_runtime.handle().clone());
         panels::bind(&ui, &state, runtime.handle().clone(), investigation.clone());
         // The opening screen had the keyboard focus and is gone once a project is ready.
@@ -305,6 +307,7 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
             }
         };
         control_timer.stop();
+        balance_timer.stop();
         panels::shutdown();
         native_macro::shutdown(&state);
         foundry.shutdown();

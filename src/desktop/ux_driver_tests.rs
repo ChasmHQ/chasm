@@ -158,7 +158,8 @@ fn ux_session() {
         next.set(next.get() + 1);
     });
     use clap::Parser;
-    let cli = Cli::try_parse_from([std::ffi::OsStr::new("chasm"), workspace.as_os_str()]).unwrap();
+    let mut cli = Cli::try_parse_from([std::ffi::OsStr::new("chasm"), workspace.as_os_str()]).unwrap();
+    cli.control_token_file = std::env::var_os("CHASM_UX_TOKEN_FILE").map(PathBuf::from);
     // Without an explicit path the app starts on its welcome screen.
     run(cli, std::env::var_os("CHASM_UX_WELCOME").is_none()).unwrap();
 }

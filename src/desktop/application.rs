@@ -472,9 +472,14 @@ pub fn contract_id(state: &DesktopState, index: usize) -> Option<String> {
 }
 
 pub fn function_id(state: &DesktopState, index: usize) -> Option<String> {
-    let doc = state.documents.get(state.active_document as usize)?;
-    let artifact = state.document_artifact(doc)?.artifact_id.as_ref()?;
-    state.selected_contract_functions().get(index).map(|item| {
+    function_id_for(state, state.documents.get(state.active_document as usize)?, index)
+}
+
+/// Every view and command must use this one form, or a listed ID cannot be selected.
+fn function_id_for(state: &DesktopState, doc: &super::session::Document, index: usize) -> Option<String> {
+    let contract = state.document_artifact(doc)?;
+    let artifact = contract.artifact_id.as_ref()?;
+    contract.functions.get(index).map(|item| {
         entity_id(
             state,
             "function",
@@ -1111,13 +1116,6 @@ fn contract_view(state: &DesktopState) -> Value {
     })
 }
 
-fn function_id_for(state: &DesktopState, doc: &super::session::Document, index: usize) -> Option<String> {
-    let name = doc.contract_name()?;
-    let contract = state.contracts.iter().find(|item| item.name == name)?;
-    let item = contract.functions.get(index)?;
-    Some(entity_id(state, "function", &format!("{name}:{}({})", item.name, item.params.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>().join(","))))
-}
-
 fn build_source_json(state: &DesktopState) -> Value {
     let (chosen, active, origin, settings, error) = super::toolchain::build_source(&state.workspace);
     json!({"chosen":chosen,"active":active,"origin":origin,"settings":settings,"error":error})
@@ -1461,6 +1459,35 @@ mod tests {
             state.address_input,
             "0x0000000000000000000000000000000000000001"
         );
+    }
+
+    #[test]
+    fn a_function_listed_by_contracts_view_can_be_selected() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::new(root.path().into(), 1.0);
+        let function = |name: &str| super::super::session::FunctionInfo {
+            name: name.into(),
+            mutability: "view".into(),
+            inputs: "address who".into(),
+            params: vec![("who".into(), "address".into())],
+        };
+        state.contracts.push(super::super::session::ContractItem {
+            artifact_id: Some(super::super::contract_state::ArtifactId("0x01".into())),
+            abi: Default::default(),
+            name: "Vault".into(),
+            kind: "src".into(),
+            functions: vec![function("owner"), function("balanceOf")],
+            bytecode: "0x01".into(),
+            constructor_sig: String::new(),
+            constructor: None,
+            constructor_error: None,
+        });
+        let id = contract_id(&state, 0).unwrap();
+        apply(&mut state, &Command::SelectContract { id }).unwrap();
+        let view = query(&state, &Query::ContractView);
+        let id = view["functions"][1]["id"].as_str().unwrap().to_string();
+        apply(&mut state, &Command::SelectFunction { id }).unwrap();
+        assert!(query(&state, &Query::ContractView)["selectedName"].as_str().unwrap().starts_with("balanceOf"));
     }
 
     #[test]

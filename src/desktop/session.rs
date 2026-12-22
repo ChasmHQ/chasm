@@ -300,6 +300,8 @@ pub struct DesktopState {
     pub selected_keystore: String,
     pub wallet_key: Option<String>,
     pub wallet_address: String,
+    /// Last balance read from the project's node, and what it was read for.
+    pub(super) wallet_balance: Option<(super::wallet_balance::Source, ethers::types::U256)>,
     pub address_input: String,
     pub deploy_output: String,
     pub deploy_busy: bool,
@@ -489,6 +491,7 @@ impl DesktopState {
             selected_keystore: String::new(),
             wallet_key: None,
             wallet_address: String::new(),
+            wallet_balance: None,
             address_input: String::new(),
             deploy_output: String::new(),
             deploy_busy: false,

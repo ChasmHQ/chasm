@@ -16,6 +16,8 @@ if (-not $root) { throw 'Run package.ps1 from the Chasm checkout.' }
 
 $assets = @('examples\mainnet\synthetic-replay.json', 'examples\web-debugger\source-replay.json',
     'examples\web-debugger\build-info.json', 'examples\web-debugger\WorkshopVault.sol')
+$skill = @('SKILL.md', 'references\quickstart.md', 'references\native-workspace.md')
+$skillDir = Join-Path $root '.agents\skills\chasm-bugbounty'
 $nativeDir = Join-Path $root 'native-debugger\target\release'
 $workerDir = Join-Path $root 'debugger'
 $desktop = Join-Path $root 'target\release\chasm.exe'
@@ -30,6 +32,9 @@ foreach ($name in @('chasm-native.exe', 'chasm-native-worker.exe')) {
 }
 foreach ($asset in $assets) {
     Require-PackageInput (Join-Path $workerDir $asset) 'The offline debugger fixtures must be present in debugger/.'
+}
+foreach ($file in $skill) {
+    Require-PackageInput (Join-Path $skillDir $file) 'The AI skill must be present in .agents/skills/chasm-bugbounty.'
 }
 foreach ($file in @('install.ps1', 'uninstall.ps1', 'README.md')) {
     Require-PackageInput (Join-Path $root $file) 'The package includes the installer, uninstaller and README from this checkout.'
@@ -93,6 +98,10 @@ foreach ($asset in $assets) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
     Copy-Item -LiteralPath (Join-Path $workerDir $asset) -Destination $target
 }
+New-Item -ItemType Directory -Force -Path (Join-Path $packageDir 'skills\chasm-bugbounty\references') | Out-Null
+foreach ($file in $skill) {
+    Copy-Item -LiteralPath (Join-Path $skillDir $file) -Destination (Join-Path $packageDir "skills\chasm-bugbounty\$file")
+}
 foreach ($file in @('install.ps1', 'uninstall.ps1', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination (Join-Path $packageDir $file)
 }
@@ -101,7 +110,8 @@ $marker = @('chasm-install-package-v1', "platform=$platform", "revision=$Version
 Set-Content -LiteralPath (Join-Path $packageDir 'chasm-package.txt') -Value ($marker + "`n") -Encoding Ascii -NoNewline
 
 $sumFiles = @('chasm.exe', 'native-debugger\chasm-native.exe', 'native-debugger\chasm-native-worker.exe') +
-    @($runtimeNames | ForEach-Object { $_; "native-debugger\$_" }) + @($assets | ForEach-Object { "debugger\$_" })
+    @($runtimeNames | ForEach-Object { $_; "native-debugger\$_" }) + @($assets | ForEach-Object { "debugger\$_" }) +
+    @($skill | ForEach-Object { "skills\chasm-bugbounty\$_" })
 $sumLines = foreach ($relative in $sumFiles) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $packageDir $relative) -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $($relative -replace '\\', '/')"

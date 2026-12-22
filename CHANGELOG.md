@@ -37,15 +37,20 @@ build are gone. Technical detail for each area is in the
 
 ### Macros and AI control
 - Build macros from a form or from saved calls. Results say what was confirmed and what stayed applied.
+- The AI skill has a quickstart: how to connect a client, and the commands to deploy, call, debug, read state and fork. It installs with Chasm.
 - Opt-in local API and MCP server with three permission tiers. No tier can read keys, and sensitive actions need local approval.
 
 ### Interface
+- The menu bar shows the account in use and its balance on the project's network. A click opens the Wallet.
 - Menus are shorter: entries that repeated the toolbar, the sidebar or a page's own buttons are gone, and so is the Run menu. The debuggers and their panels are named by what they do.
 - Panels dock, float and hide. The debugger fits small windows.
 - Example text in an empty field no longer looks like a typed value.
 - Icons match their action, and the app has its own icon.
 
 ### Fixes
+- An AI client can select a function with the ID that `contracts.view` lists. It was always refused.
+- Choosing a folder on the first screen opens it. It used to stay on *Opening project…* forever.
+- Keyboard shortcuts work right after a project opens, without a click first.
 - **ether to wei** and similar helpers show the converted value in the field.
 - The block number follows every change of the chain.
 - An old revert message disappears when the inputs change.

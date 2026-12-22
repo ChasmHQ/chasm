@@ -64,6 +64,7 @@ if $is_package; then
     source_binary=$root/bin/chasm
     source_worker=$root/share/chasm/debugger
     source_native=$root/share/chasm/native-debugger/bin
+    source_skill=$root/share/chasm/skills/chasm-bugbounty
 elif [[ $mode == release ]]; then
     case $(uname -s)-$(uname -m) in
         Darwin-arm64) platform=macos-arm64 ;;
@@ -99,13 +100,16 @@ else
     source_binary=$root/target/release/chasm
     source_worker=$root/debugger
     source_native=$root/native-debugger/target/release
+    source_skill=$root/.agents/skills/chasm-bugbounty
 fi
 [[ $prefix == /* ]] || die '--prefix must be an absolute path.'
 bin_dir=${prefix%/}/bin
 dest=$bin_dir/chasm
 worker=${prefix%/}/share/chasm/debugger
 native_worker=${prefix%/}/share/chasm/native-debugger
+skills=${prefix%/}/share/chasm/skills
 assets=(examples/mainnet/synthetic-replay.json examples/web-debugger/{source-replay.json,build-info.json,WorkshopVault.sol})
+skill=(SKILL.md references/quickstart.md references/native-workspace.md)
 if $is_package; then printf 'Installation package: %s\n' "$root"; fi
 printf 'Binary: %s -> %s\n' "$source_binary" "$dest"
 if $with_legacy_python_debugger; then
@@ -114,6 +118,7 @@ fi
 if $install_native; then
     printf 'Native debugger: %s -> %s/bin (local binaries, no download)\n' "$source_native" "$native_worker"
     printf 'Offline debugger assets: %s -> %s\n' "$source_worker" "$worker"
+    printf 'AI skill: %s -> %s/chasm-bugbounty\n' "$source_skill" "$skills"
 else
     printf 'No debugger will be installed or updated.\n'
 fi
@@ -183,16 +188,21 @@ refuse_linked_ancestors "$dest"
 if $install_native; then
     refuse_linked_ancestors "$worker"
     refuse_linked_ancestors "$native_worker"
+    refuse_linked_ancestors "$skills"
 fi
 
 if $install_native; then
-    [[ ! -e $native_worker && ! -L $native_worker ]] || die "Refusing to replace $native_worker. To update Chasm, run uninstall.sh first; it keeps workspaces and wallets."
-    [[ ! -e $worker && ! -L $worker ]] || die "Refusing to replace $worker. To update Chasm, run uninstall.sh first; it keeps workspaces and wallets."
+    for folder in "$native_worker" "$worker" "$skills"; do
+        [[ ! -e $folder && ! -L $folder ]] || die "Refusing to replace $folder. To update Chasm, run uninstall.sh first; it keeps workspaces and wallets."
+    done
     for name in chasm-native chasm-native-worker; do
         [[ -x $source_native/$name ]] || die "Missing native debugger binary: $name"
     done
     for asset in "${assets[@]}"; do
         [[ -f $source_worker/$asset ]] || die "Missing debugger asset: $asset"
+    done
+    for file in "${skill[@]}"; do
+        [[ -f $source_skill/$file ]] || die "Missing AI skill file: $file"
     done
 fi
 if [[ ! -x $source_binary ]]; then
@@ -238,7 +248,14 @@ if $install_native; then
     printf 'chasm-native-debugger-v1\n' > "$native_worker/.chasm-installed"
     mkdir "$native_worker/bin"
     cp "$source_native/chasm-native" "$source_native/chasm-native-worker" "$native_worker/bin/"
+    mkdir "$skills"
+    printf 'chasm-skills-v1\n' > "$skills/.chasm-installed"
+    mkdir -p "$skills/chasm-bugbounty/references"
+    for file in "${skill[@]}"; do cp "$source_skill/$file" "$skills/chasm-bugbounty/$file"; done
 fi
 mv -f "$tmp/chasm" "$dest"
+if $install_native; then
+    printf "For AI clients: copy %s/chasm-bugbounty into the client's skills folder, for example ~/.claude/skills.\n" "$skills"
+fi
 printf 'Installed %s. Run: "%s" .\n' "$dest" "$dest"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) printf 'To run by name, add %s to PATH.\n' "$bin_dir" ;; esac

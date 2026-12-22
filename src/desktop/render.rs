@@ -102,6 +102,7 @@ pub(super) fn render(ui: &MainWindow, state: &DesktopState) {
     data.set_selected_keystore(state.selected_keystore.clone().into());
     data.set_wallet_address(state.wallet_address.clone().into());
     data.set_wallet_impersonated(state.impersonating());
+    wallet_balance::render(ui, state);
     data.set_deploy_output(state.deploy_output.clone().into());
     data.set_call_output(state.call_output.clone().into());
     data.set_storage_output(state.storage_output.clone().into());

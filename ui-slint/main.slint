@@ -135,6 +135,8 @@ export global AppData {
     in property <string> selected-keystore;
     in property <string> wallet-address;
     in property <bool> wallet-impersonated;
+    in property <string> wallet-short;
+    in property <string> wallet-balance;
     in-out property <string> impersonate-input;
     in-out property <string> wallet-password;
     in-out property <string> keystore-name;
@@ -905,6 +907,51 @@ component PanelZone inherits Rectangle {
     }
 }
 
+// The account in use and its balance, at the right end of the menu bar.
+component AccountChip inherits ActionControl {
+    label: "Active account \{AppData.wallet-short}" + (AppData.wallet-balance == "" ? "" : ", \{AppData.wallet-balance}");
+    height: Theme.menu-height;
+    min-width: 0px;
+    preferred-width: content.preferred-width;
+    horizontal-stretch: 0;
+    content := HorizontalLayout {
+        padding-left: 0.5rem;
+        padding-right: 0.75rem;
+        spacing: 0.5rem;
+        Rectangle {
+            width: 1rem;
+            horizontal-stretch: 0;
+            Image {
+                source: @image-url("icons/wallet.svg");
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 1rem;
+                height: 1rem;
+                colorize: Theme.icon;
+                accessible-role: none;
+            }
+        }
+        Text {
+            text: AppData.wallet-short;
+            color: AppData.wallet-impersonated ? Theme.warn : Theme.muted;
+            font-size: 0.75rem;
+            vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if AppData.wallet-balance != "": Text {
+            text: AppData.wallet-balance;
+            color: Theme.text;
+            font-size: 0.75rem;
+            vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     icon: @image-url("icons/app.png");
     in property <bool> panel-host: false;
@@ -1100,7 +1147,11 @@ export component MainWindow inherits Window {
                         tools-menu := MenuTitle { label: "Tools"; open: AppData.menu-open == 4; clicked => { Logic.toggle-menu(4); } pointer-entered(x, y) => { root.hover-label = "Tools"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         help-menu := MenuTitle { label: "Help"; accessible-description: "Ctrl+/"; open: AppData.menu-open == 5; clicked => { Logic.toggle-menu(5); } pointer-entered(x, y) => { root.hover-label = "Help"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         Rectangle { horizontal-stretch: 1; }
-                        Rectangle { width: 0.5rem; horizontal-stretch: 0; }
+                        if AppData.wallet-address != "": AccountChip {
+                            clicked => { Logic.open-wallet(); }
+                            pointer-entered(x, y) => { root.hover-label = "\{AppData.wallet-address} · balance on \{AppData.mode-label}"; root.hover-x = x; root.hover-y = y; }
+                            pointer-exited => { root.hover-label = ""; }
+                        }
                     }
                 }
 

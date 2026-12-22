@@ -4,10 +4,11 @@
 use serde_json::{json, Value};
 
 /// Anvil methods this module may call.
-const ALLOWED: [&str; 10] = [
+const ALLOWED: [&str; 11] = [
     "evm_snapshot",
     "evm_revert",
     "eth_blockNumber",
+    "eth_getBalance",
     "evm_increaseTime",
     "evm_setNextBlockTimestamp",
     "anvil_mine",
@@ -155,7 +156,7 @@ pub fn plan(cheat: &Cheat) -> Result<(Vec<(&'static str, Value)>, String), Strin
     })
 }
 
-fn short(address: &str) -> String {
+pub(super) fn short(address: &str) -> String {
     if address.len() > 12 { format!("{}…{}", &address[..6], &address[address.len() - 4..]) } else { address.to_string() }
 }
 

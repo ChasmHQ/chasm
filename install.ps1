@@ -40,6 +40,7 @@ $installDir = Join-Path $env:LOCALAPPDATA 'Chasm'
 $destination = Join-Path $installDir 'chasm.exe'
 $worker = Join-Path $installDir 'debugger'
 $nativeWorker = Join-Path $installDir 'native-debugger'
+$skills = Join-Path $installDir 'skills'
 $checkout = $WithDebugger -or $NativeOnly
 if ($WithNativeDebugger -and -not $checkout) { throw '-WithNativeDebugger requires a checkout install (-WithDebugger or -NativeOnly).' }
 if ($WithLegacyPythonDebugger -and -not $WithDebugger) { throw '-WithLegacyPythonDebugger requires -WithDebugger.' }
@@ -51,11 +52,13 @@ if ($packageRoot) {
     $sourceBinary = Join-Path $packageRoot 'chasm.exe'
     $sourceWorker = Join-Path $packageRoot 'debugger'
     $sourceNative = Join-Path $packageRoot 'native-debugger'
+    $sourceSkill = Join-Path $packageRoot 'skills\chasm-bugbounty'
 } elseif ($checkout) {
     if (-not $PSScriptRoot) { throw 'Run install.ps1 from a complete checkout for -WithDebugger or -NativeOnly.' }
     $sourceBinary = Join-Path $PSScriptRoot 'target\release\chasm.exe'
     $sourceWorker = Join-Path $PSScriptRoot 'debugger'
     $sourceNative = Join-Path $PSScriptRoot 'native-debugger\target\release'
+    $sourceSkill = Join-Path $PSScriptRoot '.agents\skills\chasm-bugbounty'
 } else {
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') {
         throw 'The release package is for x64 Windows. Build from source: https://github.com/ChasmHQ/chasm#build-from-source'
@@ -101,6 +104,7 @@ $runtime = @(if ($packageRoot) {
 })
 $assets = @('examples\mainnet\synthetic-replay.json', 'examples\web-debugger\source-replay.json',
     'examples\web-debugger\build-info.json', 'examples\web-debugger\WorkshopVault.sol')
+$skill = @('SKILL.md', 'references\quickstart.md', 'references\native-workspace.md')
 if ($packageRoot) { Write-Host "Installation package: $packageRoot" }
 Write-Host "Binary: $sourceBinary -> $destination"
 if ($WithLegacyPythonDebugger) {
@@ -109,6 +113,7 @@ if ($WithLegacyPythonDebugger) {
 if ($installNative) {
     Write-Host "Native debugger: $sourceNative -> $nativeWorker (local binaries, no download)"
     Write-Host "Offline debugger assets: $sourceWorker -> $worker"
+    Write-Host "AI skill: $sourceSkill -> $skills\chasm-bugbounty"
 } else {
     Write-Host 'No debugger will be installed or updated.'
 }
@@ -186,20 +191,23 @@ Assert-NoReparseAncestors $destination
 if ($installNative) {
     Assert-NoReparseAncestors $worker
     Assert-NoReparseAncestors $nativeWorker
+    Assert-NoReparseAncestors $skills
 }
 
 if ($installNative) {
-    if (Get-Item -LiteralPath $nativeWorker -Force -ErrorAction SilentlyContinue) {
-        throw "Refusing to replace $nativeWorker. To update Chasm, run uninstall.ps1 first; it keeps workspaces and wallets."
-    }
-    if (Get-Item -LiteralPath $worker -Force -ErrorAction SilentlyContinue) {
-        throw "Refusing to replace $worker. To update Chasm, run uninstall.ps1 first; it keeps workspaces and wallets."
+    foreach ($folder in @($nativeWorker, $worker, $skills)) {
+        if (Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue) {
+            throw "Refusing to replace $folder. To update Chasm, run uninstall.ps1 first; it keeps workspaces and wallets."
+        }
     }
     foreach ($name in @('chasm-native.exe', 'chasm-native-worker.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceNative $name) -PathType Leaf)) { throw "Missing native debugger binary: $name" }
     }
     foreach ($asset in $assets) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceWorker $asset) -PathType Leaf)) { throw "Missing debugger asset: $asset" }
+    }
+    foreach ($file in $skill) {
+        if (-not (Test-Path -LiteralPath (Join-Path $sourceSkill $file) -PathType Leaf)) { throw "Missing AI skill file: $file" }
     }
 }
 if (-not (Test-Path -LiteralPath $sourceBinary -PathType Leaf)) {
@@ -268,6 +276,11 @@ try {
         foreach ($name in $runtime) {
             Copy-Item -LiteralPath (Join-Path $sourceNative $name) -Destination (Join-Path $nativeWorker $name)
         }
+        New-Item -ItemType Directory -Path (Join-Path $skills 'chasm-bugbounty\references') | Out-Null
+        Set-Content -LiteralPath (Join-Path $skills '.chasm-installed') -Value 'chasm-skills-v1' -Encoding Ascii
+        foreach ($file in $skill) {
+            Copy-Item -LiteralPath (Join-Path $sourceSkill $file) -Destination (Join-Path $skills "chasm-bugbounty\$file")
+        }
     }
     foreach ($name in $runtime) {
         $target = Join-Path $installDir $name
@@ -290,4 +303,5 @@ if (-not $NoPath -and ($userPath -split ';') -notcontains $installDir) {
     $env:Path += ";$installDir"
     Write-Host 'Added Chasm to user PATH. Restart your terminal to use the new entry.'
 }
+if ($installNative) { Write-Host "For AI clients: copy $skills\chasm-bugbounty into the client's skills folder, for example $HOME\.claude\skills." }
 Write-Host "Installed $destination. Run: chasm ."

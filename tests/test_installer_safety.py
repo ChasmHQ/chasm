@@ -10,6 +10,7 @@ import http.server
 import io
 import os
 import platform
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -99,6 +100,53 @@ class ReleaseDownloadTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertFalse(ran)
         self.assertIn("build from source", output)
+
+
+class PackageRoundTripTests(unittest.TestCase):
+    """An extracted package of stand-in files, installed and removed again."""
+
+    def test_everything_installed_is_removed_again(self):
+        windows = os.name == "nt"
+        with tempfile.TemporaryDirectory(prefix="chasm-package-") as directory:
+            root = Path(directory).resolve()
+            package, home, tools = root / "package", root / "home", root / "tools"
+            share = package if windows else package / "share/chasm"
+            native = share / ("native-debugger" if windows else "native-debugger/bin")
+            suffix = ".exe" if windows else ""
+            assets = ["mainnet/synthetic-replay.json", "web-debugger/source-replay.json", "web-debugger/build-info.json", "web-debugger/WorkshopVault.sol"]
+            skill = ["SKILL.md", "references/quickstart.md", "references/native-workspace.md"]
+            files = [package / "chasm.exe" if windows else package / "bin/chasm", native / f"chasm-native{suffix}", native / f"chasm-native-worker{suffix}"]
+            files += [share / "debugger/examples" / name for name in assets] + [share / "skills/chasm-bugbounty" / name for name in skill]
+            files += [tools / (name + (".cmd" if windows else "")) for name in ("forge", "anvil", "cast", "git")]
+            for file in files:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("stand-in", encoding="ascii")
+                file.chmod(0o755)
+            (package / "chasm-package.txt").write_bytes(MARKER)
+            home.mkdir()
+            for name in ("install", "uninstall"):
+                shutil.copy(ROOT / (name + (".ps1" if windows else ".sh")), package)
+            env = dict(os.environ, HOME=str(home), LOCALAPPDATA=str(home), PATH=str(tools) + os.pathsep + os.environ["PATH"])
+
+            def run(name, *options):
+                if windows:
+                    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+                    command = [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(package / f"{name}.ps1"), *options]
+                else:
+                    command = ["bash", str(package / f"{name}.sh"), "--prefix", str(home / "Chasm")]
+                result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+                return result.returncode, result.stdout.decode(errors="replace")
+
+            code, output = run("install", *(["-NoPath"] if windows else []))
+            self.assertEqual(code, 0, output)
+            installed = home / "Chasm" / ("" if windows else "share/chasm")
+            for name in skill:
+                self.assertTrue((installed / "skills/chasm-bugbounty" / name).is_file(), output)
+            code, output = run("install", *(["-NoPath"] if windows else []))
+            self.assertNotEqual(code, 0, "a second install replaced the first")
+            code, output = run("uninstall")
+            self.assertEqual(code, 0, output)
+            self.assertEqual([path for path in home.rglob("*") if path.is_file()], [], output)
 
 
 class InstallerSafetyTests(unittest.TestCase):

@@ -1,9 +1,11 @@
 ---
 name: chasm-bugbounty
-description: Use when a user asks about Chasm desktop, native debugger traces, verified imports, local fixture testing, or interpreting Chasm API/MCP results in an authorized smart-contract review. Distinguish observed evidence from replay assumptions and local-only state.
+description: Use when a user wants to connect an AI client to Chasm or have it deploy, call, trace or debug a contract there, or asks about Chasm desktop, native debugger traces, verified imports, local fixture testing, or interpreting Chasm API/MCP results in an authorized smart-contract review. Distinguish observed evidence from replay assumptions and local-only state.
 ---
 
 # Working with Chasm
+
+To connect a client, or to deploy, call, debug, read state or fork through Chasm, follow the [quickstart](references/quickstart.md). The rules below apply to every task.
 
 Use the running desktop's catalog, not an old schema snapshot or the availability of a separate debugger tool, to decide what the client can do. Start with read-only inspection. A local signer selection, a client's tier and the user's permission are three different things.
 

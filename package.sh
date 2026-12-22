@@ -25,6 +25,8 @@ done
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 assets=(examples/mainnet/synthetic-replay.json examples/web-debugger/source-replay.json
     examples/web-debugger/build-info.json examples/web-debugger/WorkshopVault.sol)
+skill=(SKILL.md references/quickstart.md references/native-workspace.md)
+skill_dir=$root/.agents/skills/chasm-bugbounty
 native_dir=$root/native-debugger/target/release
 worker_dir=$root/debugger
 
@@ -36,6 +38,9 @@ require_input "$native_dir/chasm-native" 'Build native-debugger in release mode:
 require_input "$native_dir/chasm-native-worker" 'Build native-debugger in release mode: cargo build --release -p chasm-revm-debugger --bins --locked.'
 for asset in "${assets[@]}"; do
     require_input "$worker_dir/$asset" 'The offline debugger fixtures must be present in debugger/.'
+done
+for file in "${skill[@]}"; do
+    require_input "$skill_dir/$file" 'The AI skill must be present in .agents/skills/chasm-bugbounty.'
 done
 for file in install.sh uninstall.sh README.md; do
     require_input "$root/$file" 'The package includes the installer, uninstaller and README from this checkout.'
@@ -81,6 +86,10 @@ for asset in "${assets[@]}"; do
     mkdir -p "$package_dir/share/chasm/debugger/$(dirname -- "$asset")"
     cp "$worker_dir/$asset" "$package_dir/share/chasm/debugger/$asset"
 done
+mkdir -p "$package_dir/share/chasm/skills/chasm-bugbounty/references"
+for file in "${skill[@]}"; do
+    cp "$skill_dir/$file" "$package_dir/share/chasm/skills/chasm-bugbounty/$file"
+done
 for file in install.sh uninstall.sh README.md; do
     cp "$root/$file" "$package_dir/$file"
 done
@@ -94,6 +103,7 @@ fi
 if ((${#hash_cmd[@]})); then
     checksum_files=(bin/chasm share/chasm/native-debugger/bin/chasm-native share/chasm/native-debugger/bin/chasm-native-worker)
     for asset in "${assets[@]}"; do checksum_files+=("share/chasm/debugger/$asset"); done
+    for file in "${skill[@]}"; do checksum_files+=("share/chasm/skills/chasm-bugbounty/$file"); done
     (cd "$package_dir" && "${hash_cmd[@]}" "${checksum_files[@]}") > "$package_dir/SHA256SUMS.txt"
 fi
 

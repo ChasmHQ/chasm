@@ -1,6 +1,6 @@
 # Native control and investigation
 
-Last updated: 2026-11-21. Query `app.catalog` for the exact command list and schemas of the build you run.
+To connect a client and do common tasks, start with the [AI quickstart](.agents/skills/chasm-bugbounty/references/quickstart.md). Query `app.catalog` for the exact command list and schemas of the build you run.
 
 ## Local access
 

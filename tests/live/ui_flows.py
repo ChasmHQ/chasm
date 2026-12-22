@@ -22,6 +22,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import chasm
 import ux
 from ux import Session, port_free
 
@@ -65,6 +66,15 @@ class App(Session):
     def wait(self, text, seconds=30):
         self.until(lambda labels: any(text in label for label in labels), seconds, text)
         time.sleep(0.5)
+
+    def account(self):
+        """The account and balance in the menu bar, or None before one is chosen."""
+        return next((label for label in self.labels() if label.startswith("Active account ")), None)
+
+    def balance(self, address):
+        """What the menu bar should show for the node's balance."""
+        whole, fraction = divmod(int(rpc("eth_getBalance", address, "latest"), 16), 10**18)
+        return f"{whole}.{fraction:018d}"[:-12].rstrip("0").rstrip(".") + " ETH"
 
     def block(self):
         return next(label for label in self.labels() if label.startswith("block "))
@@ -152,6 +162,7 @@ def contract(options):
         u.click("Deploy SimpleVault")
         time.sleep(0.5)
         check("a missing account is offered", bool(u.find("Choose account…")))
+        check("no account is shown before one is chosen", u.account() is None, u.account())
         u.fill("Constructor _name (string)", "My Vault")
         u.fill("Constructor _minDeposit (uint256)", "abc")
         check("an invalid constructor is named", u.has("marked in red"))
@@ -161,6 +172,8 @@ def contract(options):
         rows = {item["label"]: item["y"] for item in u.shown()}
         check("dev accounts come before Live Wallet", rows["Anvil development accounts"] < rows["Live Wallet · native transfer"])
         u.click("Anvil dev key #0")
+        time.sleep(1.5)
+        check("the menu bar shows the account and its balance", u.account() == "Active account 0xf39F…2266, 10000 ETH", u.account())
         u.click("Deploy SimpleVault")
         time.sleep(0.5)
         check("the draft survives the Wallet", u.value("Constructor _name (string)") == "My Vault")
@@ -179,6 +192,13 @@ def contract(options):
         u.click("Send")
         u.wait("Transaction confirmed")
         check("block after send", u.block() == "block 2" and node() == 2, (u.block(), node()))
+        time.sleep(1.5)
+        left = u.balance("0x" + OWNER)
+        check("the balance follows a payment", left.startswith("9997.99") and u.account().endswith(", " + left), (u.account(), left))
+        rpc("anvil_setBalance", "0x" + OWNER, hex(1234567891234567891))
+        time.sleep(4.5)
+        check("a change made outside the app shows up, cut to six decimals", u.account().endswith(", 1.234567 ETH"), u.account())
+        rpc("anvil_setBalance", "0x" + OWNER, hex(10000 * 10**18))
         check("the result is not marked stale", not u.has("inputs changed since"))
         right = max(item["x"] + item["w"] for item in u.shown() if item["label"] in ("Debug steps", "Copy", "Save..."))
         check("result actions fit the pane", right <= 1360, right)
@@ -266,6 +286,12 @@ def contract(options):
         u.click("TX setMinDeposit")
         time.sleep(0.5)
         check("the sender follows the account", u.has("Sender: Anvil #1"))
+        time.sleep(1)
+        check("the menu bar follows the account", u.account() == "Active account 0x7099…79C8, 10000 ETH", u.account())
+        chip = u.click(u.account())
+        check("clicking the account opens the Wallet", chip["x"] + chip["w"] <= 1360 and u.has("Anvil development accounts"), chip)
+        u.click("Contracts")
+        time.sleep(0.5)
         u.fill("value (uint256)", "5")
         u.click("Send")
         u.wait("Not owner")
@@ -318,6 +344,111 @@ def welcome(options):
     session(options, "welcome", body, env={"CHASM_UX_WELCOME": "1"})
 
 
+def ai(options):
+    """The recipes of the AI skill's quickstart, over the control API."""
+    token = options.work / "token.txt"
+
+    def body(u):
+        u.wait("Deploy SimpleVault", 120)
+        chasm.TOKEN_FILE = str(token)
+        state = lambda: chasm.query("app.state")
+        view = lambda: chasm.query("contracts.view")
+        trace = lambda: chasm.query("debugger.state")["debugger"]["trace"]
+
+        def eventually(ready, what, seconds=30):
+            end = time.time() + seconds
+            while time.time() < end:
+                if ready():
+                    return True
+                time.sleep(0.3)
+            raise SystemExit(f"timed out waiting for {what}")
+
+        def approved(action, **params):
+            """A sensitive action: refused until the user approves it in the window."""
+            asked = chasm.command_raw(action, **params)
+            check(f"{action} asks the user", asked.get("status") == "pending_approval", asked)
+            u.wait("Approve once")
+            u.click("Approve once")
+            status = lambda: chasm.call(f"/api/v1/requests/{asked['requestId']}")
+            eventually(lambda: status().get("status") != "pending_approval", f"the approval of {action}")
+            check(f"{action} runs once approved", status().get("status") == "completed", status())
+            chasm.settle()
+
+        def select(name):
+            found = next(item["id"] for item in view()["functions"] if item["name"] == name)
+            chasm.command("contracts.function.select", id=found)
+
+        def job(result):
+            check("a call starts a job", result.get("effect") == "job_started", result)
+            find = lambda: next(item for item in chasm.query("jobs.list")["jobs"] if item["id"] == result["jobId"])
+            eventually(lambda: find()["status"] != "running", "the job")
+            return find()
+
+        eventually(lambda: state()["workspaceReady"], "the workspace")
+        artifact = next(item for item in chasm.query("workspace.artifacts")["artifacts"] if item["name"] == "SimpleVault")
+        chasm.command("contracts.select", id=artifact["id"])
+        chasm.command("wallet.dev_account", index=0)
+        chasm.command("contracts.deploy.open")
+        chasm.command("contracts.constructor.edit", index=0, value="My Vault")
+        check("an incomplete form says why", not chasm.query("contracts.deploy_form")["ready"] and chasm.query("contracts.deploy_form")["blockReason"])
+        chasm.command("contracts.constructor.edit", index=1, value="1000")
+        check("the deploy form is ready", chasm.query("contracts.deploy_form")["ready"], chasm.query("contracts.deploy_form"))
+        approved("contracts.deploy")
+        eventually(lambda: state()["deployments"], "the deployment")
+        check("the deployment is listed", state()["deployments"][0]["address"].lower() == VAULT, state()["deployments"])
+
+        chasm.command("deployments.select", id=state()["deployments"][0]["id"])
+        select("minDeposit")
+        done = job(chasm.command("contracts.simulate"))
+        check("a read returns its value", "1000" in done["summary"], done)
+        select("deposit")
+        chasm.command("contracts.request.edit", value="5000")
+        approved("contracts.send")
+        eventually(lambda: node() == 2, "the deposit")
+        check("the send is reported", "Success" in view()["simple"], view()["simple"])
+
+        select("withdraw")
+        chasm.command("contracts.request.edit", arguments=json.dumps(["999999"]), value="0")
+        done = job(chasm.command("contracts.simulate"))
+        check("the revert reason is decoded", done["status"] == "failed" and "Insufficient balance" in done["summary"] and "Insufficient balance" in view()["simple"], done)
+        chasm.command("debugger.trace")
+        eventually(lambda: trace()["loaded"] and not trace()["busy"], "the trace")
+        chasm.command("debugger.trace.seek", step=trace()["total"] - 1)
+        check("the failing line is found", "Insufficient balance" in (trace()["sourceLine"] or {}).get("text", ""), trace()["sourceLine"])
+        last = trace()["step"]
+        chasm.command("debugger.trace.step", action="step-back")
+        check("stepping back moves", trace()["step"] < last, trace()["step"])
+        for tab, rows, text in ((4, "variables", "amount"), (3, "calls", "SimpleVault.withdraw")):
+            chasm.command("debugger.trace.view", tab=tab)
+            check(f"the {rows} tab fills {rows}", text in json.dumps(trace()[rows]), trace()[rows])
+        u.shot("trace")
+
+        chasm.command("deployments.select", id=state()["deployments"][0]["id"])
+        chasm.command("contracts.storage.variables")
+        eventually(lambda: view()["variables"] and not view()["variablesBusy"], "the variables")
+        check("state variables have names", any(item["name"] == "minDeposit" for item in view()["variables"]), view()["variables"])
+        chasm.command("contracts.storage.mapping", variable="balanceOf", key="0x" + OWNER)
+        eventually(lambda: "5000" in json.dumps([view()["storage"], view()["variables"]]), "the mapping entry")
+
+        other = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        chasm.command("chain.cheat", action="deal", address=other, value="10")
+        chasm.settle()
+        eventually(lambda: int(rpc("eth_getBalance", other, "latest"), 16) == 10 * 10**18, "the new balance")
+        read = chasm.call("/api/v1/analyze", {"op": "chain", "context": state()["context"], "request": {"op": "account", "address": other, "block": "latest"}})
+        check("an account balance can be read", "0x8ac7230489e80000" in json.dumps(read), read)
+        check("the change can be undone", state()["timeline"][0]["label"].startswith("before deal"), state()["timeline"][:2])
+        chasm.command("chain.timeline.revert", index=0)
+        chasm.settle()
+        eventually(lambda: int(rpc("eth_getBalance", other, "latest"), 16) == 10000 * 10**18, "the old balance")
+        chasm.command("wallet.impersonate", address=other)
+        check("acting as an address needs no key", state()["wallet"]["impersonated"], state()["wallet"])
+
+        stale = chasm.call("/api/v1/command", {"requestId": "old", "context": {"workspaceId": "workspace-old", "networkEpoch": 1, "viewRevision": 0}, "command": {"actionId": "contracts.simulate", "params": {}}})
+        check("an old context is refused", "stale_context" in json.dumps(stale), stale)
+
+    session(options, "ai", body, env={"CHASM_UX_TOKEN_FILE": str(token)})
+
+
 def debugger(options):
     """The failing line and opcode are in view, small windows, floating panels."""
     def body(u):
@@ -337,6 +468,8 @@ def debugger(options):
         for width, height in ((1100, 700), (900, 600), (760, 520)):
             u.send("resize", w=width, h=height)
             time.sleep(0.8)
+            chip = u.find(u.account())
+            check(f"the account fits a {width} px window", chip["x"] > u.find("Help")["x"] and chip["x"] + chip["w"] <= width, chip)
             u.shot(f"debugger-{width}")
         before = u.labels()
         u.click("Back", contains=True)
@@ -543,7 +676,7 @@ def fork(options):
         upstream.wait(15)
 
 
-FLOWS = {flow.__name__: flow for flow in (welcome, contract, debugger, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, ai, debugger, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():

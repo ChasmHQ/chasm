@@ -94,6 +94,7 @@ There is also a terminal debugger: `chasm cli run tests/Token.t.sol`.
 
 - [User guide](docs/USER_GUIDE.md): features, forks, Live Wallet and their limits
 - [DEBUGGER.md](DEBUGGER.md): debugger commands, keys and panes
+- [AI quickstart](.agents/skills/chasm-bugbounty/references/quickstart.md): connect an AI client and let it deploy, call and debug. It is part of a skill that installs with Chasm, in its `skills` folder; copy that into your AI client's skills folder
 - [AI_CONTROL.md](AI_CONTROL.md): the control API and its permission tiers
 - [Development](docs/DEVELOPMENT.md): build, test, package and release
 - [CHANGELOG.md](CHANGELOG.md): what changed

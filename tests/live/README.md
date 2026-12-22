@@ -19,6 +19,8 @@ python tests/live/ui_flows.py contract   # one flow
 
 | Flow | Checks |
 |---|---|
+| `welcome` | start without a folder, cancel, a failed open, another project |
+| `ai` | the recipes of the AI quickstart over the control API, with local approvals |
 | `contract` | deploy, send, revert, debug tabs, storage, cheats, history, macro, then close and reopen |
 | `debugger` | the failing line and opcode are in view, small windows, floating panels |
 | `pages` | every page and menu, compile errors, custom errors, 150% zoom |
