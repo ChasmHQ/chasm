@@ -1,6 +1,6 @@
 use super::debug_session::{Acceptance, DebugSession, Envelope, Phase, Ticket};
 use super::session::{self, DesktopState};
-use super::{CodeRow, DebugData, DebugLogic, ExecStat, Logic, MainWindow};
+use super::{CodeRow, DebugData, DebugLogic, ExecStat, MainWindow};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Model, ModelRc, VecModel, Weak};
 use std::sync::{Arc, Mutex};
@@ -86,11 +86,6 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
     let weak = ui.as_weak();
     let held = state.clone();
     let rt = runtime.clone();
-    ui.global::<Logic>()
-        .on_start_lab(move || start(weak.clone(), held.clone(), rt.clone()));
-    let weak = ui.as_weak();
-    let held = state.clone();
-    let rt = runtime.clone();
     ui.global::<DebugLogic>().on_navigate(move |action| {
         command(
             weak.clone(),
@@ -103,25 +98,8 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
     let weak = ui.as_weak();
     let held = state.clone();
     let rt = runtime.clone();
-    ui.global::<Logic>().on_debug_continue(move || {
-        command(
-            weak.clone(),
-            held.clone(),
-            rt.clone(),
-            "navigate",
-            json!({"action":"continue"}),
-        )
-    });
-    let weak = ui.as_weak();
-    let held = state.clone();
-    let rt = runtime.clone();
     ui.global::<DebugLogic>()
         .on_cancel(move || cancel(weak.clone(), held.clone(), rt.clone()));
-    let weak = ui.as_weak();
-    let held = state.clone();
-    let rt = runtime.clone();
-    ui.global::<Logic>()
-        .on_debug_cancel(move || cancel(weak.clone(), held.clone(), rt.clone()));
     let weak = ui.as_weak();
     let held = state.clone();
     let rt = runtime.clone();
@@ -265,7 +243,7 @@ fn save_capture(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Ha
             return;
         }
         if matches!(state.debug_launch_mode, 0 | 1) {
-            state.debug_capture_status = "Only a replay of a chain transaction has a capture to save. Synthetic and Foundry runs have no replay baseline.".into();
+            state.debug_capture_status = "Only a replay of a chain transaction can be saved. The built-in example and Foundry tests have no chain state to replay.".into();
             drop(state);
             super::paint(&weak, &held);
             return;
@@ -392,7 +370,7 @@ fn launch_breakpoints(text: &str) -> Vec<String> {
 
 fn launch_summary(state: &DesktopState) -> String {
     match state.debug_launch_mode {
-        0 => "Synthetic WorkshopVault fixture. It is not a replay of this project or a chain transaction.".into(),
+        0 => "Built-in WorkshopVault example. It is not a replay of this project or a chain transaction.".into(),
         1 => {
             let breaks = launch_breakpoints(&state.debug_foundry_breakpoints);
             format!(
@@ -1370,9 +1348,9 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
     data.set_restart_available(commands_enabled && debug.can_restart());
     data.set_capability_reason(capabilities.map(|value| value.reason.clone()).unwrap_or_else(|| {
         match state.debug_launch_mode {
-            0 => "Synthetic fixture selected; source, locals and Solidity evaluation depend on its bundled build-info.",
-            1 => "Trusted Foundry source selected; viaIR or optimized locals and Solidity evaluation may be unavailable.",
-            _ => "Offline capture selected; capabilities depend on the capture and matching build-info resource.",
+            0 => "Built-in example selected; source, locals and Solidity evaluation depend on its bundled build-info.",
+            1 => "Foundry test selected; viaIR or optimized locals and Solidity evaluation may be unavailable.",
+            _ => "Saved capture selected; capabilities depend on the capture and matching build-info resource.",
         }
         .into()
     }).into());

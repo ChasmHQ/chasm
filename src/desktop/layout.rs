@@ -59,8 +59,8 @@ impl PaneKind {
             Self::Storage => "Storage",
             // Short and distinct: these sit side by side in narrow pane headers.
             Self::DebugCode => "Code",
-            Self::DebugInspector => "Inspector",
-            Self::DebugInspection => "Low-level",
+            Self::DebugInspector => "Variables",
+            Self::DebugInspection => "Stack and memory",
             Self::DebugSession => "Session",
             Self::Console => "Console",
             Self::Logs => "Logs",

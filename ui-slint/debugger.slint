@@ -343,7 +343,7 @@ export component DebugToolbar inherits Rectangle {
             vertical-scrollbar-policy: always-off;
             commands := HorizontalLayout {
                 alignment: start; spacing: 0.25rem;
-                IconButton { icon: @image-url("icons/play.svg"); label: DebugData.launch-mode == 0 ? "Start synthetic fixture" : DebugData.launch-mode == 1 ? "Start trusted Foundry target" : "Start offline capture"; short-label: root.full ? "" : "Start"; primary: DebugData.can-start; enabled: DebugData.can-start; clicked => { DebugLogic.start(); } }
+                IconButton { icon: @image-url("icons/play.svg"); label: DebugData.launch-mode == 0 ? "Start example" : DebugData.launch-mode == 1 ? "Start Foundry test" : "Start capture"; short-label: root.full ? "" : "Start"; primary: DebugData.can-start; enabled: DebugData.can-start; clicked => { DebugLogic.start(); } }
                 IconButton { icon: @image-url("icons/play.svg"); label: "Continue"; short-label: root.full ? "" : "Go"; shortcut: root.hints ? "F5" : ""; enabled: DebugData.can-command; clicked => { DebugLogic.navigate("continue"); } }
                 IconButton { icon: @image-url("icons/call.svg"); label: "Step opcode"; short-label: root.full ? "" : "Op"; shortcut: root.hints ? "F10" : ""; enabled: DebugData.can-command; clicked => { DebugLogic.navigate("step_opcode"); } }
                 IconButton { icon: @image-url("icons/step-into.svg"); label: "Step line"; short-label: root.full ? "" : "Step"; shortcut: root.hints ? "F7" : ""; enabled: DebugData.can-command && DebugData.source-available; clicked => { DebugLogic.navigate("step_line"); } }
@@ -355,7 +355,7 @@ export component DebugToolbar inherits Rectangle {
             }
         }
         Rectangle { width: 1px; background: Theme.edge; horizontal-stretch: 0; }
-        IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel worker"; short-label: "Cancel"; enabled: DebugData.can-cancel; clicked => { DebugLogic.cancel(); } }
+        IconButton { icon: @image-url("icons/stop.svg"); label: "Stop session"; short-label: "Stop"; enabled: DebugData.can-cancel; clicked => { DebugLogic.cancel(); } }
     }
 }
 
@@ -396,14 +396,14 @@ export component DebugSessionPane inherits Rectangle {
             content-width: self.visible-width; horizontal-scrollbar-policy: always-off;
             VerticalLayout {
                 padding: Theme.pad; spacing: 0.75rem; alignment: start;
-                SelectableText { text: "Launch source"; font-weight: 600; }
-                SelectableText { text: "Choose one explicit source before Start. Foundry executes trusted local test code; offline mode uses resources already uploaded to this gateway."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
-                SelectableText { text: "Nothing here is saved to your project. Synthetic and Withdrawal lab are built-in examples shipped with the debugger (examples/web-debugger). A Foundry run is debugged live and is gone when the session closes. Transactions and calls you debug from the Debug bar are saved to .chasm/traces and listed under Saved traces."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+                SelectableText { text: "What to run"; font-weight: 600; }
+                SelectableText { text: "Choose one, then press Start. A Foundry test runs local code with your user permissions."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                SelectableText { text: "Nothing here is saved to your project. The built-in example ships with the debugger. A Foundry run is debugged live and is gone when the session closes. Transactions and calls you debug from the Debug bar are saved to .chasm/traces and listed under Saved traces."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: start; spacing: 0.25rem;
-                    DockTab { label: "Synthetic"; selected: DebugData.launch-mode == 0; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 0; DebugLogic.launch-edited(); } }
-                    DockTab { label: "Trusted Foundry"; selected: DebugData.launch-mode == 1; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 1; DebugLogic.launch-edited(); } }
-                    DockTab { label: "Offline capture"; selected: DebugData.launch-mode == 2; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 2; DebugLogic.launch-edited(); } }
+                    DockTab { label: "Built-in example"; selected: DebugData.launch-mode == 0; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 0; DebugLogic.launch-edited(); } }
+                    DockTab { label: "Foundry test"; selected: DebugData.launch-mode == 1; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 1; DebugLogic.launch-edited(); } }
+                    DockTab { label: "Saved capture"; selected: DebugData.launch-mode == 2; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 2; DebugLogic.launch-edited(); } }
                 }
                 if DebugData.launch-mode == 0: SelectableText { text: "Built-in example: the bundled WorkshopVault fixture. Synthetic evidence only; it is not a replay of the selected project or a chain transaction."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
                 if DebugData.launch-mode == 1: VerticalLayout {
@@ -445,7 +445,7 @@ export component DebugSessionPane inherits Rectangle {
                 SelectableText { text: DebugData.outcome; wrap: word-wrap; }
                 SelectableText { text: DebugData.completion; wrap: word-wrap; }
                 SelectableText { text: DebugData.divergence; wrap: word-wrap; }
-                SelectableText { text: "Offline engine: Ethereum mainnet only; use the native trace on other networks."; color: Theme.muted; wrap: word-wrap; }
+                SelectableText { text: "The test debugger follows Ethereum mainnet rules only. For other networks use the step debugger."; color: Theme.muted; wrap: word-wrap; }
                 SelectableText { text: "Offline WorkshopVault is synthetic. Receipt agreement is not consensus proof. Last-stop diff is bounded inspection, not a reverse-execution timeline. Historical replay remains Ethereum mainnet Cancun only; arbitrary Anvil reconstruction is unavailable."; color: Theme.muted; wrap: word-wrap; }
             }
         }
@@ -464,8 +464,8 @@ export component DebuggerWorkspace inherits Rectangle {
         HorizontalLayout {
             alignment: start;
             DockTab { label: "Code"; selected: DebugData.workspace-tab == 0; clicked => { DebugData.workspace-tab = 0; } }
-            DockTab { label: "Inspector"; selected: DebugData.workspace-tab == 1; clicked => { DebugData.workspace-tab = 1; } }
-            DockTab { label: "Inspection"; selected: DebugData.workspace-tab == 2; clicked => { DebugData.workspace-tab = 2; } }
+            DockTab { label: "Variables"; selected: DebugData.workspace-tab == 1; clicked => { DebugData.workspace-tab = 1; } }
+            DockTab { label: "Stack and memory"; selected: DebugData.workspace-tab == 2; clicked => { DebugData.workspace-tab = 2; } }
             DockTab { label: "Evaluation"; selected: DebugData.workspace-tab == 3; clicked => { DebugData.workspace-tab = 3; } }
             DockTab { label: "Session"; selected: DebugData.workspace-tab == 4; clicked => { DebugData.workspace-tab = 4; } }
             Rectangle { horizontal-stretch: 1; }

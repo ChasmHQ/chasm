@@ -34,7 +34,7 @@ watch <variable> stop where a write changes it (watch slot <n> for a raw slot); 
 ni, nexti        one instruction, stepping over calls
 txs              transactions of a scenario; tx <n> jumps to one's first step
 compare <file>   first divergence and effect differences against a saved trace (compare alone lists them)
-The recorded trace is read-only: set and Keep belong to the offline engine.";
+The recorded trace is read-only: set and Keep belong to the test debugger.";
 
 /// Run one command line and return what to print.
 pub fn run(session: &mut Session, line: &str) -> String {
@@ -53,7 +53,7 @@ pub fn run(session: &mut Session, line: &str) -> String {
         "rn" => moved(session, |s| s.next_line(false)),
         "si" | "stepi" => moved(session, |s| s.step_opcode(true)),
         "ni" | "nexti" => moved(session, |s| s.next_instruction()),
-        "set" | "keep" => "The recorded trace is read-only. To change state and run on, use the offline engine (Captures and Foundry tests).".into(),
+        "set" | "keep" => "The recorded trace is read-only. To change state and run on, use the test debugger (Foundry test or capture).".into(),
         "watch" => watch(session, &args),
         "unwatch" => {
             let label = args.join(" ");

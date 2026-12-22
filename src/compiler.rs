@@ -224,7 +224,7 @@ impl Compiler {
         if infos.len() != 1 {
             let versions: Vec<String> = infos.iter().map(|info| info.build_info.get("solcVersion").and_then(|version| version.as_str()).unwrap_or("?").to_string()).collect();
             return Err(anyhow::anyhow!(
-                "The workspace compiled with {} solc versions ({}); the offline engine takes one build-info. Lock one version in Compiler and libraries, or upload a build-info file.",
+                "The workspace compiled with {} solc versions ({}); the test debugger takes one build-info. Lock one version in Compiler and libraries, or upload a build-info file.",
                 infos.len(),
                 versions.join(", ")
             ));

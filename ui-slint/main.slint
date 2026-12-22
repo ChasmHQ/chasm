@@ -2,7 +2,7 @@ import { ComboBox, Palette } from "std-widgets.slint";
 import { LineEdit } from "line-edit.slint";
 import { BoundLineEdit } from "bound-input.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
-import { ActionControl, CloseButton, DocTabChip, DockTab, IconButton, MenuRow, MenuTitle, RailIcon, SideHeader, SideNote, SideRow, Theme } from "theme.slint";
+import { ActionControl, CloseButton, DocTabChip, DockTab, IconButton, MenuCaption, MenuRow, MenuTitle, RailIcon, SideHeader, SideNote, SideRow, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
 import { AutomationData, AutomationLogic, AutomationPanel } from "automation.slint";
 export { AutomationData, AutomationLogic, AutomationClient } from "automation.slint";
@@ -164,7 +164,7 @@ export global AppData {
     in property <[ChainItem]> recent-blocks;
     in property <[ChainItem]> recent-transactions;
     in-out property <int> explorer-tab: 0;
-    // Debugger view: 0 step debugger for workspace transactions, 1 offline engine.
+    // Debugger view: 0 step debugger for workspace transactions, 1 test debugger.
     in-out property <int> debugger-mode: 0;
     in property <string> document-body;
     in property <bool> debugger-live: false;
@@ -222,9 +222,6 @@ export global Logic {
     callback set-converter-tool(int);
     callback new-macro();
     callback open-foundry-build();
-    callback start-lab();
-    callback debug-continue();
-    callback debug-cancel();
     callback dismiss-notice();
     // Runs the notice's suggested next step (see notice_action.rs).
     callback notice-action(string);
@@ -645,12 +642,13 @@ component NavigationView inherits Rectangle {
                 SideRow { icon: @image-url("icons/plus.svg"); label: "New macro"; clicked => { Logic.new-macro(); } }
             }
             if AppData.activity == 4: VerticalLayout {
-                SideHeader { title: "Debug"; }
+                SideHeader { title: "Step debugger"; }
                 SideRow { icon: @image-url("icons/debugger.svg"); label: "Last transaction or call"; selected: AppData.debugger-mode == 0 && TraceData.loaded; clicked => { AppData.debugger-mode = 0; TraceLogic.load(""); } }
                 SideRow { icon: @image-url("icons/search.svg"); label: "Choose a transaction"; selected: AppData.debugger-mode == 0 && !TraceData.loaded; clicked => { AppData.debugger-mode = 0; TraceLogic.clear(); } }
-                SideNote { text: "Steps through what really ran on this workspace's node, mapped to your Solidity source."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
-                SideHeader { title: "Offline engine"; }
-                SideRow { icon: @image-url("icons/play.svg"); label: "Captures and Foundry tests"; selected: AppData.debugger-mode == 1; clicked => { AppData.debugger-mode = 1; } }
+                SideNote { text: "Steps forward and back through a transaction or call that already ran, line by line in your Solidity source."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+                SideHeader { title: "Test debugger"; }
+                SideRow { icon: @image-url("icons/play.svg"); label: "Foundry test or capture"; selected: AppData.debugger-mode == 1; clicked => { AppData.debugger-mode = 1; } }
+                SideNote { text: "Runs code live: a Foundry test, a saved capture or the built-in example. While it is paused you can evaluate Solidity."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                 if AppData.debugger-mode == 1: SideNote { text: AppData.debugger-label; color: AppData.debugger-tint; font-size: 0.75rem; wrap: word-wrap; }
             }
         }
@@ -1096,7 +1094,6 @@ export component MainWindow inherits Window {
                         }
                         file-menu := MenuTitle { label: "File"; open: AppData.menu-open == 0; clicked => { Logic.toggle-menu(0); } pointer-entered(x, y) => { root.hover-label = "File"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         workspace-menu := MenuTitle { label: "Workspace"; open: AppData.menu-open == 1; clicked => { Logic.toggle-menu(1); } pointer-entered(x, y) => { root.hover-label = "Workspace"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
-                        run-menu := MenuTitle { label: "Run"; open: AppData.menu-open == 2; clicked => { Logic.toggle-menu(2); } pointer-entered(x, y) => { root.hover-label = "Run"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         view-menu := MenuTitle { label: "View"; open: AppData.menu-open == 3; clicked => { Logic.toggle-menu(3); } pointer-entered(x, y) => { root.hover-label = "View"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         panels-menu := MenuTitle { label: "Panels"; open: AppData.menu-open == 6; clicked => { Logic.toggle-menu(6); } }
                         tools-menu := MenuTitle { label: "Tools"; open: AppData.menu-open == 4; clicked => { Logic.toggle-menu(4); } pointer-entered(x, y) => { root.hover-label = "Tools"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
@@ -1393,7 +1390,6 @@ export component MainWindow inherits Window {
             if AppData.menu-open >= 0: Rectangle {
                 private property <length> anchor-x: AppData.menu-open == 0 ? file-menu.absolute-position.x
                     : AppData.menu-open == 1 ? workspace-menu.absolute-position.x
-                    : AppData.menu-open == 2 ? run-menu.absolute-position.x
                     : AppData.menu-open == 3 ? view-menu.absolute-position.x
                     : AppData.menu-open == 4 ? tools-menu.absolute-position.x
                     : AppData.menu-open == 6 ? panels-menu.absolute-position.x : help-menu.absolute-position.x;
@@ -1419,79 +1415,68 @@ export component MainWindow inherits Window {
                         spacing: 0px;
                         alignment: start;
                         if AppData.menu-open == 0: VerticalLayout {
-                            MenuRow { label: "Open Folder…"; shortcut: "Ctrl+O"; enabled: !AppData.workspace-busy && !AppData.folder-picker-busy && !AppData.wallet-busy; clicked => { Logic.open-folder(); } }
-                            MenuRow { label: "Recompile workspace"; shortcut: "Ctrl+B"; clicked => { Logic.recompile(); Logic.close-menu(); } }
-                            MenuRow { label: "Compiler and libraries…"; clicked => { Logic.open-toolchain(); Logic.close-menu(); } }
+                            MenuRow { label: "Open project…"; shortcut: "Ctrl+O"; enabled: !AppData.workspace-busy && !AppData.folder-picker-busy && !AppData.wallet-busy; clicked => { Logic.open-folder(); } }
                             MenuRow { label: "Quit Chasm"; clicked => { Logic.quit(); } }
                         }
                         if AppData.menu-open == 1: VerticalLayout {
+                            MenuRow { label: "Recompile"; shortcut: "Ctrl+B"; clicked => { Logic.recompile(); Logic.close-menu(); } }
                             MenuRow { label: "Deploy selected contract"; enabled: AppData.selected-contract != ""; clicked => { Logic.open-deploy(); Logic.close-menu(); } }
                             MenuRow { label: "Open storage"; enabled: AppData.selected-contract != ""; clicked => { Logic.open-storage(); Logic.close-menu(); } }
                             MenuRow { label: "Wallet"; clicked => { Logic.open-wallet(); Logic.close-menu(); } }
-                            MenuRow { label: "Reload keystores"; clicked => { Logic.refresh-wallet(); Logic.close-menu(); } }
-                        }
-                        if AppData.menu-open == 2: VerticalLayout {
-                            MenuRow { label: "Start selected debug session"; enabled: !AppData.debugger-live; clicked => { Logic.start-lab(); Logic.close-menu(); } }
-                            MenuRow { label: "Continue"; enabled: DebugData.can-command; clicked => { Logic.debug-continue(); Logic.close-menu(); } }
-                            MenuRow { label: "Cancel session"; enabled: AppData.debugger-live; clicked => { Logic.debug-cancel(); Logic.close-menu(); } }
+                            MenuRow { label: "Compiler and libraries…"; clicked => { Logic.open-toolchain(); Logic.close-menu(); } }
                         }
                         if AppData.menu-open == 3: VerticalLayout {
-                            MenuRow { label: "Toggle sidebar"; checked: !AppData.sidebar-collapsed; clicked => { Logic.toggle-sidebar(); Logic.close-menu(); } }
-                            MenuRow { label: "Narrower sidebar"; clicked => { PanelLogic.resize(0, max(120, PanelData.left-width - 20)); } }
-                            MenuRow { label: "Wider sidebar"; clicked => { PanelLogic.resize(0, min(4096, PanelData.left-width + 20)); } }
-                            MenuRow { label: "Reset sidebar width"; clicked => { PanelLogic.resize(0, 250); Logic.close-menu(); } }
-                            MenuRow { label: "Show Logs"; clicked => { PanelLogic.dock("logs", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Zoom 100%"; checked: AppData.zoom-percent == 100; clicked => { Logic.select-zoom(0); } }
-                            MenuRow { label: "Zoom 110%"; checked: AppData.zoom-percent == 110; clicked => { Logic.select-zoom(1); } }
-                            MenuRow { label: "Zoom 125%"; checked: AppData.zoom-percent == 125; clicked => { Logic.select-zoom(2); } }
-                            MenuRow { label: "Zoom 150%"; checked: AppData.zoom-percent == 150; clicked => { Logic.select-zoom(3); } }
+                            MenuRow { label: "Show sidebar"; checked: !AppData.sidebar-collapsed; clicked => { Logic.toggle-sidebar(); Logic.close-menu(); } }
+                            MenuCaption { text: "Zoom"; }
+                            MenuRow { label: "100%"; checked: AppData.zoom-percent == 100; clicked => { Logic.select-zoom(0); } }
+                            MenuRow { label: "110%"; checked: AppData.zoom-percent == 110; clicked => { Logic.select-zoom(1); } }
+                            MenuRow { label: "125%"; checked: AppData.zoom-percent == 125; clicked => { Logic.select-zoom(2); } }
+                            MenuRow { label: "150%"; checked: AppData.zoom-percent == 150; clicked => { Logic.select-zoom(3); } }
                         }
                         if AppData.menu-open == 4: VerticalLayout {
-                            MenuRow { label: "Contracts"; clicked => { Logic.open-activity(0); Logic.close-menu(); } }
-                            MenuRow { label: "Explorer"; clicked => { Logic.open-activity(1); Logic.close-menu(); } }
-                            MenuRow { label: "Converter"; clicked => { Logic.open-activity(2); Logic.close-menu(); } }
-                            MenuRow { label: "Macros"; clicked => { Logic.open-activity(3); Logic.close-menu(); } }
                             MenuRow { label: "Trusted Foundry Build"; clicked => { Logic.open-foundry-build(); Logic.close-menu(); } }
-                            MenuRow { label: "Debugger"; clicked => { Logic.open-activity(4); Logic.close-menu(); } }
-                            MenuRow { label: "Investigation / Repeater"; clicked => { AppData.explorer-tab = 1; Logic.open-activity(1); InvestigationLogic.open-embedded(); Logic.close-menu(); } }
+                            MenuRow { label: "Investigation"; clicked => { AppData.explorer-tab = 1; Logic.open-activity(1); InvestigationLogic.open-embedded(); Logic.close-menu(); } }
                             MenuRow { label: "Automation / AI Access"; clicked => { AutomationLogic.open(); Logic.close-menu(); } }
                         }
                         if AppData.menu-open == 5: VerticalLayout {
-                            MenuRow { label: "Keyboard shortcuts"; enabled: false; }
-                            MenuRow { label: "Command palette: go to anything"; shortcut: "Ctrl+K"; enabled: false; }
-                            MenuRow { label: "Close tab"; shortcut: "Ctrl+W"; enabled: false; }
+                            MenuCaption { text: "Keyboard shortcuts"; }
+                            MenuRow { label: "Go to anything"; shortcut: "Ctrl+K"; enabled: false; }
+                            MenuRow { label: "Switch page"; shortcut: "Ctrl+1..5"; enabled: false; }
                             MenuRow { label: "Next / previous tab"; shortcut: "Ctrl+Tab"; enabled: false; }
-                            MenuRow { label: "Send transaction"; shortcut: "Ctrl+Enter"; enabled: false; }
-                            MenuRow { label: "Read / simulate"; shortcut: "Ctrl+Shift+E"; enabled: false; }
-                            MenuRow { label: "Contracts .. Debugger"; shortcut: "Ctrl+1..5"; enabled: false; }
-                            MenuRow { label: "Toggle sidebar"; shortcut: "Ctrl+\\"; enabled: false; }
+                            MenuRow { label: "Close tab"; shortcut: "Ctrl+W"; enabled: false; }
+                            MenuRow { label: "Show or hide the sidebar"; shortcut: "Ctrl+\\"; enabled: false; }
                             MenuRow { label: "Open project"; shortcut: "Ctrl+O"; enabled: false; }
                             MenuRow { label: "Recompile"; shortcut: "Ctrl+B"; enabled: false; }
-                            MenuRow { label: "Debugger: continue / back"; shortcut: "F5 / Shift+F5"; enabled: false; }
-                            MenuRow { label: "Debugger: step into, over, out"; shortcut: "F11 F10 Shift+F11"; enabled: false; }
-                            MenuRow { label: "Debugger: step instruction / back"; shortcut: "F7 / F8"; enabled: false; }
-                            MenuRow { label: "Debugger: reverse a step (see DEBUGGER.md)"; shortcut: "Ctrl + step key"; enabled: false; }
-                            MenuRow { label: "Shortcut list"; shortcut: "Ctrl+/"; enabled: false; }
-                            MenuRow { label: "About Chasm desktop"; clicked => { Logic.about(); Logic.close-menu(); } }
+                            MenuRow { label: "Read / simulate"; shortcut: "Ctrl+Shift+E"; enabled: false; }
+                            MenuRow { label: "Send transaction"; shortcut: "Ctrl+Enter"; enabled: false; }
+                            MenuRow { label: "This list"; shortcut: "Ctrl+/"; enabled: false; }
+                            MenuCaption { text: "Step debugger"; }
+                            MenuRow { label: "Continue / back"; shortcut: "F5 / Shift+F5"; enabled: false; }
+                            MenuRow { label: "Step into, over, out"; shortcut: "F11 F10 Shift+F11"; enabled: false; }
+                            MenuRow { label: "One instruction forward / back"; shortcut: "F7 / F8"; enabled: false; }
+                            MenuRow { label: "Step backward"; shortcut: "Ctrl + step key"; enabled: false; }
+                            MenuRow { label: "About Chasm"; clicked => { Logic.about(); Logic.close-menu(); } }
                         }
                         if AppData.menu-open == 6: VerticalLayout {
-                            MenuRow { label: "Contracts layout"; clicked => { PanelLogic.preset(0); Logic.close-menu(); } }
-                            MenuRow { label: "Debugging layout"; clicked => { PanelLogic.preset(1); Logic.close-menu(); } }
+                            MenuCaption { text: "Layout"; }
+                            MenuRow { label: "Reset layout"; clicked => { PanelLogic.reset(); Logic.close-menu(); } }
+                            MenuRow { label: "Step debugger layout"; clicked => { PanelLogic.preset(3); Logic.close-menu(); } }
+                            MenuRow { label: "Test debugger layout"; clicked => { PanelLogic.preset(1); Logic.close-menu(); } }
                             MenuRow { label: "Investigation layout"; clicked => { PanelLogic.preset(2); Logic.close-menu(); } }
-                            MenuRow { label: "Trace debugger layout (sevm)"; clicked => { PanelLogic.preset(3); Logic.close-menu(); } }
-                            MenuRow { label: "Reset layout / Bring panels back"; clicked => { PanelLogic.reset(); Logic.close-menu(); } }
-                            MenuRow { label: "Show Navigation"; clicked => { PanelLogic.dock("navigation", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show Document"; clicked => { PanelLogic.dock("document", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show Call Result"; clicked => { PanelLogic.dock("call_result", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show Storage"; clicked => { PanelLogic.dock("storage", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show debugger Code"; clicked => { PanelLogic.dock("debug_code", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show debugger Inspector"; clicked => { PanelLogic.dock("debug_inspector", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show debugger Low-level"; clicked => { PanelLogic.dock("debug_inspection", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show debugger Session"; clicked => { PanelLogic.dock("debug_session", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show Console"; clicked => { PanelLogic.dock("console", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show Logs"; clicked => { PanelLogic.dock("logs", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show Jobs"; clicked => { PanelLogic.dock("jobs", -1); Logic.close-menu(); } }
-                            MenuRow { label: "Show Investigation"; clicked => { InvestigationLogic.open(); Logic.close-menu(); } }
+                            MenuCaption { text: "Show a panel"; }
+                            MenuRow { label: "Navigation"; clicked => { PanelLogic.dock("navigation", -1); Logic.close-menu(); } }
+                            MenuRow { label: "Document"; clicked => { PanelLogic.dock("document", -1); Logic.close-menu(); } }
+                            MenuRow { label: "Response"; clicked => { PanelLogic.dock("call_result", -1); Logic.close-menu(); } }
+                            MenuRow { label: "Storage"; clicked => { PanelLogic.dock("storage", -1); Logic.close-menu(); } }
+                            MenuRow { label: "Logs"; clicked => { PanelLogic.dock("logs", -1); Logic.close-menu(); } }
+                            MenuRow { label: "Jobs"; clicked => { PanelLogic.dock("jobs", -1); Logic.close-menu(); } }
+                            if AppData.activity == 4 && AppData.debugger-mode == 1: VerticalLayout {
+                                MenuRow { label: "Code"; clicked => { PanelLogic.dock("debug_code", -1); Logic.close-menu(); } }
+                                MenuRow { label: "Variables"; clicked => { PanelLogic.dock("debug_inspector", -1); Logic.close-menu(); } }
+                                MenuRow { label: "Stack and memory"; clicked => { PanelLogic.dock("debug_inspection", -1); Logic.close-menu(); } }
+                                MenuRow { label: "Session"; clicked => { PanelLogic.dock("debug_session", -1); Logic.close-menu(); } }
+                                MenuRow { label: "Console"; clicked => { PanelLogic.dock("console", -1); Logic.close-menu(); } }
+                            }
                         }
                     }
                 }
@@ -1561,7 +1546,7 @@ export component MainWindow inherits Window {
                     alignment: start;
                     spacing: 0.75rem;
                     open-project := IconButton { icon: @image-url("icons/folder.svg"); label: "Open Project / Folder"; primary: true; enabled: !AppData.folder-picker-busy && !AppData.project-opening; clicked => { Logic.open-folder(); } }
-                    IconButton { icon: @image-url("icons/search.svg"); label: "Investigation / Open for Analysis"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { InvestigationLogic.open(); } }
+                    IconButton { icon: @image-url("icons/search.svg"); label: "Investigate without a project"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { InvestigationLogic.open(); } }
                     IconButton { icon: @image-url("icons/plug.svg"); label: "Automation / AI Access"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { AutomationLogic.open(); } }
                     IconButton { icon: @image-url("icons/power.svg"); label: "Quit Chasm"; enabled: !AppData.project-opening && !AppData.folder-picker-busy; clicked => { Logic.quit(); } }
                 }

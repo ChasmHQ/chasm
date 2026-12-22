@@ -276,6 +276,21 @@ export component MenuRow inherits ActionControl {
     }
 }
 
+// Names a group of rows inside a menu.
+export component MenuCaption inherits Rectangle {
+    in property <string> text;
+    height: 1.5rem;
+    Text {
+        x: 0.75rem;
+        height: parent.height;
+        text: root.text;
+        color: Theme.faint;
+        font-size: 0.6875rem;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+}
+
 export component SideHeader inherits Rectangle {
     in property <string> title;
     in property <string> trailing;
