@@ -71,7 +71,7 @@ worker/oracle tests, not to run the native worker.
 
 | Area | Files |
 |---|---|
-| App shell, render loop, project boot | `mod.rs` (`launch`, `boot`, `wire`, `render`, `paint`), `session.rs` (`DesktopState`) |
+| App shell, render loop, project boot | `mod.rs` (`launch`), `boot.rs` (Anvil, gateway, saved state), `wire.rs` (callbacks), `render.rs` (`render`, `paint`), `session.rs` (`DesktopState`) and `session/` (deployments, compile report, `cast`, chain lookups, debugger client, settings) |
 | Docking panes and layout | `layout.rs`, `panels.rs` |
 | Contracts: requests, results, storage, deploy in place | `native_contract.rs`, `contract_service.rs` (signing, preflight, revert decoding), `call_result.rs`, `request_form.rs`, `storage_layout.rs`, `deployment.rs`, `templates.rs` (ERC20/ERC721/Ownable) |
 | Explorer, History, Timeline | `chain_read.rs`, `history.rs` + `native_history.rs`, `chain_tools.rs` + `native_chain.rs`, `address_book.rs` |
@@ -109,7 +109,7 @@ shallow clone). solc binaries are managed by svm.
 - A property named `row` conflicts with `ActionControl`; use another name.
 - An element cannot set both `height` and `min-height` (or `width` and `min-width`).
 - Ids inside an `if` cannot be referenced from outside it.
-- Rebuilding a `ModelRc` every paint recreates its `LineEdit`s and drops keyboard focus. Reuse the model with `mod.rs::keep_rows`.
+- Rebuilding a `ModelRc` every paint recreates its `LineEdit`s and drops keyboard focus. Reuse the model with `render.rs::keep_rows`.
 - Feed widths that depend on the viewport from Rust (`PanelData.viewport-width`, `TraceData.window-width/height`) to avoid binding loops.
 - Work that walks every trace step (gas profile, locals) runs only while its tab is shown; locals resume from checkpoints.
 - Read-only text uses `SelectableText` (`text-cursor-width: 0`).
