@@ -12,3 +12,4 @@ current design, read `CLAUDE.md`, `DEBUGGER.md`, `AI_CONTROL.md` and `CHANGELOG.
 | NATIVE_PARITY.md | Web-to-native parity checklist (M0-M12) |
 | UI_BRANCH_REVIEW.md | Comparison with the upstream web UI branch |
 | WEB_DEBUGGER.md | The removed browser debugger integration |
+| NATIVE_CHANGES.md | The detailed changelog of the native app, before it was shortened |

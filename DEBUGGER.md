@@ -1,6 +1,6 @@
 # Debugger
 
-In the **Debugger** sidebar, choose **Last transaction or call** or **Choose a transaction** for the native opcode tracer. It lets you step backward through recorded state without rerunning the transaction. Solidity lines appear only where the debugger can match running code to a source map. **Captures and Foundry tests** opens a separate worker; native traces do not need it.
+In the **Debugger** sidebar, choose **Last transaction or call** or **Choose a transaction** for the native opcode tracer. It lets you step backward through recorded state without rerunning the transaction. Solidity lines appear only where the debugger can match running code to a source map. **Foundry test or capture** opens a separate worker; native traces do not need it.
 
 ## Open something to debug
 
@@ -40,9 +40,9 @@ The status line names the file after each recording. The file holds the node's o
 
 The Debugger start screen lists them under **Saved traces**, newest first, with **Show in folder** and **Delete**. `.chasm/` is ignored by git. A `contracts.attach` ABI is used only when the document and target artifact identities still match; on another network the code the frame ran must also match the contract's runtime. When any bound address cannot be trusted, name-based ABI fallback is disabled for the trace, so other frames can lose decoded names too.
 
-The **offline engine** (*Captures and Foundry tests*) understands Ethereum mainnet only. On another chain use the native trace, or export a capture and inspect it here with that limitation in mind.
+The **test debugger** (*Foundry test or capture*) understands Ethereum mainnet only. On another chain use the native trace, or export a capture and inspect it here with that limitation in mind.
 
-The offline engine (*Captures and Foundry tests*) saves a paused replay with **Save capture** to `.chasm/captures/<unix time>-<label>.json` (a `chasm-fork-capture` bundle: plan, baseline and the remote-state witness, without RPC credentials). With *Offline capture* selected, the saved captures are listed; **Open** uploads one to the local gateway and **Start offline capture** replays it without the network. *Synthetic* uses `debugger/examples/mainnet/synthetic-replay.json`. *Withdrawal lab* uses the capture and build info in `debugger/examples/web-debugger/`. Both ship with the offline worker. Synthetic and Foundry test runs have no replay baseline, so there is nothing to save; a Foundry test run is debugged live and is gone when the session closes. API: `debugger.capture.save`, `debugger.capture.open {name}`; `debugger.state` lists `captures`.
+The test debugger (*Foundry test or capture*) saves a paused replay with **Save capture** to `.chasm/captures/<unix time>-<label>.json` (a `chasm-fork-capture` bundle: plan, baseline and the remote-state witness, without RPC credentials). With *Saved capture* selected, the saved captures are listed; **Open** uploads one to the local gateway and **Start capture** replays it without the network. *Synthetic* uses `debugger/examples/mainnet/synthetic-replay.json`. *Withdrawal lab* uses the capture and build info in `debugger/examples/web-debugger/`. Both ship with the offline worker. Synthetic and Foundry test runs have no replay baseline, so there is nothing to save; a Foundry test run is debugged live and is gone when the session closes. API: `debugger.capture.save`, `debugger.capture.open {name}`; `debugger.state` lists `captures`.
 
 The source pane matches running code against workspace builds, added Foundry builds and available Sourcify programs. If there is no matching program or source location for a recorded step, inspect the opcodes instead.
 
@@ -118,7 +118,7 @@ trace ends there.
 - Splitters expose an accessible slider name and value and support arrow keys along their resizing axis. Blocked splitters ignore pointer, keyboard and accessibility actions. Slint's native tooltip is hover-triggered; keyboard-focus tooltip visibility and screen-reader behavior have not yet been verified in a native Windows session. An ignored Windows UI Automation fixture is available to check the production controls in a contained test child, but the native UIA fixture has not been run. It requires explicit opt-in and a dedicated interactive test session, not the user's active desktop. Compiling it does not establish that Windows UIA or a screen reader exposed the controls correctly. The separate synthetic accessibility metadata test `accessible_panel_controls_expose_state_and_guard_actions` requires `SLINT_EMIT_DEBUG_INFO=1` at build time and a rebuilt test binary; setting it only when running the test does not supply Slint element metadata. Neither fixture's result was verified for this documentation update.
 
   In a **dedicated interactive Windows test session**, from the Chasm directory, set `CHASM_UIA_ISOLATED_SESSION=I_ACCEPT_NATIVE_UI_WINDOW` for the test process and run `powershell -NoProfile -ExecutionPolicy Bypass -File ../.review-scripts/cargo-limited.ps1 test --features staging --bin chasm-desktop-stage native_uia_in_contained_child --offline -j 8 -- --ignored`. The fixture minimizes and restores only its verified child window, then reacquires its UIA subtree and checks roles, focus and actions. It does not test Narrator, physical keyboard navigation, or application flows. After the fixture, verify Narrator separately in the same dedicated session: tab through the debugger controls, check the splitter's name and value before and after resizing, then float a panel and verify focus on minimize, restore and close. Do not run these checks on the active desktop. Use the appropriate wrapper path if your checkout is elsewhere.
-- **Panels > Trace debugger layout (sevm)** arranges them like the sevm TUI: opcodes left, source in the middle, machine state right, console below.
+- **Panels > Step debugger layout** arranges them like the sevm TUI: opcodes left, source in the middle, machine state right, console below.
 
 ## Console
 
@@ -178,7 +178,7 @@ A condition compares numbers, stack words (`$0` is the top, or `stack[i]`), `pc`
 
 `compare <file>` compares the open trace with one saved in `.chasm/traces/`. It reports the first step where the two take different paths (by code, pc and call depth), with the source line and frame of each. Then it lists the outcome and gas of both, and every storage slot (by name when the layout knows it) and balance whose net change differs.
 
-The recorded trace is read-only. `set` and Keep belong to the offline engine, which runs its own VM.
+The recorded trace is read-only. `set` and Keep belong to the test debugger, which runs its own VM.
 
 ### Storage at any step
 
@@ -212,13 +212,13 @@ AI clients with the `debug` scope use the same commands:
 - `ui.panel` with `pane` = `trace_ops`, `trace_state` or `trace_console` and `action` = `dock` (with `zone`), `float` or `hide`; `action` = `preset` with `pane` = `tracing` applies the sevm layout. `app.state` lists each pane's placement under `layout.panes`.
 - `debugger.state` `trace.calls` lists the call tree (while the Calls tab, `tab: 3`, is shown).
 - `debugger.trace.view` with any of `opcodes`, `state`, `console`, `compact` (booleans), `tab` (0 Stack, 1 Memory, 2 Storage, 3 Calls, 4 Variables, 5 Gas) and `opcodes_width`, `state_width`, `console_height` (px). `debugger.state` `trace.variables` and `trace.gas` are filled while their tab is shown.
-- `debugger.capture.save` and `debugger.capture.open` with `{"name": "<file>.json"}` for the offline engine's captures (see below).
+- `debugger.capture.save` and `debugger.capture.open` with `{"name": "<file>.json"}` for the test debugger's captures (see below).
 - `debugger.trace.open_saved` with `{"name": "<file>.json"}`, a name from `debugger.state` `trace.saved`.
 - The `debugger.state` query returns the trace position under `trace`.
 
-## Offline engine
+## Test debugger
 
-*Captures and Foundry tests* in the Debugger sidebar opens the separate sevm
+*Foundry test or capture* in the Debugger sidebar opens the separate sevm
 engine. It replays capture files and runs trusted Foundry tests. By default the gateway
 uses the bundled Rust worker through `chasm-web-debugger/1`; if it is missing or fails,
 Chasm reports that error and does not silently switch back to Python. `--debugger-native`
@@ -238,7 +238,7 @@ selects an interpreter directly, while `--debugger-legacy-python` selects
 For a chain supplied by an event organizer, **Investigation → Remote RPC** reads public
 block and account summaries from a process-local environment alias. It does not start an
 Anvil fork, rebind the workspace, import a signer, or create a debugger capture. See
-[Inspect an event-provided RPC](README.md#inspect-an-event-provided-rpc) for the distinction
+[Inspect an event-provided RPC](docs/USER_GUIDE.md#inspect-an-event-provided-rpc) for the distinction
 between inspecting the remote chain and debugging on a local fork.
 
 The node's recorded-trace debugger remains separate and read-only: its backward navigation
@@ -328,7 +328,7 @@ worker protocol does not currently expose.
 
 ### Foundry tests
 
-*Trusted Foundry* runs a test file inside the workspace (its folder needs a `foundry.toml` with a pinned, installed solc).
+*Foundry test* runs a test file inside the workspace (its folder needs a `foundry.toml` with a pinned, installed solc).
 
 - **Breakpoints (optional)**, comma separated: `Vault.sol:42`, `*0x1a4` or a function name. They are set before the test's first step.
 - **Pause at the test's first line** (default) or **Run to the first breakpoint**.

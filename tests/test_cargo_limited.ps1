@@ -304,14 +304,14 @@ try {
         Assert-Case (-not (Test-Path -LiteralPath $result.CargoPath)) "invalid cap '$($invalidCaps[$i])' must not launch cargo" $result
     }
 
-    $readme = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'README.md'))
+    $readme = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'docs\DEVELOPMENT.md'))
     $section = $readme.IndexOf('In Windows PowerShell 5.1', [StringComparison]::Ordinal)
     if ($section -lt 0) {
-        $failures.Add('PowerShell build instructions were not found in README')
+        $failures.Add('PowerShell build instructions were not found in docs/DEVELOPMENT.md')
     } else {
         $block = [regex]::Match($readme.Substring($section), '(?s)```powershell\r?\n(.*?)\r?\n```')
         if (-not $block.Success) {
-            $failures.Add('PowerShell build block was not found in README')
+            $failures.Add('PowerShell build block was not found in docs/DEVELOPMENT.md')
         } else {
             $parseErrors = $null
             [System.Management.Automation.Language.Parser]::ParseInput($block.Groups[1].Value, [ref]$null, [ref]$parseErrors) | Out-Null

@@ -11,7 +11,7 @@ inspect contracts. It can also fork a live chain and debug real transactions.
 
 There is no web UI any more. The React/Vite app, `ui/`, the Axum API server
 and the file watcher were removed. The only HTTP servers are:
-- the debugger gateway on `127.0.0.1:3000` (another free port when that is taken), used internally by the offline sevm engine;
+- the debugger gateway on `127.0.0.1:3000` (another free port when that is taken), used internally by the test debugger;
 - the opt-in local control API for AI clients.
 
 ## Build and run
@@ -24,6 +24,7 @@ Prerequisites: Rust, Foundry (`anvil`, `cast`, `forge`) in PATH, and Git (to ins
 cargo build              # debug desktop build
 cargo run -- ./contracts # open a workspace folder
 cargo test               # Rust test suite; does not run the Python live desktop flows
+python tests/live/ui_flows.py  # clicks through the real app (Windows); see tests/live/README.md
 cargo build --release    # build the desktop release; build the payload with --release too
 ```
 
@@ -74,8 +75,8 @@ worker/oracle tests, not to run the native worker.
 | Docking panes and layout | `layout.rs`, `panels.rs` |
 | Contracts: requests, results, storage, deploy in place | `native_contract.rs`, `contract_service.rs` (signing, preflight, revert decoding), `call_result.rs`, `request_form.rs`, `storage_layout.rs`, `deployment.rs`, `templates.rs` (ERC20/ERC721/Ownable) |
 | Explorer, History, Timeline | `chain_read.rs`, `history.rs` + `native_history.rs`, `chain_tools.rs` + `native_chain.rs`, `address_book.rs` |
-| Step debugger (the main one) | `trace_debug.rs` (session, stepping, slot naming), `native_trace.rs` (record/save/render, fork replay node), `trace_console.rs`, `trace_locals.rs` (Solidity locals from the AST), `gas_profile.rs`, `sourcify.rs` (verified source on forks) |
-| Offline sevm engine | `native_debugger.rs`, `debug_session.rs`, `debug_transport.rs`, `console.rs`, `captures.rs` (saved captures) |
+| Step debugger (recorded traces) | `trace_debug.rs` (session, stepping, slot naming), `native_trace.rs` (record/save/render, fork replay node), `trace_console.rs`, `trace_locals.rs` (Solidity locals from the AST), `gas_profile.rs`, `sourcify.rs` (verified source on forks) |
+| Test debugger (live sevm sessions) | `native_debugger.rs`, `debug_session.rs`, `debug_transport.rs`, `console.rs`, `captures.rs` (saved captures) |
 | Macros | `macro_model.rs`, `macro_form.rs`, `macro_runner.rs`, `macro_backend.rs`, `macro_adapter.rs`, `native_macro.rs` |
 | Compiler, libraries, fork (RPC presets, chain names) | `toolchain.rs` + `native_toolchain.rs` |
 | Palette, notices | `native_palette.rs`, `notice_action.rs` |
@@ -89,7 +90,7 @@ All under `.chasm/`, which `.gitignore` excludes:
 - `history.jsonl`: every Send/Simulate (public addresses only).
 - `traces/*.json`: recorded step-debugger sessions; they reopen without the node.
 - `sources/<chain>/<address>.json`: Sourcify answers (verified or not) for forked contracts.
-- `captures/*.json`: offline-engine replays (`chasm-fork-capture`), reopened offline.
+- `captures/*.json`: test-debugger replays (`chasm-fork-capture`), reopened offline.
 - `desktop-settings.json`: the layout. Macro libraries live alongside it.
 
 Libraries install once per machine into `~/.chasm/lib/<id>@<tag>` (git

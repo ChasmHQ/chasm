@@ -8,12 +8,31 @@ mock-only `test_runner_safety.py` exercises its cleanup and fail-closed guards.
 
 A separate ignored Windows test, `desktop::native_debugger::gui_e2e::native_offline_gui_in_owned_subprocess`, exercises start, stepping, breakpoint, memory inspection, evaluation, finish, a new session and cancellation through Slint callbacks, the gateway and native worker on a test-owned port-0 listener. It uses offline fixtures and a test-owned Job. It requires the staged native worker and an already installed `~/.solcx/solc-v0.8.28/solc.exe`, which it copies into its temporary workspace. It does not exercise Anvil, production bootstrap, a visual display, or a system installation.
 
+`ui_flows.py` is the suite to run. It clicks through the real app and checks the results:
+
+```bash
+SLINT_EMIT_DEBUG_INFO=1 cargo test --locked --no-run
+cargo build --locked
+python tests/live/ui_flows.py            # every flow, a few minutes
+python tests/live/ui_flows.py contract   # one flow
+```
+
+| Flow | Checks |
+|---|---|
+| `contract` | deploy, send, revert, debug tabs, storage, cheats, history, macro, then close and reopen |
+| `debugger` | the failing line and opcode are in view, small windows, floating panels |
+| `pages` | every page and menu, compile errors, custom errors, 150% zoom |
+| `keystore` | creates an encrypted keystore in the session folder |
+| `busy_ports`, `no_foundry` | what happens when a port is taken or Foundry is missing |
+| `foundry` | a Foundry project and Trusted Foundry Build |
+| `fork` | a network profile that forks a second local Anvil on port 18545 |
+
 `ux.py` drives the production UI headlessly: real pointer and key events, a real
 Anvil, gateway and compiler, and PNG screenshots of each step. The window lives inside
 the ignored test `desktop::ux_driver_tests::ux_session`, with a disposable workspace,
 keystore and case folder. It refuses to start while port 3000 or 8545 is taken. Build
 the test binary with `SLINT_EMIT_DEBUG_INFO=1` (elements are found by accessible name),
-then use `Session` from your own script; its docstring has an example. It renders in
+then use `Session` from your own script, as `ui_flows.py` does. It renders in
 software, so it does not cover the native window, the GPU renderer or screen readers.
 
 End-to-end flows that drive a real Chasm window through the local control
