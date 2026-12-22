@@ -51,7 +51,9 @@ def test_launch_breakpoints_apply_before_the_first_step(worker, tmp_path):
     status = started["status"]
     assert status["stopped"] and status["location"]["line"] == 6, status
     lines = started["panes"]["output"]["lines"]
-    assert any(line.startswith("breakpoint ") and "Steps.t.sol" in line for line in lines), lines
+    assert any(
+        line.startswith("breakpoint ") and "Steps.t.sol" in line for line in lines
+    ), lines
     assert any("'Nope.sol:1' not set" in line for line in lines), lines
     finished = worker.result("navigate", {"action": "continue"})
     assert finished["status"]["finished"]
@@ -62,7 +64,9 @@ def test_the_default_pauses_at_the_test_entry(worker, tmp_path):
     paused = worker.result(
         "start", {"mode": "foundry", "target_path": str(target), "match": "testOne"}
     )
-    assert paused["status"]["stopped"] and paused["status"]["location"]["line"] == 5, paused["status"]
+    assert paused["status"]["stopped"] and paused["status"]["location"]["line"] == 5, (
+        paused["status"]
+    )
 
 
 def test_a_run_without_stops_says_why_it_finished(worker, tmp_path):

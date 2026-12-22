@@ -1,0 +1,68 @@
+name: Test the desktop app
+
+on:
+  push:
+    branches: [main, native-ui]
+    paths-ignore: ['**.md', 'screenshots/**', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'screenshots/**', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The generated UI is one very large module; without debug info it needs far less memory.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "3"
+  # Element lookup in the UI tests needs it at build time.
+  SLINT_EMIT_DEBUG_INFO: "1"
+  RUST_MIN_STACK: "67108864"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: "3.12"
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libgl-dev fonts-dejavu
+      # Some gateway tests still compare against the legacy Python worker.
+      - run: uv sync --project debugger --locked
+      - name: Test the native debugger
+        run: cargo test --locked --manifest-path native-debugger/Cargo.toml -p chasm-revm-debugger
+      - name: Test the app
+        run: cargo test --locked --bin chasm
+      - name: Check the installers
+        run: uv run --no-project python tests/test_installer_safety.py
+      - name: Run the UI flows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --bin chasm
+          uv run --no-project python tests/live/ui_flows.py --shots ui-shots
+      - uses: actions/upload-artifact@v4
+        if: failure() && runner.os == 'Windows'
+        with:
+          name: ui-screenshots
+          path: ui-shots
+          if-no-files-found: ignore

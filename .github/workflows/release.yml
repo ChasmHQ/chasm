@@ -1,0 +1,75 @@
+name: Build release packages
+
+# A version tag builds every package and attaches them to a draft release.
+# install.sh and install.ps1 download from the latest published release, so
+# nothing reaches users until a maintainer publishes the draft.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, platform: windows-x64, archive: zip }
+          - { os: macos-latest, platform: macos-arm64, archive: tar.gz }
+          # The oldest supported runner keeps the glibc requirement low.
+          - { os: ubuntu-22.04, platform: linux-x64, archive: tar.gz }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: "3"
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libgl-dev
+      - run: cargo build --release --locked --manifest-path native-debugger/Cargo.toml -p chasm-revm-debugger --bins
+      - run: cargo build --release --locked --bin chasm
+      - name: Assemble the package
+        if: runner.os != 'Windows'
+        run: bash package.sh --version "$VERSION"
+      - name: Assemble the package
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\package.ps1 -Version $env:VERSION
+      # The installers ask for a name without the version.
+      - name: Name the archive for the installers
+        run: |
+          mkdir upload
+          cp "dist/chasm-$VERSION-${{ matrix.platform }}.${{ matrix.archive }}" "upload/chasm-${{ matrix.platform }}.${{ matrix.archive }}"
+          cp "dist/chasm-$VERSION-${{ matrix.platform }}.${{ matrix.archive }}.sha256" "upload/chasm-${{ matrix.platform }}.${{ matrix.archive }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chasm-${{ matrix.platform }}
+          path: upload
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: upload
+          merge-multiple: true
+      - run: gh release create "$TAG" upload/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chasm $TAG" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
