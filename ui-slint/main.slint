@@ -973,7 +973,8 @@ export component MainWindow inherits Window {
     accessible-role: region;
     accessible-label: root.panel-host ? PanelData.pane-id : "Chasm workspace";
     preferred-width: root.panel-host ? 900px : 1360px;
-    preferred-height: root.panel-host ? 650px : 820px;
+    // Fits above the taskbar on a 1536x864 laptop screen.
+    preferred-height: root.panel-host ? 650px : 720px;
     min-width: root.panel-host ? 420px : 1180px;
     min-height: root.panel-host ? 260px : 720px;
     background: Theme.canvas;
