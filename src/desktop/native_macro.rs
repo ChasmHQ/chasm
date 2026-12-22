@@ -123,6 +123,8 @@ struct Library {
     failed: bool,
     error: String,
     status: String,
+    /// `status` describes the latest run rather than the draft.
+    run_status: bool,
 }
 
 impl Default for Library {
@@ -139,6 +141,7 @@ impl Default for Library {
             failed: false,
             error: String::new(),
             status: String::new(),
+            run_status: false,
         }
     }
 }
@@ -167,12 +170,19 @@ impl Library {
         self.failed = true;
         self.error = text.into();
         self.status.clear();
+        self.run_status = false;
     }
 
     fn set_status(&mut self, text: &str) {
         self.failed = false;
         self.error.clear();
         self.status = text.into();
+        self.run_status = false;
+    }
+
+    fn set_run_status(&mut self, text: &str) {
+        self.set_status(text);
+        self.run_status = true;
     }
 
     fn select(&mut self, index: i32) {
@@ -583,13 +593,14 @@ fn refresh_all(controller: &Arc<Controller>) {
             .map(|host| host.weak.clone())
             .collect::<Vec<_>>()
     });
-    let (workspace_current, node_available) = {
+    let (workspace_current, node_available, block) = {
         let state = controller.state.lock().unwrap();
         (
             state.workspace_ready
                 && !state.transition_pending()
                 && state.workspace_epoch == controller.workspace_epoch,
             controller.node_available(&state),
+            state.block_number,
         )
     };
     let backend = controller.executor.lock().unwrap().is_some();
@@ -597,6 +608,7 @@ fn refresh_all(controller: &Arc<Controller>) {
     let library = controller.library.lock().unwrap();
     for weak in hosts {
         if let Some(ui) = weak.upgrade() {
+            ui.global::<super::AppData>().set_block_label(format!("block {block}").into());
             project(
                 &ui,
                 &library,
@@ -1502,7 +1514,7 @@ fn start_run(controller: &Arc<Controller>, dry_run: bool) {
             started: Instant::now(),
         });
         library.selected_run = None;
-        library.set_status(if dry_run {
+        library.set_run_status(if dry_run {
             "Dry run in progress."
         } else {
             "Macro run in progress."
@@ -1526,7 +1538,17 @@ fn start_run(controller: &Arc<Controller>, dry_run: bool) {
             Ok(result) => result,
             Err(_) => Err(ExecutionFailure::Failed),
         };
-        let _ = slint::invoke_from_event_loop(move || finish_run(&held, &run_id, result));
+        let rpc = held.state.lock().unwrap().rpc.clone();
+        let head = super::chain_tools::block_number(&rpc).await.ok();
+        let _ = slint::invoke_from_event_loop(move || {
+            {
+                let mut state = held.state.lock().unwrap();
+                if let Some(block) = head.filter(|_| state.rpc == rpc) {
+                    state.block_number = block;
+                }
+            }
+            finish_run(&held, &run_id, result);
+        });
     });
 }
 
@@ -1651,6 +1673,7 @@ fn finish_run(
         } else {
             match result {
                 Ok(output) if valid_output(&run, &output) => {
+                    let outcome = format!("{}. {}", run_status(output.report.status), macro_runner::chain_effect(&output.report));
                     library.runs.push_front(StoredRun {
                         id: run.id.clone(),
                         macro_id: run.macro_id,
@@ -1662,7 +1685,7 @@ fn finish_run(
                     });
                     library.runs.truncate(MAX_RUNS);
                     library.selected_run = Some(run.id);
-                    library.set_status("Run finished. Review its status and evidence.");
+                    library.set_run_status(&outcome);
                 }
                 Ok(_) => library
                     .set_error("The execution adapter returned an invalid or oversized report."),
@@ -1994,6 +2017,7 @@ fn project(
             .into(),
     );
     data.set_status(library.status.clone().into());
+    data.set_run_status(library.run_status);
     data.set_loading(false);
     data.set_failed(library.failed);
     data.set_error(library.error.clone().into());

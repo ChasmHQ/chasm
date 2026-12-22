@@ -67,8 +67,25 @@ fn generic_document_placeholder_does_not_duplicate_floating_owner() {
 #[test]
 fn per_owner_presentation_uses_the_requested_document() {
     let mut state = fixture();
-    state.documents[0].contract_view.storage = "first storage".into();
-    state.documents[1].contract_view.storage = "second storage".into();
+    // Storage shows only for a compiled artifact bound to the current network.
+    state.build_state = super::super::session::BuildState::Ready;
+    let raw = serde_json::json!({"type": "compile_success", "contracts": [
+        {"name": "Bank A", "artifact": {"abi": [], "bytecode": {"object": "6000"}}},
+        {"name": "Bank B", "artifact": {"abi": [], "bytecode": {"object": "6001"}}}
+    ]});
+    state.contracts = super::super::session::contracts_from_compile(&raw.to_string()).unwrap();
+    for (index, storage) in ["first storage", "second storage"].into_iter().enumerate() {
+        let id = Some(super::super::contract_state::ArtifactId(format!("artifact-{index}")));
+        state.contracts[index].artifact_id = id.clone();
+        let network_epoch = state.network_epoch;
+        let doc = &mut state.documents[index];
+        doc.artifact_id = id.clone();
+        doc.contract_view.target = Some(super::super::contract_state::Target {
+            artifact_id: id, contract: doc.title.clone(), address: format!("0x{}", "11".repeat(20)),
+            deployment_id: None, network_epoch,
+        });
+        doc.contract_view.storage = storage.into();
+    }
     let first = PaneId::new(PaneKind::Storage, Some(state.documents[0].id.clone()));
     let projected = projection(&state, Some(&first));
     assert_eq!(projected.2, state.documents[0].id);
@@ -78,6 +95,8 @@ fn per_owner_presentation_uses_the_requested_document() {
     let projected = projection(&state, Some(&missing));
     assert!(projected.2.is_empty());
     assert_ne!(projected.6.storage_output.as_str(), "second storage");
+    state.build_state = super::super::session::BuildState::Failed;
+    assert!(projection(&state, Some(&first)).6.storage_output.is_empty(), "stale storage must stay hidden");
 }
 
 #[test]

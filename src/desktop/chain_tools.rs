@@ -44,6 +44,12 @@ pub async fn call(rpc: &str, method: &str, params: Value) -> Result<Value, Strin
     Ok(value["result"].clone())
 }
 
+/// The node's current block number.
+pub async fn block_number(rpc: &str) -> Result<u64, String> {
+    let block = call(rpc, "eth_blockNumber", json!([])).await?;
+    block.as_str().and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()).ok_or_else(|| "The node returned no block number.".into())
+}
+
 /// Snapshot id and the block it was taken at.
 pub async fn snapshot(rpc: &str) -> Result<(String, u64), String> {
     let id = call(rpc, "evm_snapshot", json!([])).await?;

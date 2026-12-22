@@ -1208,6 +1208,7 @@ impl DesktopState {
         view.storage_raw = None;
         view.storage_busy = false;
         view.storage_status.clear();
+        view.reverted_call = None;
         view.call_status.clear();
         self.address_input = address;
         self.call_output.clear();
@@ -1882,6 +1883,7 @@ impl DesktopState {
             // Drafts belong to one function: arguments or a value left from the
             // previous function would make the next call fail. A draft typed
             // before any function was chosen is kept.
+            view.forget_revert();
             if view.selected_function >= 0 {
                 view.arguments.clear();
                 // The status line described the previous function's call.
@@ -3440,6 +3442,7 @@ mod tests {
 
     fn deployment_state() -> DesktopState {
         let mut state = DesktopState::new(PathBuf::from("."), 1.0);
+        state.build_state = BuildState::Ready;
         state.contracts = contracts_from_compile(
             &json!({
                 "type": "compile_success",
@@ -3760,6 +3763,11 @@ mod tests {
         state.use_anvil_key(0);
         assert!(state.deployment_can_submit());
         assert!(state.deployment_problem().is_empty());
+        for build in [BuildState::NotBuilt, BuildState::Compiling, BuildState::Failed] {
+            state.build_state = build;
+            assert!(!state.deployment_can_submit(), "only a finished compile may deploy");
+        }
+        state.build_state = BuildState::Ready;
         assert!(state.edit_constructor_argument(1, "not a uint".into()));
         assert!(!state.deployment_can_submit());
         assert!(state.deployment_problem().contains("limit"));
@@ -3878,6 +3886,7 @@ mod tests {
             "bytecode": {"object": "6000"}, "abi": []
         }}]});
         let mut state = DesktopState::new(PathBuf::from("."), 1.0);
+        state.build_state = BuildState::Ready;
         state.contracts = contracts_from_compile(&raw.to_string()).unwrap();
         assert!(state.contracts[0].constructor.is_none());
         assert!(state.contracts[0].constructor_error.is_none());

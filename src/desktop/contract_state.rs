@@ -65,6 +65,8 @@ pub struct ContractView {
     pub mapping_key: String,
     pub call_generation: u64,
     pub result_generation: u64,
+    /// `revision` of the inputs that produced `result`.
+    pub result_revision: u64,
     pub call_status: String,
     /// eth_call object of the last Send that reverted before broadcast, so
     /// the step debugger can replay it. Cleared when the next call starts.
@@ -92,6 +94,20 @@ impl ContractView {
             ..Default::default()
         }
     }
+
+    /// The request inputs changed: a completion for the old inputs no longer
+    /// applies, and neither does the revert they caused. An unknown or pending
+    /// outcome stays visible, because it warns before a retry.
+    pub fn inputs_changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.forget_revert();
+    }
+
+    pub fn forget_revert(&mut self) {
+        if self.reverted_call.take().is_some() {
+            self.call_status.clear();
+        }
+    }
 }
 
 pub fn new_document_id() -> String {
@@ -105,6 +121,19 @@ pub fn new_document_id() -> String {
 mod tests {
     use super::ArtifactId;
     use serde_json::json;
+
+    #[test]
+    fn editing_inputs_forgets_a_revert_but_keeps_an_unknown_outcome() {
+        let mut view = super::ContractView::new(None);
+        view.reverted_call = Some(json!({"data": "0x"}));
+        view.call_status = "Reverted before sending: Not owner.".into();
+        view.inputs_changed();
+        assert!(view.reverted_call.is_none() && view.call_status.is_empty());
+        assert_eq!(view.revision, 1);
+        view.call_status = "Outcome unknown. Check the chain and history before retrying.".into();
+        view.inputs_changed();
+        assert!(view.call_status.starts_with("Outcome unknown"), "the retry warning must survive an edit");
+    }
 
     #[test]
     fn artifact_identity_changes_with_provenance_or_abi() {

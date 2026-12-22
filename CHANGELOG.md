@@ -101,6 +101,12 @@ the `ui/` folder and the npm build are gone.
 - No tier can read private keys, mnemonics, passwords or signed payloads. Sensitive actions need local approval.
 
 ### Fixes
+- Input fields follow their value after being edited. **ether to wei** used to convert the amount that would be sent while the field kept showing the typed number; the same applied to constructor, storage-key and macro fields.
+- The block number updates after a deploy, send, macro run, cheat, revert and restored session, not only after Refresh chain.
+- Editing the inputs or choosing another function clears the previous revert message and its **Debug this call**. An unknown or pending outcome stays visible. A result says "inputs changed since" only when they did.
+- The debugger opens with the failing source line and opcode in view, fills Calls, Variables and Gas as soon as their tab is opened, and shows the outcome with the revert reason on its own line.
+- The contract tab shows the sender and a button to choose an account. Wallet lists local accounts before Live Wallet. Result actions have their own row, so a narrow pane no longer cuts them off.
+- Macros show the outcome of a run or dry run instead of the earlier validation message.
 - Local chain, config, keystore and layout persistence bugs.
 - Macro, panel and debugger ownership bugs in the native workspace.
 - Clipped UI, em dashes, edge contrast and the grip glyph.

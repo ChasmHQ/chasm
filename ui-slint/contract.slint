@@ -1,4 +1,4 @@
-import { LineEdit } from "std-widgets.slint";
+import { BoundLineEdit } from "bound-input.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, SideHeader, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -70,6 +70,8 @@ export struct ContractViewData {
     deploy-payable: bool,
     deploy-value: string,
     deploy-value-error: string,
+    // Account that signs or simulates; empty when none is chosen.
+    signer: string,
 }
 
 export global ContractData {
@@ -112,6 +114,7 @@ export global ContractLogic {
     callback amount-edited(string, string, int);
     // Read the field's text as ether and replace it with the wei amount.
     callback field-ether(string, int);
+    callback open-wallet();
     callback slot-edited(string, string);
     callback attach-address-edited(string, string);
     callback read(string);
@@ -268,6 +271,13 @@ component ContractFunctions inherits Rectangle {
     }
 }
 
+component SenderRow inherits HorizontalLayout {
+    in property <string> signer;
+    spacing: 0.375rem;
+    SelectableText { text: root.signer == "" ? "No account selected" : "Sender: \{root.signer}"; color: root.signer == "" ? Theme.warn : Theme.muted; font-size: 0.75rem; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
+    ContractButton { label: root.signer == "" ? "Choose account…" : "Change account…"; clicked => { ContractLogic.open-wallet(); } }
+}
+
 component CompactFunctionPicker inherits VerticalLayout {
     in property <ContractViewData> view;
     in property <string> owner;
@@ -355,6 +365,7 @@ component ContractRequest inherits Rectangle {
                         SelectableText { text: "Connected instance · \{root.view.contract-name}"; font-size: 0.875rem; font-weight: 600; wrap: word-wrap; }
                         SelectableText { text: root.view.address; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.75rem; wrap: word-wrap; }
                         SelectableText { text: "Choose a function, enter its arguments, then read or send."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                        SenderRow { signer: root.view.signer; }
                     }
                     if !root.view.target-bound: VerticalLayout {
                         spacing: 0.375rem;
@@ -362,6 +373,7 @@ component ContractRequest inherits Rectangle {
                         SelectableText { text: "Deploy a new instance below, or attach an existing address in Details."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
                         HorizontalLayout { alignment: start; ContractButton { label: "Attach address…"; clicked => { ContractLogic.section(root.owner, 2); } } }
                         SelectableText { text: "Deploy new instance"; font-weight: 600; wrap: word-wrap; }
+                        SenderRow { signer: root.view.signer; }
                         if root.view.deploy-note != "": SelectableText { text: root.view.deploy-note; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                         for field[index] in root.view.constructor-fields: VerticalLayout {
                             spacing: 0.25rem;
@@ -370,13 +382,12 @@ component ContractRequest inherits Rectangle {
                                 Text { text: field.name; color: Theme.text; font-size: 0.8125rem; min-width: 0px; overflow: elide; horizontal-stretch: 0; vertical-alignment: center; }
                                 Text { text: field.kind; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.75rem; min-width: 0px; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
                             }
-                            LineEdit {
+                            BoundLineEdit {
                                 min-width: 0px;
-                                font-size: 0.8125rem;
                                 enabled: !root.view.deploy-busy;
-                                accessible-label: "Constructor \{field.name} (\{field.kind})";
+                                label: "Constructor \{field.name} (\{field.kind})";
                                 placeholder-text: field.placeholder == "" ? "" : "Example: " + field.placeholder;
-                                text: field.value;
+                                value: field.value;
                                 edited => { ContractLogic.constructor-edited(root.owner, index, self.text); }
                             }
                             if field.hint != "": Text { text: field.hint; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
@@ -385,13 +396,12 @@ component ContractRequest inherits Rectangle {
                         if root.view.deploy-payable: VerticalLayout {
                             spacing: 0.25rem;
                             Text { text: "Deployment value (wei)"; color: Theme.text; font-size: 0.8125rem; }
-                            LineEdit {
+                            BoundLineEdit {
                                 min-width: 0px;
-                                font-size: 0.8125rem;
                                 enabled: !root.view.deploy-busy;
-                                accessible-label: "Deployment value (wei)";
+                                label: "Deployment value (wei)";
                                 placeholder-text: "0";
-                                text: root.view.deploy-value;
+                                value: root.view.deploy-value;
                                 edited => { ContractLogic.deploy-value-edited(root.owner, self.text); }
                             }
                             if root.view.deploy-value-error != "": Text { text: root.view.deploy-value-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
@@ -411,14 +421,13 @@ component ContractRequest inherits Rectangle {
                         }
                         HorizontalLayout {
                             spacing: 0.375rem;
-                            LineEdit {
+                            BoundLineEdit {
                                 min-width: 0px;
                                 horizontal-stretch: 1;
-                                font-size: 0.8125rem;
                                 enabled: !root.view.call-busy;
-                                accessible-label: "\{field.name} (\{field.kind})";
+                                label: "\{field.name} (\{field.kind})";
                                 placeholder-text: field.placeholder == "" ? "" : "Example: " + field.placeholder;
-                                text: field.value;
+                                value: field.value;
                                 edited => { ContractLogic.field-edited(root.owner, index, self.text); }
                             }
                             if field.amount: ContractButton {
@@ -437,14 +446,13 @@ component ContractRequest inherits Rectangle {
                         Text { text: "Value"; color: Theme.text; font-size: 0.8125rem; }
                         HorizontalLayout {
                             spacing: 0.375rem;
-                            LineEdit {
+                            BoundLineEdit {
                                 min-width: 0px;
                                 horizontal-stretch: 1;
-                                font-size: 0.8125rem;
                                 enabled: !root.view.call-busy;
-                                accessible-label: "Call value";
+                                label: "Call value";
                                 placeholder-text: "0";
-                                text: root.view.value-amount;
+                                value: root.view.value-amount;
                                 edited => { ContractLogic.amount-edited(root.owner, self.text, root.view.value-unit); }
                             }
                             for unit[unit-index] in ["wei", "gwei", "ether"]: DockTab {
@@ -457,8 +465,8 @@ component ContractRequest inherits Rectangle {
                         if root.view.value-error != "": Text { text: root.view.value-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
                         if root.view.value-error == "" && root.view.value != "0" && root.view.value-unit != 0: Text { text: "\{root.view.value} wei"; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.75rem; min-width: 0px; overflow: elide; }
                     }
-                    if root.view.target-bound && root.view.read-reason != "": SelectableText { text: "Read / Simulate unavailable: \{root.view.read-reason}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
-                    if root.view.target-bound && root.view.send-reason != "": SelectableText { text: "Send unavailable: \{root.view.send-reason}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                    if root.view.target-bound && root.view.read-reason != "": SelectableText { text: root.view.read-reason == root.view.send-reason ? "Unavailable: \{root.view.read-reason}" : "Read / Simulate unavailable: \{root.view.read-reason}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                    if root.view.target-bound && root.view.send-reason != "" && root.view.send-reason != root.view.read-reason: SelectableText { text: "Send unavailable: \{root.view.send-reason}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
                     if root.view.call-busy || root.view.call-status != "": SelectableText {
                         text: root.view.call-busy ? "Calling contract..." : root.view.call-status;
                         color: root.view.can-debug-call ? Theme.danger : Theme.muted;
@@ -513,6 +521,18 @@ export component ContractResult inherits Rectangle {
                 DockTab { label: "Simple"; selected: root.view.result-view == 0; clicked => { ContractLogic.result-view(root.owner, 0); } }
                 DockTab { label: "Raw JSON"; selected: root.view.result-view == 1; clicked => { ContractLogic.result-view(root.owner, 1); } }
                 DockTab { label: "Trace"; selected: root.view.result-view == 2; clicked => { ContractLogic.result-view(root.owner, 2); } }
+            }
+        }
+        // Actions get their own row so a narrow pane does not cut them off.
+        ScrollView {
+            height: Theme.control-height;
+            min-width: 0px;
+            content-width: max(self.visible-width, result-actions.preferred-width);
+            content-height: self.visible-height;
+            vertical-scrollbar-policy: always-off;
+            result-actions := HorizontalLayout {
+                spacing: 0.25rem;
+                alignment: start;
                 ContractButton { label: "Copy"; enabled: root.active-output != ""; clicked => { result-output.select-all(); result-output.copy(); } }
                 ContractButton { label: "Save..."; enabled: root.active-output != ""; clicked => { ContractLogic.save-output(root.owner, root.active-output); } }
                 if root.view.result-view == 2: ContractButton { label: root.view.trace-busy ? "Loading trace..." : "Load trace"; enabled: root.view.has-result && !root.view.trace-busy && !root.view.call-busy; clicked => { ContractLogic.trace(root.owner); } }
@@ -521,12 +541,17 @@ export component ContractResult inherits Rectangle {
                 if root.view.result-detached && !root.view.result-side: ContractButton { label: "Return to contract"; clicked => { ContractLogic.dock-result(root.owner); } }
             }
         }
-        if root.view.has-result: SelectableText {
-            text: root.view.result-context;
-            color: Theme.muted;
-            font-size: 0.75rem;
-            wrap: word-wrap;
-            min-width: 0px;
+        if root.view.has-result: HorizontalLayout {
+            padding-left: 0.625rem;
+            padding-right: 0.625rem;
+            padding-bottom: 0.25rem;
+            SelectableText {
+                text: root.view.result-context;
+                color: Theme.muted;
+                font-size: 0.75rem;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
         }
         result-output := ContractOutput {
             text: root.active-output;
@@ -602,13 +627,13 @@ export component ContractStorage inherits Rectangle {
             SelectableText { text: root.view.mapping-variable == "" ? "Choose Read key on a mapping above, then enter the key." : "Key for \{root.view.mapping-variable}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
             HorizontalLayout {
                 spacing: 0.375rem;
-                LineEdit {
+                BoundLineEdit {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     enabled: root.view.mapping-variable != "";
-                    accessible-label: "Mapping key";
+                    label: "Mapping key";
                     placeholder-text: "0x… address or number";
-                    text: root.view.mapping-key;
+                    value: root.view.mapping-key;
                     edited => { ContractLogic.mapping-edited(root.owner, root.view.mapping-variable, self.text); }
                     accepted => { ContractLogic.read-mapping(root.owner); }
                 }
@@ -618,12 +643,12 @@ export component ContractStorage inherits Rectangle {
             SelectableText { text: "Raw slot"; font-weight: 600; }
             HorizontalLayout {
                 spacing: 0.375rem;
-                LineEdit {
+                BoundLineEdit {
                     min-width: 0px;
                     horizontal-stretch: 1;
-                    accessible-label: "Storage slot";
+                    label: "Storage slot";
                     placeholder-text: "Slot number or 0x hex";
-                    text: root.view.slot;
+                    value: root.view.slot;
                     edited => { ContractLogic.slot-edited(root.owner, self.text); }
                     accepted => { ContractLogic.read-slot(root.owner); }
                 }
@@ -678,10 +703,10 @@ component ContractDetails inherits Rectangle {
             if root.view.target-note != "": SelectableText { text: root.view.target-note; color: Theme.muted; wrap: word-wrap; }
             if root.view.details != "": SelectableText { text: root.view.details; wrap: word-wrap; }
             SelectableText { text: "Attach an address"; color: Theme.muted; font-size: 0.75rem; }
-            LineEdit {
+            BoundLineEdit {
                 min-width: 0px;
-                accessible-label: "Address to attach";
-                text: root.view.attach-address;
+                label: "Address to attach";
+                value: root.view.attach-address;
                 edited => { ContractLogic.attach-address-edited(root.owner, self.text); }
             }
             HorizontalLayout {
@@ -713,7 +738,7 @@ export component ContractWorkspace inherits Rectangle {
             vertical-scrollbar-policy: always-off;
             section-tabs := HorizontalLayout {
                 alignment: start;
-                DockTab { label: "Interact"; selected: root.view.section == 0 && (!root.compact || root.view.interact-view == 0); clicked => { ContractLogic.interact-view(root.owner, 0); ContractLogic.section(root.owner, 0); } }
+                DockTab { label: "Interact"; selected: root.view.section == 0 && (!root.compact || root.view.result-side || root.view.interact-view == 0); clicked => { ContractLogic.interact-view(root.owner, 0); ContractLogic.section(root.owner, 0); } }
                 if root.compact && !root.view.result-side: DockTab { label: "Result"; selected: root.view.section == 0 && root.view.interact-view == 1; clicked => { ContractLogic.interact-view(root.owner, 1); ContractLogic.section(root.owner, 0); } }
                 DockTab { label: "Storage"; selected: root.view.section == 1; clicked => { ContractLogic.section(root.owner, 1); } }
                 DockTab { label: "Details"; selected: root.view.section == 2; clicked => { ContractLogic.section(root.owner, 2); } }
@@ -724,12 +749,14 @@ export component ContractWorkspace inherits Rectangle {
             min-height: 0px;
             vertical-stretch: 1;
             private property <bool> compact: root.compact;
+            // Nothing can be called before an instance is attached: the deploy form gets the room.
+            private property <bool> result-idle: !root.view.target-bound && !root.view.has-result;
             private property <length> splitter-height: min(8 * Theme.unit, self.height);
             private property <length> available-height: max(0px, self.height - self.splitter-height);
             private property <length> max-result-height: max(0px, self.available-height - 180 * Theme.unit);
             private property <length> min-result-height: min(80 * Theme.unit, self.max-result-height);
-            private property <length> actual-result-height: root.view.result-detached ? 0px : ((root.view.result-height > 0 ? root.view.result-height : root.result-height) * Theme.unit).clamp(self.min-result-height, self.max-result-height);
-            private property <length> request-height: root.view.result-side ? self.height : root.view.result-detached ? max(0px, self.height - Theme.control-height) : max(0px, self.available-height - self.actual-result-height);
+            private property <length> actual-result-height: root.view.result-detached || self.result-idle ? 0px : ((root.view.result-height > 0 ? root.view.result-height : root.result-height) * Theme.unit).clamp(self.min-result-height, self.max-result-height);
+            private property <length> request-height: root.view.result-side || self.result-idle ? self.height : root.view.result-detached ? max(0px, self.height - Theme.control-height) : max(0px, self.available-height - self.actual-result-height);
             if interaction.compact && (root.view.interact-view == 0 || root.view.result-side): ContractRequest {
                 x: 0px;
                 y: 0px;
@@ -782,7 +809,7 @@ export component ContractWorkspace inherits Rectangle {
                 }
                 ContractRequest { view: root.view; owner: root.owner; horizontal-stretch: 1; }
             }
-            if !interaction.compact && !root.view.result-detached: ContractSplitter {
+            if !interaction.compact && !root.view.result-detached && !interaction.result-idle: ContractSplitter {
                 x: 0px;
                 y: interaction.request-height;
                 width: parent.width;
@@ -794,7 +821,7 @@ export component ContractWorkspace inherits Rectangle {
                 maximum: interaction.max-result-height / Theme.unit;
                 extent: interaction.actual-result-height / Theme.unit;
             }
-            if !interaction.compact && !root.view.result-detached: ContractResult {
+            if !interaction.compact && !root.view.result-detached && !interaction.result-idle: ContractResult {
                 x: 0px;
                 y: interaction.request-height + interaction.splitter-height;
                 width: parent.width;

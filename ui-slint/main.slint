@@ -1,4 +1,5 @@
 import { ComboBox, LineEdit, Palette } from "std-widgets.slint";
+import { BoundLineEdit } from "bound-input.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, CloseButton, DocTabChip, DockTab, IconButton, MenuRow, MenuTitle, RailIcon, SideHeader, SideNote, SideRow, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -392,6 +393,22 @@ component WalletWorkspace inherits ScrollView {
         SelectableText { text: AppData.wallet-address == "" ? "No account unlocked." : AppData.wallet-impersonated ? "Acting as \{AppData.wallet-address} (impersonated by the local node, no key)" : "Unlocked address: \{AppData.wallet-address}"; color: AppData.wallet-address == "" ? Theme.muted : AppData.wallet-impersonated ? Theme.warn : Theme.ok; font-size: 0.8125rem; wrap: word-wrap; }
         if AppData.chain-warning != "": SelectableText { text: AppData.chain-warning; color: Theme.warn; font-size: 0.8125rem; wrap: word-wrap; }
         Rectangle { height: 1px; background: Theme.edge; }
+        SelectableText { text: "Anvil development accounts"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
+        SelectableText { text: "Public test accounts for the local Anvil node only."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: start; spacing: 0.5rem;
+            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #0"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(0); } }
+            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #1"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(1); } }
+            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #2"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(2); } }
+        }
+        SelectableText { text: "Act as an address"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
+        SelectableText { text: "Send as any address (a governor, a whale, a contract) without its key: the local node impersonates it. Works only on the workspace node, on the chain id the active profile runs. Give it the native token for gas with Explorer > Timeline > Deal. tx.origin becomes this address even for a contract, which a real chain never allows."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 0.5rem;
+            LineEdit { text <=> AppData.impersonate-input; placeholder-text: "0x… address to act as"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { Logic.impersonate(self.text); } }
+            IconButton { icon: @image-url("icons/wallet.svg"); label: "Act as"; enabled: !AppData.wallet-busy && !AppData.deploy-busy && AppData.impersonate-input != ""; clicked => { Logic.impersonate(AppData.impersonate-input); } }
+        }
+        Rectangle { height: 1px; background: Theme.edge; }
         SelectableText { text: "Live Wallet · native transfer"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
         SelectableText { text: "Send native funds to an address on a public chain. Uses only a personally unlocked keystore, never an Anvil account or impersonation. This is a real transaction, not a workspace simulation."; color: Theme.warn; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
         HorizontalLayout {
@@ -439,21 +456,6 @@ component WalletWorkspace inherits ScrollView {
         }
         if LiveWalletData.status != "": SelectableText { text: LiveWalletData.status; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
         Rectangle { height: 1px; background: Theme.edge; }
-        SelectableText { text: "Anvil development accounts"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
-        SelectableText { text: "Public test accounts for the local Anvil node only."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
-        HorizontalLayout {
-            alignment: start; spacing: 0.5rem;
-            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #0"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(0); } }
-            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #1"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(1); } }
-            IconButton { icon: @image-url("icons/play.svg"); label: "Anvil dev key #2"; enabled: !AppData.wallet-busy && !AppData.deploy-busy; clicked => { Logic.use-anvil-key(2); } }
-        }
-        SelectableText { text: "Act as an address"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
-        SelectableText { text: "Send as any address (a governor, a whale, a contract) without its key: the local node impersonates it. Works only on the workspace node, on the chain id the active profile runs. Give it the native token for gas with Explorer > Timeline > Deal. tx.origin becomes this address even for a contract, which a real chain never allows."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
-        HorizontalLayout {
-            spacing: 0.5rem;
-            LineEdit { text <=> AppData.impersonate-input; placeholder-text: "0x… address to act as"; font-size: 0.8125rem; min-width: 0px; horizontal-stretch: 1; accepted => { Logic.impersonate(self.text); } }
-            IconButton { icon: @image-url("icons/wallet.svg"); label: "Act as"; enabled: !AppData.wallet-busy && !AppData.deploy-busy && AppData.impersonate-input != ""; clicked => { Logic.impersonate(AppData.impersonate-input); } }
-        }
         SelectableText { text: "Keystore files"; color: Theme.text; font-size: 0.875rem; font-weight: 600; }
         SelectableText { text: AppData.keystore-folder; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
         HorizontalLayout {
@@ -573,7 +575,7 @@ component InstanceRowView inherits ActionControl {
             vertical-alignment: center; horizontal-stretch: 0; accessible-role: none;
         }
         if root.item.function < 0: IconButton {
-            icon: @image-url("icons/stop.svg"); icon-only: true;
+            icon: @image-url("icons/close.svg"); icon-only: true;
             label: "Remove deployment record \{root.item.label}";
             height: Theme.row-height; border-radius: 0px; transparent-background: !self.hovered;
             clicked => { Logic.remove-deployment(root.item.deployment); }
@@ -670,13 +672,13 @@ component DeployWorkspace inherits ScrollView {
         for field[index] in root.view.fields: VerticalLayout {
             spacing: 0.375rem;
             SelectableText { text: "\{field.name} (\{field.kind})"; color: Theme.text; font-size: 0.8125rem; wrap: word-wrap; }
-            Field { label: "\{field.name} (\{field.kind})"; placeholder-text: field.placeholder; text: field.value; edited => { PanelLogic.constructor-edited(root.owner, index, self.text); } }
+            BoundLineEdit { label: "\{field.name} (\{field.kind})"; placeholder-text: field.placeholder; value: field.value; edited => { PanelLogic.constructor-edited(root.owner, index, self.text); } }
             if field.hint != "": SelectableText { text: field.hint; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
             if field.error != "": SelectableText { text: "Error in \{field.name}: \{field.error}"; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; }
         }
         HorizontalLayout { alignment: start; IconButton { icon: @image-url("icons/refresh.svg"); label: "Reset constructor fields"; enabled: !root.view.busy; clicked => { PanelLogic.reset-constructor(root.owner); } } }
         SelectableText { text: "Deployment value (wei)"; color: Theme.muted; font-size: 0.75rem; }
-        Field { label: "Deployment value (wei)"; text: root.view.value; edited => { PanelLogic.deployment-value-edited(root.owner, self.text); } }
+        BoundLineEdit { label: "Deployment value (wei)"; value: root.view.value; edited => { PanelLogic.deployment-value-edited(root.owner, self.text); } }
         if root.view.value-error != "": SelectableText { text: "Deployment value error: \{root.view.value-error}"; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; }
         if !root.view.ready && root.view.block-reason != "": SelectableText { text: "Cannot deploy: \{root.view.block-reason}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
         HorizontalLayout { alignment: start; IconButton { icon: @image-url("icons/deploy.svg"); label: root.view.busy ? "Deploying…" : "Deploy to local Anvil"; primary: true; enabled: root.view.ready && !root.view.busy; clicked => { PanelLogic.deploy-contract(root.owner); } } }
@@ -1098,7 +1100,7 @@ export component MainWindow inherits Window {
                         panels-menu := MenuTitle { label: "Panels"; open: AppData.menu-open == 6; clicked => { Logic.toggle-menu(6); } }
                         tools-menu := MenuTitle { label: "Tools"; open: AppData.menu-open == 4; clicked => { Logic.toggle-menu(4); } pointer-entered(x, y) => { root.hover-label = "Tools"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         help-menu := MenuTitle { label: "Help"; accessible-description: "Ctrl+/"; open: AppData.menu-open == 5; clicked => { Logic.toggle-menu(5); } pointer-entered(x, y) => { root.hover-label = "Help"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
-                        SelectableText { text: AppData.status-left; color: Theme.faint; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; min-width: 0px; }
+                        Rectangle { horizontal-stretch: 1; }
                         Rectangle { width: 0.5rem; horizontal-stretch: 0; }
                     }
                 }
@@ -1162,7 +1164,7 @@ export component MainWindow inherits Window {
                                             accessible-role: none;
                                         }
                                     }
-                                    RailIcon { icon: @image-url("icons/contracts.svg"); label: "Contracts"; selected: AppData.activity == 0; clicked => { Logic.open-activity(0); } pointer-entered(x, y) => { root.hover-label = "Contracts"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
+                                    RailIcon { icon: @image-url("icons/contracts.svg"); label: "Contracts"; selected: AppData.activity == 0 && AppData.doc-kind != 2; clicked => { Logic.open-activity(0); } pointer-entered(x, y) => { root.hover-label = "Contracts"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                                     RailIcon { icon: @image-url("icons/search.svg"); label: "Explorer"; selected: AppData.activity == 1; clicked => { Logic.open-activity(1); } pointer-entered(x, y) => { root.hover-label = "Explorer"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                                     RailIcon { icon: @image-url("icons/converter.svg"); label: "Converter"; selected: AppData.activity == 2; clicked => { Logic.open-activity(2); } pointer-entered(x, y) => { root.hover-label = "Converter"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                                     RailIcon { icon: @image-url("icons/macros.svg"); label: "Macros"; selected: AppData.activity == 3; clicked => { Logic.open-activity(3); } pointer-entered(x, y) => { root.hover-label = "Macros"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }

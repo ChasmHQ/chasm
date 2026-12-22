@@ -2133,7 +2133,12 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, ConsoleStatus::Cancelled);
         assert!(!row.output.contains("late"));
-        assert!(local_snapshot(&state.debug, Some("source")).contains("Retained snapshot"));
+        // The step was in flight, so where execution stopped is unknown.
+        assert_eq!(local_snapshot(&state.debug, Some("frames")), "No snapshot available.");
+
+        let (mut idle, _) = fixture_state();
+        idle.debug.cancel();
+        assert!(local_snapshot(&idle.debug, Some("frames")).contains("Retained snapshot"));
     }
 
     #[test]

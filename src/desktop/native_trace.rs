@@ -19,6 +19,9 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
     set_runtime(runtime.clone());
     let weak = ui.as_weak();
     let held = state.clone();
+    ui.global::<TraceLogic>().on_refresh(move || super::paint(&weak, &held));
+    let weak = ui.as_weak();
+    let held = state.clone();
     let rt = runtime.clone();
     ui.global::<TraceLogic>().on_load(move |input| load(weak.clone(), held.clone(), rt.clone(), input.trim().to_string()));
     let weak = ui.as_weak();
@@ -1463,6 +1466,7 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
     data.set_title(session.title.clone().into());
     data.set_total(session.steps.len() as i32);
     data.set_cursor(session.cursor as i32);
+    data.set_failed(session.failed);
     let step = session.current().cloned().unwrap_or_else(|| session.steps[0].clone());
     // A session can outlive the build that supplied its mappings and ABIs.
     // Keep raw machine state visible, but do not expose stale decoded data.

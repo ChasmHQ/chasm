@@ -91,7 +91,7 @@ export component TimelineView inherits Rectangle {
                 for item in [{id: "time", label: "Time"}, {id: "timestamp", label: "Timestamp"}, {id: "mine", label: "Mine"}, {id: "deal", label: "Deal"}, {id: "nonce", label: "Nonce"}, {id: "storage", label: "Storage"}, {id: "code", label: "Code"}]: DockTab {
                     label: item.label; selected: ChainData.action == item.id;
                     min-width: self.preferred-width;
-                    clicked => { ChainData.action = item.id; }
+                    clicked => { if ChainData.action != item.id { ChainData.value = ""; } ChainData.action = item.id; }
                 }
             }
             SelectableText {
@@ -108,7 +108,7 @@ export component TimelineView inherits Rectangle {
             if ChainData.action == "storage": CheatField { label: "Slot"; placeholder: "0, 5 or 0x…"; text <=> ChainData.slot; }
             CheatField {
                 label: ChainData.action == "time" ? "Seconds" : ChainData.action == "timestamp" ? "Unix timestamp" : ChainData.action == "mine" ? "Blocks" : ChainData.action == "deal" ? "Balance in ether (native token)" : ChainData.action == "nonce" ? "Nonce" : ChainData.action == "storage" ? "Value (decimal or 0x)" : "Bytecode (0x…)";
-                placeholder: ChainData.action == "time" ? "86400 for one day" : ChainData.action == "deal" ? "100" : "";
+                placeholder: ChainData.action == "time" ? "86400 for one day" : ChainData.action == "mine" ? "1" : ChainData.action == "deal" ? "100" : "";
                 text <=> ChainData.value;
             }
             HorizontalLayout {

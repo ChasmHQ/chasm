@@ -1,0 +1,34 @@
+import { LineEdit } from "std-widgets.slint";
+
+// A one-way `text: model.value` binding is dropped at the first keystroke, so a
+// later change of the value (ether to wei, another function, Repeat) would run
+// but never show. This input keeps following `value` after it was edited.
+export component BoundLineEdit inherits VerticalLayout {
+    in property <string> value;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <string> placeholder-text;
+    out property <string> text <=> input.text;
+    callback edited(string);
+    callback accepted(string);
+    min-width: 0px;
+    vertical-stretch: 0;
+    forward-focus: input;
+    input := LineEdit {
+        text: root.value;
+        accessible-label: root.label;
+        enabled: root.enabled;
+        placeholder-text: root.placeholder-text;
+        font-size: 0.8125rem;
+        min-width: 0px;
+        edited(text) => { root.edited(text); }
+        accepted(text) => { root.accepted(text); }
+    }
+    // A timer rather than a change handler, so `text` is never assigned while an
+    // event that removes this field is still being handled.
+    Timer {
+        interval: 1ms;
+        running: input.text != root.value;
+        triggered => { input.text = root.value; }
+    }
+}

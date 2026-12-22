@@ -1,6 +1,7 @@
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, SideHeader, SideRow, Theme } from "theme.slint";
 import { LineEdit } from "std-widgets.slint";
+import { BoundLineEdit } from "bound-input.slint";
 import { SelectableText } from "selectable-text.slint";
 
 export struct MacroRow { id: string, name: string, detail: string }
@@ -38,6 +39,8 @@ export global MacroData {
     // The selected macro sends its leading transactions in one block.
     in property <bool> bundle;
     in property <string> status;
+    // The status describes the latest run, so it outranks the validation line.
+    in property <bool> run-status;
     in property <bool> loading;
     in property <bool> failed;
     in property <string> error;
@@ -130,11 +133,9 @@ component BuilderField inherits VerticalLayout {
             clicked => { MacroLogic.set-field(root.step, root.field.key, name); }
         }
     }
-    if root.field.kind == "text" || root.field.kind == "reference": LineEdit {
-        min-width: 0px;
-        font-size: 0.8125rem;
-        accessible-label: root.field.label;
-        text: root.field.value;
+    if root.field.kind == "text" || root.field.kind == "reference": BoundLineEdit {
+        label: root.field.label;
+        value: root.field.value;
         edited => { MacroLogic.set-field(root.step, root.field.key, self.text); }
     }
     if root.field.kind == "reference" && root.references.length > 0: FlexboxLayout {
@@ -185,8 +186,8 @@ export component MacroWorkspace inherits Rectangle {
             background: Theme.panel;
             status-text := Text {
                 x: Theme.pad; width: parent.width - 2 * Theme.pad;
-                text: MacroData.error != "" ? MacroData.error : root.validation-current ? MacroData.validation : MacroData.status;
-                color: MacroData.error != "" || (root.validation-current && MacroData.validation-failed) ? Theme.danger : Theme.muted;
+                text: MacroData.error != "" ? MacroData.error : root.validation-current && !MacroData.run-status ? MacroData.validation : MacroData.status;
+                color: MacroData.error != "" || (!MacroData.run-status && root.validation-current && MacroData.validation-failed) ? Theme.danger : Theme.muted;
                 font-size: 0.75rem; wrap: word-wrap; vertical-alignment: center;
             }
         }

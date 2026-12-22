@@ -8,6 +8,14 @@ mock-only `test_runner_safety.py` exercises its cleanup and fail-closed guards.
 
 A separate ignored Windows test, `desktop::native_debugger::gui_e2e::native_offline_gui_in_owned_subprocess`, exercises start, stepping, breakpoint, memory inspection, evaluation, finish, a new session and cancellation through Slint callbacks, the gateway and native worker on a test-owned port-0 listener. It uses offline fixtures and a test-owned Job. It requires the staged native worker and an already installed `~/.solcx/solc-v0.8.28/solc.exe`, which it copies into its temporary workspace. It does not exercise Anvil, production bootstrap, a visual display, or a system installation.
 
+`ux.py` drives the production UI headlessly: real pointer and key events, a real
+Anvil, gateway and compiler, and PNG screenshots of each step. The window lives inside
+the ignored test `desktop::ux_driver_tests::ux_session`, with a disposable workspace,
+keystore and case folder. It refuses to start while port 3000 or 8545 is taken. Build
+the test binary with `SLINT_EMIT_DEBUG_INFO=1` (elements are found by accessible name),
+then use `Session` from your own script; its docstring has an example. It renders in
+software, so it does not cover the native window, the GPU renderer or screen readers.
+
 End-to-end flows that drive a real Chasm window through the local control
 API. `cargo test` does not run them: they need a debug build, Foundry in PATH,
 port 8545 free and the fixture compilers installed. The fork flows use public RPCs, and `fork` also uses Sourcify. `CHASM_SKIP_FORK=1` skips `fork`, `networks` and `base_fork`; `toolchain` and `template` can still download missing libraries. Skipped flows return normally, so the runner's pass count alone does not establish fork coverage.

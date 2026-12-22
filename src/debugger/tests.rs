@@ -32,6 +32,8 @@ impl Harness {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("debugger").join(config::WORKER_PYTHON));
         let manager = Manager::new(config).await;
+        // Start retries a boot probe that only timed out; so does this harness.
+        let _ = manager.ensure_available().await;
         assert!(
             manager.availability().is_none(),
             "mock Python unavailable: {:?}; set CHASM_DEBUGGER_TEST_PYTHON",
@@ -608,7 +610,8 @@ async fn cancellation_remains_responsive_and_kills_process_tree() {
 
 #[tokio::test]
 async fn timeout_unknown_worker_error_and_bounded_stdout() {
-    let h = Harness::new(Duration::from_millis(700)).await;
+    // The limit also covers starting Python, which is slow while other tests run.
+    let h = Harness::new(Duration::from_secs(5)).await;
     let mut envelope = h.start().await;
     let id = envelope["id"].as_str().unwrap().to_string();
     let (status, _) = h
@@ -634,7 +637,7 @@ async fn timeout_unknown_worker_error_and_bounded_stdout() {
     h.call("DELETE", &format!("/sessions/{id}"), json!({}))
         .await;
     h.manager.shutdown().await.unwrap();
-    // Oversized-output framing must not race the intentionally short timeout above.
+    // Oversized-output framing must not race the timeout above.
     let h = Harness::new(Duration::from_secs(10)).await;
     let (status, e) = h
         .call(
@@ -797,6 +800,8 @@ async fn real_offline_gateway_roundtrip(use_native: bool) {
         config.native_worker = None; // The legacy worker is an explicit comparison.
     }
     let manager = Manager::new(config).await;
+    // Start retries a boot probe that only timed out; so does this test.
+    let _ = manager.ensure_available().await;
     assert!(
         manager.availability().is_none(),
         "Local debugger unavailable: {:?}",

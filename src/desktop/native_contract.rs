@@ -38,11 +38,26 @@ fn call_outcome(result: &super::call_result::CallResult) -> CallOutcome {
 fn call_status(outcome: CallOutcome) -> &'static str {
     match outcome {
         CallOutcome::Simulation => "Simulation completed. No transaction was submitted.",
-        CallOutcome::Confirmed => "Transaction confirmed. Inspect the receipt below.",
-        CallOutcome::Reverted => "Transaction reverted. Inspect the receipt below.",
+        CallOutcome::Confirmed => "Transaction confirmed. The receipt is in the result.",
+        CallOutcome::Reverted => "Transaction reverted. The receipt is in the result.",
         CallOutcome::Pending => "Transaction submitted and pending. Check its receipt before retrying.",
         CallOutcome::Unknown => "Outcome unknown. Check the chain and history before retrying.",
-        CallOutcome::RpcError => "The node returned an error. Inspect the result below.",
+        CallOutcome::RpcError => "The node returned an error. The result has the details.",
+    }
+}
+
+/// Who the next call comes from: a known name first, then the short address.
+fn signer_label(state: &DesktopState) -> String {
+    let address = &state.wallet_address;
+    if address.len() != 42 || !address.is_ascii() {
+        return String::new();
+    }
+    let short = format!("{}…{}", &address[..6], &address[38..]);
+    let known = (0..10).find(|index| super::session::anvil_dev_account(*index).is_some_and(|(account, _)| account.eq_ignore_ascii_case(address)));
+    match known {
+        _ if state.impersonating() => format!("{short} (impersonated)"),
+        Some(index) => format!("Anvil #{index} · {short}"),
+        None => short,
     }
 }
 
@@ -143,7 +158,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
             edit_view(&mut state, owner.as_str(), |view| match field {
                 0 => {
                     view.arguments = value.to_string();
-                    view.revision = view.revision.wrapping_add(1);
+                    view.inputs_changed();
                 }
                 1 => {
                     view.value = value.to_string();
@@ -151,7 +166,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                     view.value_amount = amount;
                     view.value_unit = unit as i32;
                     view.value_error.clear();
-                    view.revision = view.revision.wrapping_add(1);
+                    view.inputs_changed();
                 }
                 2 => {
                     view.slot = value.to_string();
@@ -187,10 +202,29 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
         let joined = super::request_form::join(&function, &values);
         edit_view(&mut state, owner.as_str(), |view| {
             view.arguments = joined;
-            view.revision = view.revision.wrapping_add(1);
+            view.inputs_changed();
         });
         drop(state);
         super::paint(&weak, &held);
+    });
+    let held = state.clone();
+    let weak = ui.as_weak();
+    ui.global::<ContractLogic>().on_open_wallet(move || {
+        // The button sits in the tab this replaces. Switching during its own
+        // click changes text in a detached tree, where Slint panics looking up
+        // the window font; run it once the click has been handled.
+        let weak = weak.clone();
+        let held = held.clone();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            let mut state = held.lock().unwrap();
+            if state.transition_pending() {
+                return;
+            }
+            state.open_wallet_doc();
+            drop(state);
+            super::panels::focus_current();
+            super::paint(&weak, &held);
+        });
     });
     let held = state.clone();
     let weak = ui.as_weak();
@@ -205,7 +239,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
         let joined = super::request_form::join(&function, &values);
         edit_view(&mut state, owner.as_str(), |view| {
             view.arguments = joined;
-            view.revision = view.revision.wrapping_add(1);
+            view.inputs_changed();
         });
         drop(state);
         super::paint(&weak, &held);
@@ -227,7 +261,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                 }
                 Err(error) => view.value_error = error,
             }
-            view.revision = view.revision.wrapping_add(1);
+            view.inputs_changed();
         });
         drop(state);
         super::paint(&weak, &held);
@@ -344,6 +378,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                     view.storage_status.clear();
                     view.call_generation = view.call_generation.wrapping_add(1);
                     view.result = None;
+                    view.reverted_call = None;
                     view.call_status.clear();
                     view.attach_address.clear();
                     view.proxy_note = "Checking whether this address is a proxy…".into();
@@ -857,10 +892,13 @@ fn execute(
         let _lease = lease;
         let label = format!("before {}.{}", request.context.contract, request.context.signature);
         let point = if key.is_some() { super::chain_tools::snapshot(&request.rpc).await.ok() } else { None };
+        let sent = key.is_some();
+        let rpc = request.rpc.clone();
         let result = match key {
             Some(key) => super::contract_service::send(request, key, owned.unwrap()).await,
             None => super::contract_service::simulate(request).await,
         };
+        let head = if sent { super::chain_tools::block_number(&rpc).await.ok() } else { None };
         let _ = slint::invoke_from_event_loop(move || {
             let mut state = held.lock().unwrap();
             let summary = result.as_ref().map(|result| result.simple.clone()).map_err(Clone::clone);
@@ -905,6 +943,8 @@ fn execute(
             }
             if state.workspace_epoch == token.workspace_epoch && state.network_epoch == token.network_epoch {
                 state.send_busy = false;
+                if let Some(block) = head { state.block_number = block; }
+                state.status_left = format!("{} {}.{}: {}", if sent { "Send" } else { "Simulate" }, record.contract, record.function, record.status);
                 if let Some(tx) = tx { state.last_tx = tx; }
                 if state.active {
                     if let Some(doc) = state.documents.iter_mut().find(|doc| doc.id == stamp.document) {
@@ -914,6 +954,7 @@ fn execute(
                                     doc.contract_view.call_status = call_status(call_outcome(&result)).into();
                                     doc.contract_view.result = Some(result);
                                     doc.contract_view.result_generation = stamp.generation;
+                                    doc.contract_view.result_revision = stamp.revision;
                                     doc.contract_view.result_view = 0;
                                     doc.contract_view.interact_view = 1;
                                 }
@@ -1220,6 +1261,7 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
         storage_busy: view.storage_busy,
         can_read_storage: ready && storage_reason.is_none(),
         call_status: view.call_status.clone().into(),
+        signer: signer_label(state).into(),
         read_reason: call_block_reason(state, doc, false).unwrap_or_default().into(),
         send_reason: call_block_reason(state, doc, true).unwrap_or_default().into(),
         storage_status: storage_reason.unwrap_or(&view.storage_status).into(),
@@ -1344,7 +1386,14 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
             .filter_map(|index| slint::Model::row_data(&data.constructor_fields, index))
             .any(|field| field.value.is_empty() || !field.error.is_empty());
         data.deploy_reason = if !deploy.ready && incomplete {
-            "Fill in each constructor argument to deploy.".into()
+            if (0..slint::Model::row_count(&data.constructor_fields))
+                .filter_map(|index| slint::Model::row_data(&data.constructor_fields, index))
+                .any(|field| !field.error.is_empty())
+            {
+                "Correct the constructor argument marked in red to deploy.".into()
+            } else {
+                "Fill in each constructor argument to deploy.".into()
+            }
         } else {
             deploy.block_reason
         };
@@ -1365,7 +1414,8 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
         let block = block.as_str().map(str::to_string)
             .unwrap_or_else(|| if block.is_null() { "unavailable".into() } else { block.to_string() });
         data.result_context = format!(
-            "Last result (inputs may have changed) · {} · {}\nTarget: {} · Pinned block: {}",
+            "Last result{} · {} · {}\nTarget: {} · Pinned block: {}",
+            if view.result_revision == view.revision { "" } else { " (inputs changed since)" },
             result.context.contract,
             result.context.signature,
             result.context.address,

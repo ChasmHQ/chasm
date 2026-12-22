@@ -88,6 +88,8 @@ mod debug_transport;
 mod debug_layout_tests;
 #[cfg(test)]
 mod view_capture_tests;
+#[cfg(test)]
+mod ux_driver_tests;
 mod native_debugger;
 mod jobs;
 mod macro_model;
@@ -215,6 +217,8 @@ fn run(mut cli: Cli, explicit_path: bool) -> anyhow::Result<()> {
         std::env::set_var("SLINT_BACKEND", "winit-skia");
     }
     let ui = MainWindow::new()?;
+    #[cfg(test)]
+    ux_driver_tests::attach(&ui);
     let control_runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let control_hub = control::Hub::new();
     let investigation_root = std::env::var_os("CHASM_CASE_DIR").map(std::path::PathBuf::from).filter(|path|path.is_absolute())
@@ -575,6 +579,10 @@ async fn apply_saved_state(state: &mut DesktopState, root: &std::path::Path) {
                 if !state.notice.is_empty() { state.notice.push('\n'); }
                 state.notice.push_str(message);
                 state.push_log(message.into());
+            }
+            // The restored chain is at its own block, not the fresh node's.
+            if let Ok(block) = chain_tools::block_number(&state.rpc).await {
+                state.block_number = block;
             }
             let snapshot = network::snapshot(&state.rpc).await.ok();
             let keys = state.current_deployment_keys();
@@ -1409,7 +1417,9 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                 "value": format!("{:#x}", prepared.value.parse::<u128>().unwrap_or(0)),
                 "gas": "0x1c9c380",
             });
+            let rpc = prepared.rpc.clone();
             let result = contract_service::deploy(prepared.rpc, prepared.key, prepared.creation, prepared.value, prepared.chain_id, owned).await;
+            let head = chain_tools::block_number(&rpc).await.ok();
             let _ = slint::invoke_from_event_loop(move || {
                 let mut state = held_task.lock().unwrap();
                 let summary = result.as_ref().map(|result| result.simple.clone()).map_err(Clone::clone);
@@ -1420,6 +1430,7 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runti
                     let keys = state.current_deployment_keys();
                     state.push_timeline(id, block, format!("before deploy {name}"), keys);
                 }
+                if let Some(block) = head { state.block_number = block; }
                 state.deploy_busy = false;
                 if let Some(hash) = transaction_hash { state.last_tx = hash; }
                 match result {
@@ -1675,6 +1686,7 @@ fn rpc_closure(
         let weak_task = weak.clone();
         runtime.spawn(async move {
             let _lease = lease;
+            let node = rpc.clone();
             let result = tokio::task::spawn_blocking(move || match action {
                 RpcAction::Warp => cast_rpc(&rpc, "evm_increaseTime", &["3600".to_string()]),
                 RpcAction::Roll => cast_rpc(&rpc, "evm_mine", &[]),
@@ -1682,9 +1694,11 @@ fn rpc_closure(
                 RpcAction::Revert => cast_rpc(&rpc, "evm_revert", &[snapshot_id.clone()]),
             })
             .await;
+            let head = chain_tools::block_number(&node).await.ok();
             let _ = slint::invoke_from_event_loop(move || {
                 let mut state = held_task.lock().unwrap();
                 state.rpc_busy = false;
+                if let Some(block) = head.filter(|_| state.rpc == node) { state.block_number = block; }
                 match result {
                     Ok(Ok(out)) => {
                         let out = out.trim().to_string();
@@ -2492,6 +2506,7 @@ mod tests {
             {"name":"BankB","artifact":{"abi":[{"type":"function","name":"readB","inputs":[],"outputs":[{"name":"value","type":"bool"}],"stateMutability":"view"}]}}
         ]});
         let mut initial = DesktopState::new(root.path().into(), 1.0);
+        initial.build_state = session::BuildState::Ready;
         initial.contracts = session::contracts_from_compile(&raw.to_string()).unwrap();
         initial.select_contract(0);
         let first = initial.current_document_id().unwrap();
@@ -2624,6 +2639,7 @@ mod tests {
     fn deployment_preparation_requires_valid_fields_account_and_explicit_idle_state() {
         let raw = r#"{"type":"compile_success","contracts":[{"name":"Vault","source_type":"src","artifact":{"bytecode":{"object":"6000"},"abi":[{"type":"constructor","stateMutability":"nonpayable","inputs":[{"name":"amount","type":"uint8"}]}]}}]}"#;
         let mut state = DesktopState::new(std::path::PathBuf::from("."), 1.0);
+        state.build_state = session::BuildState::Ready;
         state.contracts = session::contracts_from_compile(raw).unwrap();
         state.select_contract(0);
         state.open_deploy_doc();
@@ -2658,6 +2674,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let raw = r#"{"type":"compile_success","contracts":[{"name":"Bank","source_type":"src","artifact":{"bytecode":{"object":"6000"},"abi":[{"type":"constructor","stateMutability":"nonpayable","inputs":[{"name":"_owner","type":"address"},{"name":"_luckyNumbers","type":"uint256[]"}]}]}}]}"#;
         let mut state = DesktopState::new(workspace.path().to_path_buf(), 1.0);
+        state.build_state = session::BuildState::Ready;
         state.contracts = session::contracts_from_compile(raw).unwrap();
         state.select_contract(0);
         state.open_deploy_doc();
