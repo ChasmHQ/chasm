@@ -47,6 +47,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libgl-dev fonts-dejavu
+      # The default temp folder is behind the /var link, and Chasm refuses linked folders.
+      - name: Use a temp folder without links
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       # Some gateway tests still compare against the legacy Python worker.
       - run: uv sync --project debugger --locked
       - name: Test the native debugger
@@ -63,7 +67,9 @@ jobs:
       - name: Test the app
         id: app
         run: cargo test --locked --bin chasm
+      # Does not need the build, so a failed test above must not hide its result.
       - name: Check the installers
+        if: ${{ !cancelled() }}
         run: uv run --no-project python tests/test_installer_safety.py
       # Runs even when an installer check failed, but not without a working build.
       - name: Run the UI flows

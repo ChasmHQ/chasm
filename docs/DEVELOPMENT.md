@@ -108,8 +108,10 @@ require an interpreter.
 | `python tests/test_installer_safety.py` | the installers, against a local stand-in for the release page |
 
 Set `SLINT_EMIT_DEBUG_INFO=1` when building the tests: the UI tests find elements by
-their accessible name. `.github/workflows/app.yml` runs all of it on Windows, macOS and
-Linux, except the UI flows, which need Windows.
+their accessible name. On macOS, also point `TMPDIR` at a folder without links, for example
+`mkdir -p ~/chasm-tmp && export TMPDIR=~/chasm-tmp`: the default one is behind the `/var`
+link, and Chasm refuses linked folders. `.github/workflows/app.yml` runs all of it on
+Windows, macOS and Linux, except the UI flows, which need Windows.
 
 ## Install a checkout build
 

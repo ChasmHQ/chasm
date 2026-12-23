@@ -31,6 +31,22 @@ struct ProcessTree {
     job: WindowsJob,
 }
 
+/// Signals the worker's process group; `false` means that no process is left in it.
+#[cfg(unix)]
+fn signal_group(pgid: i32, signal: i32) -> std::io::Result<bool> {
+    if unsafe { libc::kill(-pgid, signal) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        // macOS answers EPERM while the group only holds ended processes that nobody collected yet.
+        // Report it as not empty: the caller keeps checking until its time limit.
+        Some(libc::EPERM) if cfg!(target_os = "macos") => Ok(true),
+        _ => Err(error),
+    }
+}
+
 impl ProcessTree {
     fn terminate(&mut self) -> Result<(), GatewayError> {
         let terminated = match self.termination {
@@ -39,10 +55,7 @@ impl ProcessTree {
                 #[cfg(windows)]
                 let terminated = self.job.terminate();
                 #[cfg(unix)]
-                let terminated = {
-                    let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
-                    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                };
+                let terminated = signal_group(self.pgid, libc::SIGKILL).is_ok();
                 self.termination = Some(terminated);
                 let _ = self.child.start_kill();
                 terminated
@@ -60,14 +73,9 @@ impl ProcessTree {
         { self.job.is_empty() }
         #[cfg(unix)]
         {
-            let result = unsafe { libc::kill(-self.pgid, 0) };
-            if result == 0 {
-                Ok(false)
-            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                Ok(true)
-            } else {
-                Err(GatewayError::worker("Could not inspect the debugger process group; cleanup is unconfirmed."))
-            }
+            signal_group(self.pgid, 0).map(|occupied| !occupied).map_err(|_| {
+                GatewayError::worker("Could not inspect the debugger process group; cleanup is unconfirmed.")
+            })
         }
     }
 }
