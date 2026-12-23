@@ -176,10 +176,12 @@ interactive test session; a staging build does not verify either.
 
 ## Release
 
-1. Push a tag such as `v0.2.0`. `.github/workflows/release.yml` builds the Windows x64,
+1. Update [RELEASE_NOTES.md](RELEASE_NOTES.md), which becomes the text of the release, and
+   the version in `Cargo.toml`.
+2. Push a tag such as `v0.2.0`. `.github/workflows/release.yml` builds the Windows x64,
    macOS ARM64 and Linux x64 packages and attaches them to a **draft** release.
-2. Test the draft's packages on each system.
-3. Publish the release as the latest one, not as a pre-release. The install scripts
+3. Test the draft's packages on each system.
+4. Publish the release as the latest one, not as a pre-release. The install scripts
    download from `releases/latest`, so users get nothing before this step.
 
 ## Plans

@@ -682,7 +682,113 @@ def fork(options):
         upstream.wait(15)
 
 
-FLOWS = {flow.__name__: flow for flow in (welcome, contract, ai, debugger, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+def demo(options):
+    """The demo guide (docs/DEMO.md): a revert, a theft, undo, and the fix."""
+    attacker = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+
+    def sources(root):
+        return shutil.copytree(REPO / "examples" / "demo", root / "sources")
+
+    def move(u, amount, nth=0):
+        u.click("TX move", nth=nth)
+        u.fill("from (address)", "0x" + OWNER)
+        u.fill("to (address)", attacker)
+        u.fill("amount (uint256)", amount)
+        u.click("ether to wei")
+        u.click("Send")
+
+    def body(u):
+        u.send("resize", w=1360, h=720)
+        u.wait("Deploy DemoVault", 120)
+        u.click("Wallet")
+        u.click("Anvil dev key #0")
+        u.click("Deploy DemoVault")
+        time.sleep(0.4)
+        u.click("Deploy", nth=1)
+        u.wait("Connected instance")
+        u.click("PAY deposit")
+        u.click("ether")
+        u.fill("Call value", "2")
+        u.click("Send")
+        u.wait("Transaction confirmed")
+
+        u.click("TX withdraw")
+        u.fill("amount (uint256)", "5")
+        u.click("ether to wei")
+        u.click("Send")
+        u.wait("Reverted before sending")
+        reason = "NotEnough(available: 2000000000000000000, requested: 5000000000000000000)"
+        check("the revert names both amounts", u.has(reason) and node() == 2, node())
+        u.shot("revert")
+        u.click("Debug this call")
+        u.wait(" of ")
+        time.sleep(1)
+        u.click("Variables")
+        time.sleep(1)
+        check("the debugger names the same amounts", u.has(reason))
+        check("the local variable is shown", u.has("available") and u.has("2 ether"))
+        u.shot("debug-revert")
+
+        u.click("Wallet")
+        u.click("Anvil dev key #1")
+        time.sleep(1)
+        move(u, "2")
+        u.wait("Transaction confirmed")
+        u.click("Debug steps")
+        u.wait(" of ")
+        time.sleep(1)
+        u.click("Variables")
+        time.sleep(1)
+        u.click("Next")  # the first SSTORE
+        time.sleep(0.5)
+        u.click("Step instruction", contains=True)
+        time.sleep(0.8)
+        check("the debugger shows whose balance is moved, and who signed", u.has("(Anvil #0)") and u.has("(Anvil #1, signer)"))
+        u.shot("debug-move")
+        u.click("Contracts")
+        u.click("TX withdraw")
+        u.fill("amount (uint256)", "2")
+        u.click("ether to wei")
+        u.click("Send")
+        u.wait("Transaction confirmed")
+        time.sleep(2)
+        check("the second account took the deposit", int(rpc("eth_getBalance", VAULT, "latest"), 16) == 0 and " 10001.99" in u.account(), u.account())
+        u.shot("stolen")
+
+        u.click("Explorer")
+        time.sleep(1)
+        u.click("Timeline")
+        time.sleep(0.5)
+        u.shot("timeline")
+        row = next(item for item in u.shown() if item["label"].startswith("before DemoVault.move"))
+        undo = min((item for item in u.shown() if item["label"] == "Revert to here" and item["role"] == "Button"), key=lambda item: abs(item["y"] - row["y"]))
+        u.send("click", x=undo["x"] + undo["w"] / 2, y=undo["y"] + undo["h"] / 2)
+        u.wait("Reverted to before")
+        time.sleep(1)
+        check("the theft is undone", node() == 2 and int(rpc("eth_getBalance", VAULT, "latest"), 16) == 2 * 10**18, node())
+
+        source = u.workspace / "DemoVault.sol"
+        text = source.read_text(encoding="utf-8")
+        line = "        uint256 available = balanceOf[from];\n"
+        assert text.count(line) == 1
+        source.write_text(text.replace(line, '        require(msg.sender == from, "Not your deposit");\n' + line), encoding="utf-8")
+        u.click("Contracts")
+        u.click("Recompile")
+        u.wait("artifact is missing or changed", 60)
+        u.click("Deploy DemoVault")
+        time.sleep(0.5)
+        u.click("Deploy", nth=1)
+        u.wait("Deployed DemoVault")
+        time.sleep(1)
+        move(u, "2", nth=1)  # the old deployment is still listed first
+        u.wait("Not your deposit")
+        check("the fixed contract refuses the theft", node() == 3, node())
+        u.shot("fixed")
+
+    session(options, "demo", body, sources=sources)
+
+
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():

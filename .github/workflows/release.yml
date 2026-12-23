@@ -65,11 +65,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8
         with:
           path: upload
           merge-multiple: true
-      - run: gh release create "$TAG" upload/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chasm $TAG" --generate-notes
+      - run: gh release create "$TAG" upload/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chasm $TAG" --notes-file docs/RELEASE_NOTES.md
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

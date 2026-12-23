@@ -48,6 +48,9 @@ build are gone. Technical detail for each area is in the
 - Icons match their action, and the app has its own icon.
 
 ### Fixes
+- The debugger shows the numbers in a custom error in decimal, like the contract page. They were in hex, without a `0x`.
+- Negative numbers have a minus sign in the debugger.
+- On macOS, cancelling a debugger session no longer reports a cleanup error after the process has ended.
 - An AI client can select a function with the ID that `contracts.view` lists. It was always refused.
 - Choosing a folder on the first screen opens it. It used to stay on *Opening project…* forever.
 - Keyboard shortcuts work right after a project opens, without a click first.
@@ -64,4 +67,4 @@ build are gone. Technical detail for each area is in the
 ### Development
 - CI tests the app on Windows, macOS and Linux. A version tag builds the release packages as a draft.
 - `tests/live/ui_flows.py` clicks through the real app and checks the results.
-- The README is split into a user guide and developer notes.
+- The README is split into a user guide and developer notes, and there is a [demo guide](docs/DEMO.md) with its own contract.

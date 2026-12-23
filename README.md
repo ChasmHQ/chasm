@@ -18,7 +18,9 @@ local Anvil node, call them, and step through any call line by line in the sourc
 - **Repeats checks** with macros, from a form or saved calls.
 - **Optional AI control** through a local API and MCP server. It never returns a private key, mnemonic or password.
 
-The [user guide](docs/USER_GUIDE.md) describes every feature and its limits.
+The [demo guide](docs/DEMO.md) shows it in 5 to 10 minutes: find out why a call fails, steal a
+deposit through a bug, undo it and test the fix. The [user guide](docs/USER_GUIDE.md)
+describes every feature and its limits.
 
 <details>
 <summary>More screenshots</summary>
@@ -56,7 +58,7 @@ git clone -b native-ui https://github.com/ChasmHQ/chasm
 cd chasm
 cargo build --release --locked --manifest-path native-debugger/Cargo.toml -p chasm-revm-debugger --bins
 cargo build --release --locked -j 6
-.\target\release\chasm.exe .\contracts
+.\target\release\chasm.exe .\examples\demo
 ```
 
 To install that build for your user and add it to PATH, run `.\install.ps1 -WithDebugger`.
@@ -74,9 +76,9 @@ To update or remove Chasm, run `uninstall.ps1`. It keeps your projects and walle
 
 ### macOS and Linux
 
-Not ready for daily use. The app has not been run on a Mac yet, and on both systems Deploy
-and Send are disabled and there are no native file dialogs. The build steps and
-`install.sh` are in the [development notes](docs/DEVELOPMENT.md).
+Not ready for daily use. The automated tests pass on both, but Deploy and Send are disabled,
+there are no native file dialogs, and nobody has used the window on a Mac yet. The build
+steps and `install.sh` are in the [development notes](docs/DEVELOPMENT.md).
 
 ## First steps
 
@@ -92,6 +94,7 @@ There is also a terminal debugger: `chasm cli run tests/Token.t.sol`.
 
 ## More
 
+- [Demo guide](docs/DEMO.md): a tour with one small contract
 - [User guide](docs/USER_GUIDE.md): features, forks, Live Wallet and their limits
 - [DEBUGGER.md](DEBUGGER.md): debugger commands, keys and panes
 - [AI quickstart](.agents/skills/chasm-bugbounty/references/quickstart.md): connect an AI client and let it deploy, call and debug. It is part of a skill that installs with Chasm, in its `skills` folder; copy that into your AI client's skills folder
