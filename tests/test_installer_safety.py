@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 MARKER = b"chasm-install-package-v1\n"
+# The first PowerShell on a fresh CI machine can take more than 15 seconds to start.
+TIMEOUT = 180
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -79,7 +81,7 @@ class ReleaseDownloadTests(unittest.TestCase):
         self.archive.with_name(self.archive.name + ".sha256").write_text(f"{digest}  {self.archive.name}\n", encoding="ascii")
 
     def install(self):
-        result = subprocess.run(self.command, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+        result = subprocess.run(self.command, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT, check=False)
         return result.returncode, " ".join(result.stdout.decode(errors="replace").split()), (self.home / "ran.txt").exists()
 
     def test_a_matching_package_is_installed(self):
@@ -134,7 +136,7 @@ class PackageRoundTripTests(unittest.TestCase):
                     command = [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(package / f"{name}.ps1"), *options]
                 else:
                     command = ["bash", str(package / f"{name}.sh"), "--prefix", str(home / "Chasm")]
-                result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+                result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT, check=False)
                 return result.returncode, result.stdout.decode(errors="replace")
 
             code, output = run("install", *(["-NoPath"] if windows else []))
@@ -164,7 +166,7 @@ class InstallerSafetyTests(unittest.TestCase):
                 setup = subprocess.run(
                     [str(powershell), "-NoProfile", "-Command",
                      "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:CHASM_TEST_LINK -Target $env:CHASM_TEST_TARGET | Out-Null"],
-                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False,
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, check=False,
                 )
                 if setup.returncode:
                     self.skipTest("the system does not permit test junction creation")
@@ -193,7 +195,7 @@ class InstallerSafetyTests(unittest.TestCase):
                 uninstall = ["bash", str(ROOT / "uninstall.sh"), "--worker-only", "--prefix", str(link)]
                 expected = b"symbolic link"
             for command in (install, uninstall):
-                result = subprocess.run(command, env=env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False)
+                result = subprocess.run(command, env=env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected, result.stdout + result.stderr)
                 self.assertEqual(sentinel.read_text(encoding="ascii"), "keep")

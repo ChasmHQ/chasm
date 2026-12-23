@@ -61,11 +61,13 @@ jobs:
             rm -r "solc-$version"
           done
       - name: Test the app
+        id: app
         run: cargo test --locked --bin chasm
       - name: Check the installers
         run: uv run --no-project python tests/test_installer_safety.py
+      # Runs even when an installer check failed, but not without a working build.
       - name: Run the UI flows
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.app.outcome == 'success' }}
         run: |
           cargo build --locked --manifest-path native-debugger/Cargo.toml -p chasm-revm-debugger --bins
           cargo build --locked --bin chasm
