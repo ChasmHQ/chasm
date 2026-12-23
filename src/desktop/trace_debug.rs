@@ -950,10 +950,13 @@ impl Session {
     }
 }
 
+/// Token text with decimal numbers, 0x addresses (checksummed) and 0x bytes.
 pub fn token_text(token: &ethers::abi::Token) -> String {
     use ethers::abi::Token;
     match token {
         Token::Address(address) => ethers::utils::to_checksum(address, None),
+        // Signed values are decoded as 256-bit two's complement.
+        Token::Int(value) if value.bit(255) => format!("-{}", value.overflowing_neg().0),
         Token::Uint(value) | Token::Int(value) => value.to_string(),
         Token::Bool(value) => value.to_string(),
         Token::String(text) => format!("{text:?}"),

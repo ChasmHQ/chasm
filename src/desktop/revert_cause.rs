@@ -2,7 +2,7 @@
 //! function, and its revert data decoded against every ABI Chasm knows. The
 //! outer frames usually only bubble that data up, so the deepest frame that
 //! reverted on its own is the one to read.
-use super::trace_debug::Session;
+use super::trace_debug::{token_text, Session};
 use ethers::abi::{Abi, AbiDecode, Function, FunctionExt};
 
 /// One reverting frame: where it is in the trace and what it returned.
@@ -212,18 +212,6 @@ pub fn decode_reason(data: &[u8], abis: &[(String, Abi)]) -> String {
     }
 }
 
-/// Token text with 0x addresses (checksummed) and 0x bytes.
-fn token_text(token: &ethers::abi::Token) -> String {
-    use ethers::abi::Token;
-    match token {
-        Token::Address(address) => ethers::utils::to_checksum(address, None),
-        Token::Bytes(bytes) | Token::FixedBytes(bytes) => format!("0x{}", ethers::utils::hex::encode(bytes)),
-        Token::Array(items) | Token::FixedArray(items) => format!("[{}]", items.iter().map(token_text).collect::<Vec<_>>().join(", ")),
-        Token::Tuple(items) => format!("({})", items.iter().map(token_text).collect::<Vec<_>>().join(", ")),
-        other => other.to_string(),
-    }
-}
-
 fn panic_text(code: u64) -> &'static str {
     match code {
         0x01 => "assert failed",
@@ -262,6 +250,13 @@ mod tests {
         let text = decode_reason(&data, &[("USDC".into(), token)]);
         assert!(text.starts_with("ERC20InsufficientBalance(sender: 0x1111111111111111111111111111111111111111"), "{text}");
         assert!(text.contains("balance: 5") && text.contains("needed: 9") && text.ends_with("from USDC"), "{text}");
+        let vault = abi(r#"[{"type":"error","name":"NotEnough","inputs":[{"name":"available","type":"uint256"},{"name":"change","type":"int64"}]}]"#);
+        let mut data = vault.errors["NotEnough"][0].signature().as_bytes()[..4].to_vec();
+        data.extend(ethers::abi::encode(&[
+            ethers::abi::Token::Uint(2_000_000_000_000_000_000u64.into()),
+            ethers::abi::Token::Int(ethers::types::U256::from(5).overflowing_neg().0),
+        ]));
+        assert_eq!(decode_reason(&data, &[("Vault".into(), vault)]), "NotEnough(available: 2000000000000000000, change: -5) from Vault");
         let mut panic = vec![0x4e, 0x48, 0x7b, 0x71];
         panic.extend(ethers::abi::encode(&[ethers::abi::Token::Uint(0x11.into())]));
         assert_eq!(decode_reason(&panic, &[]), "Panic(0x11): arithmetic overflow or underflow");
