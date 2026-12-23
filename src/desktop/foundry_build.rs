@@ -1007,10 +1007,10 @@ pub(super) fn command_plan(review: &FoundryPreflight, temp: &Path, solc: &Path) 
         OsStr::new("evm.deployedBytecode.immutableReferences"),
         OsStr::new("--use"),
         solc.as_os_str(),
+        // The reviewed foundry.toml is the one in this root. Newer Forge versions
+        // refuse --config-path together with --root.
         OsStr::new("--root"),
         review.workspace.as_os_str(),
-        OsStr::new("--config-path"),
-        review.config_path.as_os_str(),
         OsStr::new("--out"),
         out.as_os_str(),
         OsStr::new("--cache-path"),

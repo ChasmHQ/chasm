@@ -57,7 +57,7 @@ build are gone. Technical detail for each area is in the
 - The debugger opens with the failing line and the current opcode in view, at any window height.
 - Moving a panel to its own window no longer collapses the main window.
 - A busy port 3000 no longer stops a project from opening.
-- Trusted Foundry Build finds `forge` in PATH.
+- Trusted Foundry Build finds `forge` in PATH, and works with newer Foundry versions that refuse `--root` with `--config-path`.
 - A missing Anvil names Foundry and where to get it.
 - A project whose state cannot be saved or verified is kept as it was instead of being overwritten.
 

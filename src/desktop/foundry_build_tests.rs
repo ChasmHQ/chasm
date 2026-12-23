@@ -336,7 +336,8 @@ fn command_targets_reviewed_root_and_isolated_directories() {
     }
     assert_eq!(Path::new(option("--use")), solc);
     assert_eq!(Path::new(option("--root")), review.workspace);
-    assert_eq!(Path::new(option("--config-path")), review.config_path);
+    assert_eq!(review.config_path, review.workspace.join("foundry.toml"));
+    assert!(!args.iter().any(|item| item == "--config-path"));
     assert_eq!(Path::new(option("--out")), output.path().join("out"));
     assert_eq!(
         Path::new(option("--cache-path")),
