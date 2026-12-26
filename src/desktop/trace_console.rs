@@ -1,7 +1,9 @@
 //! sevm-style command line over a recorded step-debugger session. Commands
 //! only move the cursor or read recorded state; nothing runs on the node.
+use super::complete::{self, Choice, Choices};
 use super::trace_debug::Session;
 use ethers::types::U256;
+use std::collections::{BTreeMap, HashMap};
 
 pub const HELP: &str = "\
 s, step          next source line, entering calls      rs   reverse
@@ -35,6 +37,183 @@ ni, nexti        one instruction, stepping over calls
 txs              transactions of a scenario; tx <n> jumps to one's first step
 compare <file>   first divergence and effect differences against a saved trace (compare alone lists them)
 The recorded trace is read-only: set and Keep belong to the test debugger.";
+
+/// Commands offered by Tab, under their long names. A trailing space means
+/// that an argument follows.
+const COMMANDS: &[(&str, &str)] = &[
+    ("step", "next source line, entering calls"),
+    ("next", "next line in this function"),
+    ("stepi", "one EVM instruction"),
+    ("nexti", "one instruction, stepping over calls"),
+    ("finish", "run until this function returns"),
+    ("continue", "run to the next breakpoint"),
+    ("break ", "stop at a line, an opcode or a condition"),
+    ("print ", "a state variable or the stack"),
+    ("locals", "Solidity locals here"),
+    ("args", "decoded arguments of the call"),
+    ("where", "current location"),
+    ("writes", "storage writes so far"),
+    ("diff", "everything the execution changed"),
+    ("calls", "the call tree"),
+    ("frame ", "jump to a call frame"),
+    ("gas", "gas per call; gas lines per source line"),
+    ("find ", "next step running an opcode"),
+    ("rfind ", "previous step running an opcode"),
+    ("watch ", "stop where a write changes a variable"),
+    ("unwatch ", "stop watching"),
+    ("delete ", "delete a breakpoint; alone, all of them"),
+    ("info ", "list breakpoints or locals"),
+    ("goto ", "jump to a step number"),
+    ("sload ", "a raw storage slot"),
+    ("x ", "memory bytes at an offset"),
+    ("rs", "step, backward"),
+    ("rn", "next, backward"),
+    ("rsi", "stepi, backward"),
+    ("rfin", "finish, backward"),
+    ("rc", "continue, backward"),
+    ("txs", "transactions of a scenario"),
+    ("tx ", "jump to a transaction"),
+    ("compare ", "compare with a saved trace"),
+    ("help", "every command"),
+];
+
+/// What Tab offers at the end of `line`. Without a session only commands are
+/// known. `labels` names addresses; `saved` lists saved traces as (file, label).
+pub fn complete(session: Option<&Session>, line: &str, labels: &HashMap<String, String>, saved: &dyn Fn() -> Vec<(String, String)>) -> Choices {
+    let Some((head, at)) = complete::command(line) else {
+        let start = line.len() - line.trim_start().len();
+        return Choices::matching(line, start, COMMANDS.iter().map(|(text, detail)| Choice::new(*text, *detail)));
+    };
+    let Some((session, step)) = session.and_then(|session| Some((session, session.current()?))) else { return Choices::default() };
+    let word = complete::word_start(line);
+    // Whole words between the command and the one being typed.
+    let before: Vec<&str> = line[at..word.max(at)].split_whitespace().collect();
+    let opcodes = |range: std::ops::Range<usize>| {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for step in &session.steps[range] {
+            *counts.entry(&step.op).or_default() += 1;
+        }
+        counts.into_iter().map(|(op, count)| Choice::new(op, format!("{count}×"))).collect::<Vec<_>>()
+    };
+    let slots = || {
+        let mut names = Names::default();
+        let written: Vec<_> = session.writes.iter().filter(|write| write.account == step.context).collect();
+        written.into_iter().map(|write| Choice::new(format!("{:#x}", write.slot), names.slot(session, &write.address, write.slot))).collect::<Vec<_>>()
+    };
+    let items = match (head, before.as_slice()) {
+        ("b" | "break", words) if words.contains(&"if") => {
+            let condition = at + line[at..].find("if ").map_or(0, |found| found + 3);
+            return condition_choices(session, line, condition, labels);
+        }
+        ("b" | "break", []) => {
+            let mut items = vec![
+                Choice::new("op ", "every run of an opcode"),
+                Choice::new("entry", "entering any call"),
+                Choice::new("if ", "where a condition becomes true"),
+                Choice::new(format!("*{}", step.pc), format!("this pc, {}", step.op)),
+            ];
+            if let Some((_, source)) = session.source_lines(session.cursor) {
+                let ran = source.iter().enumerate().filter(|(index, _)| session.line_hits(&step.address, index + 1) > 0);
+                items.extend(ran.map(|(index, text)| Choice::new((index + 1).to_string(), complete::short(text))));
+            }
+            items
+        }
+        ("b" | "break", ["op"]) => opcodes(0..session.steps.len()),
+        ("b" | "break", ["entry"]) => Vec::new(),
+        ("b" | "break", [_] | ["op", _]) => vec![Choice::new("if ", "only where a condition holds")],
+        ("d" | "delete", _) => {
+            let mut lines = session.breakpoints.clone();
+            lines.sort_unstable();
+            let mut items: Vec<Choice> = lines.iter().map(|line| Choice::new(line.to_string(), "line")).collect();
+            items.extend(session.pc_breaks.iter().map(|pc| Choice::new(format!("*{pc}"), "pc")));
+            items.extend(session.op_breaks.iter().map(|op| Choice::new(format!("op {op}"), "opcode")));
+            if session.break_on_entry {
+                items.push(Choice::new("entry", "entering any call"));
+            }
+            if !session.when.is_empty() {
+                items.push(Choice::new("if", session.when.join("; ")));
+            }
+            return Choices::matching(line, at, items);
+        }
+        ("info" | "i", []) => vec![Choice::new("b", "breakpoints"), Choice::new("locals", "Solidity locals here")],
+        // A name that finds a mapping key can hold spaces, such as Anvil #1.
+        ("p" | "print", _) => return variable_choices(session, line, at, labels, vec![Choice::new("stack", "every stack word"), Choice::new("stack[", "one word; 0 is the top")]),
+        ("watch", ["slot"]) | ("sload", []) => slots(),
+        ("watch", _) => return variable_choices(session, line, at, labels, vec![Choice::new("slot ", "a raw storage slot")]),
+        ("unwatch", _) => return Choices::matching(line, at, session.watches.iter().map(|watch| Choice::new(&watch.label, ""))),
+        ("find", []) => opcodes(session.cursor + 1..session.steps.len()),
+        ("rfind", []) => opcodes(0..session.cursor),
+        ("gas", []) => vec![Choice::new("lines", "gas per source line")],
+        ("frame", []) => session.call_frames().into_iter().enumerate().map(|(index, (_, text))| Choice::new(index.to_string(), text)).collect(),
+        ("tx", []) => session.parts.iter().enumerate().map(|(index, part)| Choice::new((index + 1).to_string(), &part.title)).collect(),
+        ("compare", []) => saved().into_iter().map(|(file, label)| Choice::new(file, label)).collect(),
+        _ => Vec::new(),
+    };
+    Choices::matching(line, word, items)
+}
+
+/// State variable paths from `at` on, after `first` where a variable name starts.
+fn variable_choices(session: &Session, line: &str, at: usize, labels: &HashMap<String, String>, first: Vec<Choice>) -> Choices {
+    let path = &line[at..];
+    let mut items = first;
+    let mut start = 0;
+    if let Some((step, layout)) = session.current().and_then(|step| Some((step, session.layout_at(&step.address)?))) {
+        let read = |slot| session.storage_at(&step.context, slot, session.cursor);
+        let (part, found) = layout.complete(path, &|slot, kind| mapping_keys(session, slot, kind, labels), &read);
+        start = part;
+        if part > 0 {
+            items.clear();
+        }
+        items.extend(found);
+    }
+    Choices::matching(line, at + start, items)
+}
+
+/// Keys for the mapping at `slot`: those the execution hashed, then, for an
+/// address, every account that has a name or ran in the trace.
+fn mapping_keys(session: &Session, slot: U256, kind: &str, labels: &HashMap<String, String>) -> Vec<Choice> {
+    if kind == "bool" {
+        return ["true", "false"].map(|text| Choice::new(text, "")).into();
+    }
+    let used = session.preimages.values().filter(|bytes| bytes.len() == 64 && U256::from_big_endian(&bytes[32..]) == slot);
+    let mut keys: Vec<(u8, String)> = used.filter_map(|bytes| Some((0, super::storage_layout::key_from_word(kind, &bytes[..32])?))).collect();
+    if kind == "address" || kind.starts_with("contract ") {
+        let checksum = |text: &str| text.parse::<ethers::types::Address>().ok().map(|address| ethers::utils::to_checksum(&address, None));
+        keys.extend(labels.keys().filter_map(|address| Some((1, checksum(address)?))));
+        keys.extend(session.accounts().iter().filter_map(|address| Some((2, checksum(address)?))));
+    }
+    let label = |key: &str| labels.get(&key.to_ascii_lowercase()).cloned().unwrap_or_default();
+    keys.sort_by_cached_key(|(rank, key)| (*rank, label(key), key.len(), key.clone()));
+    keys.into_iter()
+        .map(|(rank, key)| {
+            let name = label(&key);
+            let used = if rank == 0 { "used here" } else { "" };
+            let detail = [name.as_str(), used].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(", ");
+            Choice::new(key, detail).or(name)
+        })
+        .collect()
+}
+
+/// Operands and operators of a breakpoint condition that starts at `from`.
+fn condition_choices(session: &Session, line: &str, from: usize, labels: &HashMap<String, String>) -> Choices {
+    let condition = &line[from..];
+    let mut nested = 0;
+    let mut start = 0;
+    for (index, c) in condition.char_indices() {
+        match c {
+            '[' => nested += 1,
+            ']' => nested -= 1,
+            ' ' | '=' | '!' | '<' | '>' | '&' | '|' if nested == 0 => start = index + 1,
+            _ => {}
+        }
+    }
+    let before = condition[..start].trim_end();
+    if start == condition.len() && !before.is_empty() && !before.ends_with(['=', '<', '>', '&', '|']) {
+        return Choices::matching(line, line.len(), ["== ", "!= ", "> ", "< ", ">= ", "<= ", "&& ", "|| "].map(|text| Choice::new(text, "")));
+    }
+    let first = [("stack[", "a stack word; 0 is the top"), ("pc", "program counter"), ("depth", "call depth"), ("gas", "gas left")];
+    variable_choices(session, line, from + start, labels, first.map(|(text, detail)| Choice::new(text, detail)).into())
+}
 
 /// Run one command line and return what to print.
 pub fn run(session: &mut Session, line: &str) -> String {
@@ -132,7 +311,7 @@ pub fn run(session: &mut Session, line: &str) -> String {
             if done.is_empty() { "No storage written up to this step.".into() } else { done.join("\n") }
         }
         "diff" => diff(session),
-        "locals" | "info locals" => match session.locals() {
+        "locals" => match session.locals() {
             Some(locals) if !locals.is_empty() => locals.iter().map(|(name, kind, value)| format!("{name} ({kind}) = {value}")).collect::<Vec<_>>().join("\n"),
             Some(_) => "No locals in scope here.".into(),
             None => session.locals_unavailable().into(),
@@ -248,6 +427,10 @@ pub fn run(session: &mut Session, line: &str) -> String {
             out.extend(session.watches.iter().map(|watch| format!("watch {}", watch.label)));
             if out.is_empty() { "No breakpoints.".into() } else { out.join("\n") }
         }
+        "info" | "i" => match args.first() {
+            Some(&"locals") => run(session, "locals"),
+            _ => "Usage: info b, info locals".into(),
+        },
         "goto" | "g" => match args.first().and_then(|text| text.parse::<usize>().ok()).filter(|step| *step > 0) {
             Some(step) => {
                 session.go(step - 1);
@@ -520,6 +703,53 @@ mod tests {
         assert_eq!(run(&mut session, "b *3"), "Break at pc 3 in any contract.");
         assert!(run(&mut session, "goto 1").starts_with("step 1/3"));
         assert!(run(&mut session, "c").starts_with("step 3/3"));
+    }
+
+    #[test]
+    fn tab_offers_what_the_trace_holds() {
+        let labels = HashMap::from([("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".to_string(), "Anvil #0".to_string())]);
+        let saved = || vec![("local-1-call.json".to_string(), "Call".to_string())];
+        let texts = |session: Option<&Session>, line: &str| -> Vec<String> {
+            complete(session, line, &labels, &saved).items.into_iter().map(|item| item.text).collect()
+        };
+        let mut session = session();
+        assert_eq!(texts(None, "st"), ["step", "stepi"]);
+        assert!(texts(None, "find ").is_empty(), "arguments need a trace");
+        assert_eq!(texts(Some(&session), "find "), ["SLOAD", "STOP"], "only what is still ahead");
+        assert!(texts(Some(&session), "rfind ").is_empty());
+        assert_eq!(texts(Some(&session), "b op s"), ["SLOAD", "STOP"]);
+        assert_eq!(texts(Some(&session), "b op SLOAD "), ["if "]);
+        assert_eq!(texts(Some(&session), "b "), ["op ", "entry", "if ", "*0"]);
+        assert_eq!(texts(Some(&session), "b if d"), ["depth"]);
+        assert_eq!(texts(Some(&session), "b if depth ")[..2], ["== ", "!= "]);
+        assert_eq!(texts(Some(&session), "b if depth == 1 && p"), ["pc"]);
+        assert_eq!(texts(Some(&session), "p s"), ["stack", "stack["]);
+        assert_eq!(texts(Some(&session), "compare "), ["local-1-call.json"]);
+        assert!(texts(Some(&session), "d ").is_empty());
+        for line in ["b 12", "b *3", "b op sload", "b if pc == 2", "watch slot 5"] {
+            run(&mut session, line);
+        }
+        assert_eq!(texts(Some(&session), "d "), ["12", "*3", "op SLOAD", "if"]);
+        assert_eq!(texts(Some(&session), "d op"), ["op SLOAD"]);
+        assert_eq!(texts(Some(&session), "unwatch slot"), ["slot 0x5"]);
+        // Every offered command is one that runs.
+        for (command, _) in COMMANDS {
+            assert!(!run(&mut session, command).starts_with("Unknown command"), "{command}");
+        }
+        assert_eq!(run(&mut session, "info locals"), run(&mut session, "locals"));
+        let nested = nested();
+        assert_eq!(texts(Some(&nested), "sload "), ["0x1", "0x2"], "slots of the account at the cursor");
+        assert_eq!(texts(Some(&nested), "frame ").len(), nested.call_frames().len());
+        // Keys the trace hashed come first, then named accounts; a name finds its address.
+        let mut used = vec![0u8; 31];
+        used.push(0x11);
+        used.extend([0u8; 32]);
+        session.preimages.insert(U256::one(), used);
+        let keys = mapping_keys(&session, U256::zero(), "address", &labels);
+        assert_eq!(keys.iter().map(|key| key.detail.as_str()).collect::<Vec<_>>(), ["used here", "Anvil #0", ""]);
+        assert_eq!(keys[1].text, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+        assert_eq!(Choices::matching("p m[anv", 4, keys).items.len(), 1);
+        assert_eq!(mapping_keys(&session, U256::zero(), "uint256", &labels)[0].text, "17");
     }
 
     /// 0xaa writes slot 1 = 5, DELEGATECALLs 0xbb which writes slot 2 = 7 in

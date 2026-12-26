@@ -597,7 +597,29 @@ fn wire_host(ui: &MainWindow, registry: &Hosts, host: Option<PaneId>) {
         refresh_all();
     });
     let weak = Rc::downgrade(registry);
-    ui.global::<PanelLogic>().on_console_complete(move || {
+    ui.global::<PanelLogic>().on_console_key(move |key, line| {
+        let Some(registry) = weak.upgrade() else { return false };
+        let state = registry.borrow().state.clone();
+        let used = {
+            let mut state = state.lock().unwrap();
+            if blocked(&state) {
+                return false;
+            }
+            let mut list = std::mem::take(&mut state.console_choices);
+            let (used, text) = list.key(&key, &line, debug_stop(&state), &|line| super::console::complete(state.debug.snapshot.as_ref(), line));
+            state.console_choices = list;
+            if let Some(text) = text {
+                state.console.set_draft(&text);
+            }
+            used
+        };
+        if used {
+            refresh_all();
+        }
+        used
+    });
+    let weak = Rc::downgrade(registry);
+    ui.global::<PanelLogic>().on_console_pick(move |index| {
         let Some(registry) = weak.upgrade() else { return };
         let state = registry.borrow().state.clone();
         {
@@ -605,35 +627,11 @@ fn wire_host(ui: &MainWindow, registry: &Hosts, host: Option<PaneId>) {
             if blocked(&state) {
                 return;
             }
-            let choices = [
-                "help",
-                "continue",
-                "step",
-                "stepi",
-                "next",
-                "finish",
-                "print ",
-                "ptype ",
-                "bt",
-                "info locals",
-                "info args",
-                "info storage",
-                "info gas",
-                "info logs",
-                "info registers",
-                "info breakpoints",
-                "break ",
-                "watch ",
-                "delete ",
-                "list",
-                "disassemble",
-                "cancel",
-                "history",
-                "clear",
-            ];
-            let matches = choices.iter().filter(|item| item.starts_with(state.console.draft())).collect::<Vec<_>>();
-            if matches.len() == 1 {
-                state.console.set_draft(matches[0]);
+            let mut list = std::mem::take(&mut state.console_choices);
+            let text = list.pick(index.max(0) as usize, &|line| super::console::complete(state.debug.snapshot.as_ref(), line));
+            state.console_choices = list;
+            if let Some(text) = text {
+                state.console.set_draft(&text);
             }
         }
         refresh_all();
@@ -1557,6 +1555,11 @@ fn update_viewport(ui: &MainWindow, zoom: f32) {
     ui.global::<PanelData>().set_bottom_limit(limit);
 }
 
+/// Stop of the test debugger that its console's suggestions belong to.
+fn debug_stop(state: &DesktopState) -> u64 {
+    state.debug.envelope.as_ref().map_or(0, |envelope| envelope.revision)
+}
+
 fn render_host(ui: &MainWindow, state: &DesktopState, pane: Option<&PaneId>) {
     let data = ui.global::<PanelData>();
     update_viewport(ui, state.zoom);
@@ -1567,6 +1570,8 @@ fn render_host(ui: &MainWindow, state: &DesktopState, pane: Option<&PaneId>) {
     if data.get_console_input().as_str() != state.console.draft() {
         data.set_console_input(state.console.draft().into());
     }
+    super::set_choices(state.console_choices.items(debug_stop(state)), &data.get_choices(), |choices| data.set_choices(choices));
+    data.set_choice(state.console_choices.selected as i32);
     data.set_left_width(state.layout.left_width);
     data.set_right_width(state.layout.right_width);
     data.set_bottom_height(state.layout.bottom_height);

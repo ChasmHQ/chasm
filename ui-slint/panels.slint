@@ -1,4 +1,5 @@
 import { LineEdit } from "line-edit.slint";
+import { ChoiceList, ChoiceRow } from "complete.slint";
 import { TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -87,6 +88,8 @@ export global PanelData {
     in property <string> text;
     in property <string> console-text;
     in-out property <string> console-input;
+    in property <[ChoiceRow]> choices;
+    in property <int> choice;
     in property <float> console-scroll-y: 0;
     in property <bool> console-follow: true;
     in-out property <string> drag-pane;
@@ -114,7 +117,9 @@ export global PanelLogic {
     callback console-submit(string);
     callback console-input-edited(string);
     callback console-history(int);
-    callback console-complete();
+    // As in TraceLogic.
+    callback console-key(string, string) -> bool;
+    callback console-pick(int);
     callback console-scroll(float);
     callback console-follow(bool);
     callback drag-drop(string, length, length);
@@ -288,12 +293,33 @@ export component ConsoleView inherits Rectangle {
             height: Theme.control-height;
             forward-focus: prompt;
             capture-key-pressed(event) => {
-                if event.text == Key.UpArrow && !event.modifiers.shift { PanelLogic.console-history(-1); return accept; }
-                if event.text == Key.DownArrow && !event.modifiers.shift { PanelLogic.console-history(1); return accept; }
-                if event.modifiers.control && (event.text == " " || event.text == Key.Space) { PanelLogic.console-complete(); return accept; }
+                if (event.text == Key.Tab && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt)
+                    || (event.modifiers.control && event.text == Key.Space) {
+                    PanelLogic.console-key("tab", prompt.text);
+                    prompt.caret-to-end();
+                    return accept;
+                }
+                if event.text == Key.UpArrow && !event.modifiers.shift {
+                    if !PanelLogic.console-key("up", prompt.text) { PanelLogic.console-history(-1); prompt.caret-to-end(); }
+                    return accept;
+                }
+                if event.text == Key.DownArrow && !event.modifiers.shift {
+                    if !PanelLogic.console-key("down", prompt.text) { PanelLogic.console-history(1); prompt.caret-to-end(); }
+                    return accept;
+                }
+                if event.text == Key.Return && PanelLogic.console-key("enter", prompt.text) { prompt.caret-to-end(); return accept; }
+                if event.text == Key.Escape && PanelLogic.console-key("escape", prompt.text) { return accept; }
                 return reject;
             }
-            prompt := LineEdit { width: parent.width; height: parent.height; text <=> PanelData.console-input; enabled: !PanelData.blocked; font-family: "Cascadia Mono"; font-size: 0.8125rem; hint: "(chasm) help"; label: "Debugger console command"; edited => { PanelLogic.console-input-edited(self.text); } accepted => { PanelLogic.console-submit(self.text); } }
+            prompt := LineEdit { width: parent.width; height: parent.height; text <=> PanelData.console-input; enabled: !PanelData.blocked; font-family: "Cascadia Mono"; font-size: 0.8125rem; hint: "Type a command, for example next or print total. Tab completes it."; label: "Debugger console command"; edited => { PanelLogic.console-input-edited(self.text); PanelLogic.console-key("edited", self.text); } accepted => { PanelLogic.console-submit(self.text); } }
         }
+    }
+    ChoiceList {
+        x: 0px; y: parent.height - Theme.control-height - self.height;
+        width: parent.width;
+        available: parent.height - Theme.control-height;
+        choices: PanelData.choices;
+        selected: PanelData.choice;
+        picked(index) => { PanelLogic.console-pick(index); prompt.focus(); prompt.caret-to-end(); }
     }
 }

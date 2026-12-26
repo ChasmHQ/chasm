@@ -2,6 +2,7 @@
 // disassembler tools: source and opcode listings side by side, machine state
 // on the right, the step timeline along the bottom.
 import { LineEdit } from "line-edit.slint";
+import { ChoiceList, ChoiceRow } from "complete.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, SideHeader, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -68,6 +69,9 @@ export global TraceData {
     in property <string> console-text;
     in property <[string]> console-lines;
     in-out property <string> console-input;
+    // Suggestions for the prompt; empty while the list is closed.
+    in property <[ChoiceRow]> choices;
+    in property <int> choice;
 }
 
 export global TraceLogic {
@@ -85,6 +89,9 @@ export global TraceLogic {
     callback delete-saved(string);
     callback console-run(string);
     callback console-history(int);
+    // "tab", "up", "down", "enter", "escape" or "edited", with the line; true when the suggestions used it.
+    callback console-key(string, string) -> bool;
+    callback console-pick(int);
     // Move the cursor to the first step of a call frame.
     callback select-frame(int);
     // Move a pane out of the integrated view: float it, or dock it in a zone
@@ -362,19 +369,42 @@ export component TraceConsolePane inherits Rectangle {
                 height: Theme.control-height;
                 forward-focus: console-prompt;
                 capture-key-pressed(event) => {
-                    if event.text == Key.UpArrow { TraceLogic.console-history(-1); return accept; }
-                    if event.text == Key.DownArrow { TraceLogic.console-history(1); return accept; }
+                    if (event.text == Key.Tab && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt)
+                        || (event.modifiers.control && event.text == Key.Space) {
+                        TraceLogic.console-key("tab", console-prompt.text);
+                        console-prompt.caret-to-end();
+                        return accept;
+                    }
+                    if event.text == Key.UpArrow && !event.modifiers.shift {
+                        if !TraceLogic.console-key("up", console-prompt.text) { TraceLogic.console-history(-1); console-prompt.caret-to-end(); }
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow && !event.modifiers.shift {
+                        if !TraceLogic.console-key("down", console-prompt.text) { TraceLogic.console-history(1); console-prompt.caret-to-end(); }
+                        return accept;
+                    }
+                    if event.text == Key.Return && TraceLogic.console-key("enter", console-prompt.text) { console-prompt.caret-to-end(); return accept; }
+                    if event.text == Key.Escape && TraceLogic.console-key("escape", console-prompt.text) { return accept; }
                     return reject;
                 }
                 console-prompt := LineEdit {
                     width: parent.width; height: parent.height;
                     font-family: "Cascadia Mono"; font-size: 0.8125rem;
-                    hint: "Type a command, for example: n, b 28, p stack[0], help";
+                    hint: "Type a command, for example n, b 28 or p stack[0]. Tab completes it.";
                     label: "Trace console command";
                     text <=> TraceData.console-input;
+                    edited => { TraceLogic.console-key("edited", self.text); }
                     accepted => { TraceLogic.console-run(self.text); }
                 }
             }
+    }
+    ChoiceList {
+        x: 0px; y: parent.height - Theme.control-height - self.height;
+        width: parent.width;
+        available: parent.height - Theme.control-height;
+        choices: TraceData.choices;
+        selected: TraceData.choice;
+        picked(index) => { TraceLogic.console-pick(index); console-prompt.focus(); console-prompt.caret-to-end(); }
     }
 }
 

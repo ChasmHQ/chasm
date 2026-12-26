@@ -124,6 +124,20 @@ trace ends there.
 
 The console at the bottom takes sevm-style commands over the recorded steps. Up and Down recall earlier commands.
 
+**Tab** completes the end of the line. One match is filled in; several open a list above the prompt, and typing narrows it. Up and Down move in the list, Tab takes the selected item, Enter takes it once an arrow has moved, a click works too, and Esc closes the list. The suggestions come from the trace at the cursor:
+
+| After | Tab offers |
+|---|---|
+| nothing | the commands |
+| `p`, `watch`, `b if` | state variables with their type and value, struct members and array indexes |
+| `p balanceOf[` | the keys this execution used, then named accounts; `p balanceOf[anvil #1` finds the address by its name |
+| `b` | the source lines that ran, this pc, `op`, `entry` and `if` |
+| `b op`, `find`, `rfind` | the opcodes in the trace, ahead of or behind the cursor |
+| `d`, `unwatch` | what is set now |
+| `frame`, `tx`, `sload`, `compare` | call frames, transactions, written slots and saved traces |
+
+The test debugger's console does the same with the locals, arguments, state variables, source lines and breakpoints of the last stop. Ctrl+Space works like Tab, and Shift+Tab leaves the prompt. In `chasm cli`, Tab completes command names and `info` topics.
+
 | Command | Reverse | What it does |
 |---|---|---|
 | `s`, `step` | `rs` | Step into |

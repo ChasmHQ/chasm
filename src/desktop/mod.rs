@@ -85,6 +85,7 @@ mod history;
 mod native_history;
 mod native_trace;
 mod trace_console;
+mod complete;
 mod macro_form;
 pub(crate) mod debug_session;
 mod debug_transport;
@@ -134,6 +135,14 @@ pub use render::compile_workspace_probe;
 use wire::*;
 
 slint::include_modules!();
+
+/// Shows a console's suggestions, leaving an unchanged list and its scrolling alone.
+fn set_choices(items: &[complete::Choice], shown: &ModelRc<ChoiceRow>, set: impl FnOnce(ModelRc<ChoiceRow>)) {
+    let rows: Vec<ChoiceRow> = items.iter().map(|item| ChoiceRow { text: item.text.as_str().into(), detail: item.detail.as_str().into() }).collect();
+    if !shown.iter().eq(rows.iter().cloned()) {
+        set(model(rows));
+    }
+}
 
 pub fn show_startup_error(message: &str) {
     platform::show_error("Chasm", message);

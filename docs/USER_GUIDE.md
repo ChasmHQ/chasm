@@ -33,7 +33,7 @@ for AI clients see [AI_CONTROL.md](../AI_CONTROL.md).
 - **Variables.**
   - The call's decoded arguments.
   - Every storage write by variable name, with its old and new value. Mapping keys and array indexes are recovered from the trace.
-- **sevm-style console**:
+- **sevm-style console**, with Tab completion for commands, variables, mapping keys, lines and opcodes:
   - `s`, `n`, `si`, `fin`, `c`, `rc`;
   - `b 28`, `p stack[0]`, `x 0x40`, `sload 0`, `find SSTORE`, `args`, `writes`, `locals`, `gas`;
   - `p balanceOf[0xf39F…]`, `p position.amount` at any step, and `diff` for the whole state change, without `cast index`;

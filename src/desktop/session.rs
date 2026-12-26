@@ -246,6 +246,8 @@ pub struct DesktopState {
     pub trace_console: String,
     pub trace_history: Vec<String>,
     pub trace_history_at: usize,
+    pub trace_choices: super::complete::List,
+    pub console_choices: super::complete::List,
     /// Lowercased addresses whose function list is folded in the sidebar.
     pub collapsed_instances: HashSet<String>,
     /// Lowercased addresses the user opened explicitly; others start folded
@@ -442,6 +444,8 @@ impl DesktopState {
             trace_console: String::new(),
             trace_history: Vec::new(),
             trace_history_at: 0,
+            trace_choices: Default::default(),
+            console_choices: Default::default(),
             collapsed_instances: HashSet::new(),
             expanded_instances: HashSet::new(),
             deployment_epochs: HashMap::new(),

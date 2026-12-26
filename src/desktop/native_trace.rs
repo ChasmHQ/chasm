@@ -122,6 +122,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                 }
             }
             state.trace_history_at = state.trace_history.len();
+            state.trace_choices.close();
         }
         if let Some(ui) = weak.upgrade() {
             ui.global::<TraceData>().set_console_input("".into());
@@ -141,6 +142,39 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
         if let Some(ui) = weak.upgrade() {
             ui.global::<TraceData>().set_console_input(text.into());
         }
+    });
+    let weak = ui.as_weak();
+    let held = state.clone();
+    ui.global::<TraceLogic>().on_console_key(move |key, line| {
+        let (used, text) = {
+            let mut state = held.lock().unwrap();
+            let mut list = std::mem::take(&mut state.trace_choices);
+            let result = list.key(&key, &line, trace_cursor(&state), &|line| console_choices(&state, line));
+            state.trace_choices = list;
+            result
+        };
+        if let (Some(ui), Some(text)) = (weak.upgrade(), text) {
+            ui.global::<TraceData>().set_console_input(text.into());
+        }
+        if used {
+            super::paint(&weak, &held);
+        }
+        used
+    });
+    let weak = ui.as_weak();
+    let held = state.clone();
+    ui.global::<TraceLogic>().on_console_pick(move |index| {
+        let text = {
+            let mut state = held.lock().unwrap();
+            let mut list = std::mem::take(&mut state.trace_choices);
+            let text = list.pick(index.max(0) as usize, &|line| console_choices(&state, line));
+            state.trace_choices = list;
+            text
+        };
+        if let (Some(ui), Some(text)) = (weak.upgrade(), text) {
+            ui.global::<TraceData>().set_console_input(text.into());
+        }
+        super::paint(&weak, &held);
     });
     let weak = ui.as_weak();
     let held = state.clone();
@@ -237,6 +271,23 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
         }
         super::paint(&weak, &held);
     });
+}
+
+/// Trace and step that the console's suggestions belong to.
+fn trace_cursor(state: &DesktopState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(session) = &state.trace {
+        (&session.title, &session.target, session.steps.len(), session.cursor, session_has_stale_artifacts(state, session)).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// What Tab offers in the console. Stale artifacts leave only the commands, as when running one.
+fn console_choices(state: &DesktopState, line: &str) -> super::complete::Choices {
+    let session = state.trace.as_ref().filter(|session| !session_has_stale_artifacts(state, session));
+    let saved = || saved_traces(&state.workspace).into_iter().map(|(file, label, detail)| (file, format!("{label}  ·  {detail}"))).collect();
+    super::trace_console::complete(session, line, &super::address_book::labels(state), &saved)
 }
 
 /// `compare <file>`: the open trace against a saved one from `.chasm/traces/`.
@@ -1450,6 +1501,8 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
         data.set_console_text(console.into());
         data.set_console_lines(super::model(console.lines().map(Into::into).collect()));
     }
+    super::set_choices(state.trace_choices.items(trace_cursor(state)), &data.get_choices(), |choices| data.set_choices(choices));
+    data.set_choice(state.trace_choices.selected as i32);
     data.set_targets(super::model(recent_targets(state)));
     data.set_saved(super::model(
         saved_traces(&state.workspace)

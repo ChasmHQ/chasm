@@ -1,3 +1,4 @@
+use super::complete::{self, Choice, Choices};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 
@@ -23,6 +24,102 @@ pub enum LocalQuery {
     Pane(&'static str),
     Status,
     Clear,
+}
+
+/// Commands offered by Tab, under their long names. A trailing space means
+/// that an argument follows.
+const COMMANDS: &[(&str, &str)] = &[
+    ("step", "next source line, entering calls"),
+    ("next", "next line in this function"),
+    ("stepi", "one EVM instruction"),
+    ("finish", "run until this function returns"),
+    ("continue", "run to the next breakpoint"),
+    ("until ", "run to a line or pc"),
+    ("break ", "stop at a line, function or pc"),
+    ("breakop ", "stop at an opcode"),
+    ("watch ", "stop when an expression changes"),
+    ("delete ", "delete a breakpoint"),
+    ("print ", "evaluate Solidity; its effects are discarded"),
+    ("ptype ", "type of an expression"),
+    ("info ", "locals, arguments, storage and more"),
+    ("backtrace", "the call stack"),
+    ("list", "source around a line"),
+    ("disassemble", "opcodes around a pc"),
+    ("x ", "memory at a byte offset"),
+    ("restart", "run the test again"),
+    ("status", "where the debugger is"),
+    ("history", "earlier commands"),
+    ("clear", "clear this transcript"),
+    ("cancel", "stop the worker"),
+    ("help", "every command"),
+];
+const INFO: [&str; 8] = ["locals", "args", "storage", "gas", "logs", "registers", "breakpoints", "status"];
+
+/// What Tab offers at the end of `line`, from the last stop's snapshot.
+pub fn complete(snapshot: Option<&super::debug_session::Snapshot>, line: &str) -> Choices {
+    let Some((head, at)) = complete::command(line) else {
+        let start = line.len() - line.trim_start().len();
+        return Choices::matching(line, start, COMMANDS.iter().map(|(text, detail)| Choice::new(*text, *detail)));
+    };
+    let word = complete::word_start(line);
+    let before: Vec<&str> = line[at..word.max(at)].split_whitespace().collect();
+    if matches!(head, "info" | "i") && before.is_empty() {
+        return Choices::matching(line, word, INFO.map(|topic| Choice::new(topic, "")));
+    }
+    let Some(snapshot) = snapshot else { return Choices::default() };
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let panes = &snapshot.panes;
+    let items = match (head, before.as_slice()) {
+        ("p" | "print" | "inspect" | "ptype" | "watch", _) => return names(panes, line, at),
+        ("b" | "br" | "break" | "breakop", [_, "if", ..]) => return names(panes, line, word),
+        ("b" | "br" | "break" | "breakop", [_]) => vec![Choice::new("if ", "only where a condition holds")],
+        ("b" | "br" | "break" | "until" | "u" | "advance", []) => {
+            let file = text(&panes.source["file"]);
+            let file = file.rsplit(['/', '\\']).next().unwrap_or_default();
+            // From the stopped line on, then the lines before it.
+            let mut source = rows(&panes.source["items"]);
+            let here = source.iter().position(|row| row["current"] == true).unwrap_or(0);
+            source.rotate_left(here);
+            let mut items: Vec<Choice> = source
+                .iter()
+                .filter(|row| !file.is_empty() && !text(&row["text"]).trim().is_empty())
+                .map(|row| Choice::new(format!("{file}:{}", row["line"]), complete::short(&text(&row["text"]))))
+                .collect();
+            items.extend(snapshot.status["pc"].as_u64().map(|pc| Choice::new(format!("*{pc}"), "this pc")));
+            items
+        }
+        ("breakop", []) => {
+            let mut items: Vec<Choice> = rows(&panes.disassembly["rows"])
+                .iter()
+                .filter_map(|row| Some(Choice::new(row["text"].as_str()?.split_whitespace().next()?, "near this pc")))
+                .collect();
+            items.sort_by(|a, b| a.text.cmp(&b.text));
+            items.extend(["CALL", "CREATE", "CREATE2", "DELEGATECALL", "REVERT", "SELFDESTRUCT", "SLOAD", "SSTORE", "STATICCALL"].map(|op| Choice::new(op, "")));
+            items
+        }
+        ("d" | "delete", []) => rows(&snapshot.breakpoints["breakpoints"]).iter().map(|row| Choice::new(row["id"].to_string(), text(&row["description"]))).collect(),
+        _ => Vec::new(),
+    };
+    Choices::matching(line, word, items)
+}
+
+/// Locals, arguments and state variables for the identifier that ends `line`.
+fn names(panes: &super::debug_session::Panes, line: &str, from: usize) -> Choices {
+    let start = line[from..].char_indices().rev().find(|(_, c)| !c.is_alphanumeric() && *c != '_').map_or(from, |(at, c)| from + at + c.len_utf8());
+    // A member needs the type of what is before the dot.
+    if line[from..start].ends_with('.') {
+        return Choices::default();
+    }
+    let mut items = Vec::new();
+    for (rows, kind) in [(&panes.locals["locals"], "local"), (&panes.arguments["args"], "argument"), (&panes.storage["items"], "state")] {
+        for row in rows.as_array().into_iter().flatten() {
+            let Some(name) = row["name"].as_str().filter(|name| !name.is_empty()) else { continue };
+            let value = row["value"].as_str().filter(|value| !value.is_empty()).map(|value| format!(" = {value}")).unwrap_or_default();
+            items.push(Choice::new(name, complete::short(&format!("{kind} {}{value}", row["type"].as_str().unwrap_or_default()))));
+        }
+    }
+    Choices::matching(line, start, items)
 }
 
 /// Parses one bounded command. Expressions still run only through discard-only evaluation.
@@ -671,6 +768,39 @@ mod tests {
 
     fn remote_params(input: &str, method: &'static str, params: Value) {
         assert_eq!(parse(input), Ok(remote(method, params)), "{input}");
+    }
+
+    #[test]
+    fn tab_offers_what_the_last_stop_holds() {
+        let snapshot: super::super::debug_session::Snapshot = serde_json::from_value(json!({
+            "status": {"pc": 42}, "capabilities": {"source": true, "locals": true, "solidity": true, "restart": true},
+            "breakpoints": {"breakpoints": [{"id": 3, "description": "Vault.sol:7"}]},
+            "panes": {
+                "source": {"file": "src/Vault.sol", "items": [{"line": 6, "text": "{"}, {"line": 7, "text": "  total += amount;", "current": true}, {"line": 8, "text": ""}]},
+                "disassembly": {"rows": [{"pc": 42, "text": "SSTORE"}, {"pc": 43, "text": "PUSH1 0x20"}]},
+                "locals": {"locals": [{"name": "amount", "type": "uint256", "value": "5"}]},
+                "arguments": {"args": [{"name": "amount", "type": "uint256", "value": "5"}, {"name": "", "type": "address", "value": "0x"}]},
+                "storage": {"items": [{"name": "total", "type": "uint256", "value": "9"}, {"slot": "4", "hex": "0x"}]}
+            }
+        })).unwrap();
+        let texts = |line: &str| complete(Some(&snapshot), line).items.into_iter().map(|item| item.text).collect::<Vec<_>>();
+        assert_eq!(texts("br"), ["break ", "breakop "]);
+        assert_eq!(texts("info l"), ["locals", "logs"]);
+        assert_eq!(texts("p "), ["amount", "total"]);
+        assert_eq!(complete(Some(&snapshot), "p total + am"), Choices { start: 10, items: vec![Choice::new("amount", "local uint256 = 5")] });
+        assert!(texts("p msg.").is_empty());
+        assert_eq!(texts("b "), ["Vault.sol:7", "Vault.sol:6", "*42"]);
+        assert_eq!(texts("b Vault.sol:7 "), ["if "]);
+        assert_eq!(texts("b Vault.sol:7 if to"), ["total"]);
+        assert_eq!(texts("breakop s"), ["SSTORE", "SELFDESTRUCT", "SLOAD", "STATICCALL"]);
+        assert_eq!(texts("d "), ["3"]);
+        assert!(complete(None, "p ").items.is_empty());
+        for (command, _) in COMMANDS {
+            assert!(!matches!(parse(command), Err(error) if error.starts_with("Unsupported console command")), "{command}");
+        }
+        for topic in INFO {
+            assert!(parse(&format!("info {topic}")).is_ok(), "{topic}");
+        }
     }
 
     #[test]

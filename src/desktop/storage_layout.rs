@@ -2,6 +2,7 @@
 //! compiler's storage layout, read at one pinned block and decoded by type.
 //! Mappings need a key, so they are listed with their slot and a hint; the
 //! raw slot reader stays available below the list for anything else.
+use super::complete::Choice;
 use ethers::types::{H256, U256};
 use ethers::utils::keccak256;
 use serde_json::Value;
@@ -380,6 +381,75 @@ impl Layout {
         Ok((slot, offset, type_id))
     }
 
+    /// How a path goes on after a value of this type: an index, a member, or not at all.
+    fn suffix(&self, type_id: &str) -> &'static str {
+        let info = self.type_info(type_id);
+        if info["encoding"] == "mapping" || info["base"].is_string() {
+            "["
+        } else if info["members"].is_array() {
+            "."
+        } else {
+            ""
+        }
+    }
+
+    /// Type of a value and, when it fits one slot and is known, the value.
+    fn preview(&self, slot: U256, offset: u64, type_id: &str, read: &dyn Fn(U256) -> Option<H256>) -> String {
+        let label = self.label_of(type_id);
+        if !self.suffix(type_id).is_empty() {
+            return label;
+        }
+        let Some(word) = read(slot) else { return label };
+        let value = if self.type_info(type_id)["encoding"] == "bytes" { short_bytes(word).0 } else { scalar(&label, word, offset, self.bytes(type_id)) };
+        if value.is_empty() { label } else { format!("{label} = {value}") }
+    }
+
+    /// What can end `path`: variables, members, indexes, or keys that `keys`
+    /// finds for a mapping's slot and key type. Also where that part starts.
+    pub fn complete(&self, path: &str, keys: &dyn Fn(U256, &str) -> Vec<Choice>, read: &dyn Fn(U256) -> Option<H256>) -> (usize, Vec<Choice>) {
+        let nothing = (path.len(), Vec::new());
+        let closed = path.rfind(']').map_or(0, |at| at + 1);
+        if let Some(open) = path.rfind('[').filter(|at| *at >= closed) {
+            let parent = &path[..open];
+            let Ok((slot, _, type_id)) = self.resolve(parent) else { return nothing };
+            let info = self.type_info(&type_id);
+            let found = if info["encoding"] == "mapping" {
+                keys(slot, &self.label_of(info["key"].as_str().unwrap_or("")))
+            } else {
+                // A fixed array has its length in the type, a dynamic one in its slot.
+                let length = self.label_of(&type_id).trim_end_matches(']').rsplit('[').next().and_then(|count| count.parse().ok());
+                let length = length.or_else(|| read(slot).map(|word| U256::from_big_endian(word.as_bytes()).min(ARRAY_PREVIEW.into()).as_u64())).unwrap_or(0);
+                (0..length.min(ARRAY_PREVIEW)).map(|index| Choice::new(index.to_string(), "")).collect()
+            };
+            let items = found.into_iter().filter_map(|key| {
+                let (slot, offset, type_id) = self.resolve(&format!("{parent}[{}]", key.text)).ok()?;
+                let value = self.preview(slot, offset, &type_id, read);
+                let detail = if key.detail.is_empty() { value } else { format!("{} · {value}", key.detail) };
+                Some(Choice::new(format!("{}]{}", key.text, self.suffix(&type_id)), detail).or(key.also))
+            });
+            return (open + 1, items.collect());
+        }
+        if let Some(dot) = path.rfind('.').filter(|at| *at >= closed) {
+            let parent = &path[..dot];
+            let Ok((.., type_id)) = self.resolve(parent) else { return nothing };
+            let members = self.type_info(&type_id)["members"].as_array().into_iter().flatten().filter_map(|member| {
+                let name = member["label"].as_str()?;
+                let (slot, offset, type_id) = self.resolve(&format!("{parent}.{name}")).ok()?;
+                Some(Choice::new(format!("{name}{}", self.suffix(&type_id)), self.preview(slot, offset, &type_id, read)))
+            });
+            return (dot + 1, members.collect());
+        }
+        if closed > 0 {
+            let Ok((.., type_id)) = self.resolve(path) else { return nothing };
+            let suffix = self.suffix(&type_id);
+            return (path.len(), if suffix.is_empty() { Vec::new() } else { vec![Choice::new(suffix, self.label_of(&type_id))] });
+        }
+        let variables = self.entries.iter().map(|entry| {
+            Choice::new(format!("{}{}", entry.label, self.suffix(&entry.type_id)), self.preview(entry.slot, entry.offset, &entry.type_id, read))
+        });
+        (0, variables.collect())
+    }
+
     /// Mapping-entry preimages for keys that were not hashed in the trace:
     /// each candidate key under every top-level mapping, and one level of
     /// nested mappings (allowances). Merged with the trace's own preimages,
@@ -423,6 +493,15 @@ fn key_text(key_type: &str, word: &[u8]) -> String {
         return (!value.is_zero()).to_string();
     }
     format!("0x{}", hex(word))
+}
+
+/// A hashed mapping key in the form `encode_key` reads back, if it has one.
+pub fn key_from_word(key_type: &str, word: &[u8]) -> Option<String> {
+    if let Some(size) = key_type.strip_prefix("bytes").and_then(|size| size.parse::<usize>().ok()) {
+        return Some(format!("0x{}", hex(word.get(..size)?)));
+    }
+    let text = key_text(key_type, word);
+    encode_key(key_type, &text).is_ok_and(|key| key == word).then_some(text)
 }
 
 fn word(value: U256) -> [u8; 32] {
@@ -579,6 +658,59 @@ mod tests {
                 "t_mapping(t_address,t_uint256)":{"encoding":"mapping","key":"t_address","label":"mapping(address => uint256)","numberOfBytes":"32","value":"t_uint256"}
             }
         })).unwrap()
+    }
+
+    #[test]
+    fn paths_complete_with_variables_keys_indexes_and_members() {
+        let layout = Layout::from_json(&json!({
+            "storage": [
+                {"label":"allowance","offset":0,"slot":"0","type":"t_outer"},
+                {"label":"numbers","offset":0,"slot":"1","type":"t_dynamic"},
+                {"label":"pair","offset":0,"slot":"2","type":"t_fixed"},
+                {"label":"position","offset":0,"slot":"4","type":"t_struct"},
+                {"label":"paused","offset":0,"slot":"6","type":"t_bool"}
+            ],
+            "types": {
+                "t_address":{"encoding":"inplace","label":"address","numberOfBytes":"20"},
+                "t_bool":{"encoding":"inplace","label":"bool","numberOfBytes":"1"},
+                "t_uint256":{"encoding":"inplace","label":"uint256","numberOfBytes":"32"},
+                "t_dynamic":{"base":"t_uint256","encoding":"dynamic_array","label":"uint256[]","numberOfBytes":"32"},
+                "t_fixed":{"base":"t_uint256","encoding":"inplace","label":"uint256[2]","numberOfBytes":"64"},
+                "t_inner":{"encoding":"mapping","key":"t_address","label":"mapping(address => uint256)","numberOfBytes":"32","value":"t_uint256"},
+                "t_outer":{"encoding":"mapping","key":"t_address","label":"mapping(address => mapping(address => uint256))","numberOfBytes":"32","value":"t_inner"},
+                "t_struct":{"encoding":"inplace","label":"struct Position","numberOfBytes":"64","members":[
+                    {"label":"amount","offset":0,"slot":"0","type":"t_uint256"},{"label":"history","offset":0,"slot":"1","type":"t_dynamic"}]}
+            }
+        })).unwrap();
+        let owner = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+        let asked = std::cell::RefCell::new(Vec::new());
+        let keys = |slot: U256, kind: &str| {
+            asked.borrow_mut().push((slot, kind.to_string()));
+            vec![Choice::new(owner, "Anvil #0")]
+        };
+        let read = |slot: U256| (slot < U256::from(6)).then(|| H256::from_low_u64_be(slot.as_u64() + 1));
+        let complete = |path: &str| {
+            let (start, items) = layout.complete(path, &keys, &read);
+            (start, items.into_iter().map(|item| (item.text, item.detail)).collect::<Vec<_>>())
+        };
+        let pair = |text: &str, detail: &str| (text.to_string(), detail.to_string());
+        let (start, names) = complete("pa");
+        assert_eq!((start, names.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>()), (0, vec!["allowance[", "numbers[", "pair[", "position.", "paused"]));
+        assert_eq!(names[4].1, "bool", "a value that is not known is not invented");
+        assert_eq!(complete("allowance["), (10, vec![pair(&format!("{owner}]["), "Anvil #0 · mapping(address => uint256)")]));
+        assert_eq!(complete(&format!("allowance[{owner}]")), (53, vec![pair("[", "mapping(address => uint256)")]));
+        assert_eq!(complete(&format!("allowance[{owner}][")), (54, vec![pair(&format!("{owner}]"), "Anvil #0 · uint256")]));
+        assert_eq!(asked.borrow()[1].0, layout.resolve(&format!("allowance[{owner}]")).unwrap().0, "the inner mapping has its own slot");
+        assert_eq!(complete("numbers[").1.len(), 2, "the length is in slot 1");
+        assert_eq!(complete("pair[1").1, vec![pair("0]", "uint256 = 3"), pair("1]", "uint256 = 4")]);
+        assert_eq!(complete("position."), (9, vec![pair("amount", "uint256 = 5"), pair("history[", "uint256[]")]));
+        assert_eq!(complete("missing[").1, vec![]);
+        assert_eq!(complete("paused.").1, vec![]);
+        let word = ethers::utils::hex::decode(format!("{:0>64}", &owner[2..])).unwrap();
+        assert_eq!(key_from_word("address", &word).as_deref(), Some(owner));
+        assert_eq!(key_from_word("uint8", &super::word(U256::from(9))).as_deref(), Some("9"));
+        assert_eq!(key_from_word("bytes4", &[0xab; 32]).as_deref(), Some("0xabababab"));
+        assert_eq!(key_from_word("enum Kind", &word), None, "enum keys cannot be typed yet");
     }
 
     #[test]

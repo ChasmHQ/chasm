@@ -1280,7 +1280,11 @@ pub fn console(
             state.console.finish(entry, Ok(output));
         }
     }
-    held.lock().unwrap().console.set_draft("");
+    {
+        let mut state = held.lock().unwrap();
+        state.console.set_draft("");
+        state.console_choices.close();
+    }
     if let Some(ui) = weak.upgrade() {
         ui.global::<super::PanelData>().set_console_input("".into());
     }

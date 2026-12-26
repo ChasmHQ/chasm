@@ -24,6 +24,7 @@ build are gone. Technical detail for each area is in the
 - The **step debugger** moves forward and back through any transaction or call on the project node, with variables, storage by name, call tree and gas per line.
 - Conditional breakpoints, watchpoints, several transactions in one session, and comparison with a saved trace.
 - The **test debugger** runs Foundry tests and saved captures live, now in Rust. It was called *offline engine*.
+- **Tab completes commands** in both debugger consoles, from what the session holds: variables with their values, mapping keys by account name, lines that ran, opcodes and breakpoints.
 - Contracts built in another Foundry folder map to source without recompiling.
 - `chasm cli` opens the same debugger in a terminal.
 
@@ -50,6 +51,7 @@ build are gone. Technical detail for each area is in the
 ### Fixes
 - The debugger shows the numbers in a custom error in decimal, like the contract page. They were in hex, without a `0x`.
 - Negative numbers have a minus sign in the debugger.
+- `info locals` works in the step debugger's console, like `locals`.
 - On macOS, cancelling a debugger session no longer reports a cleanup error after the process has ended.
 - An AI client can select a function with the ID that `contracts.view` lists. It was always refused.
 - Choosing a folder on the first screen opens it. It used to stay on *Opening project…* forever.

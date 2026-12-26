@@ -498,6 +498,83 @@ def debugger(options):
     session(options, "debugger", body)
 
 
+def complete(options):
+    """Tab in both debugger consoles: commands, variables, mapping keys, breakpoints."""
+    def tools(u, prompt):
+        def rows():
+            return [item["label"] for item in u.shown() if item["role"] == "ListItem"]
+
+        def tab(text):
+            u.fill(prompt, text)
+            u.key("tab")
+            u.shot("list")
+            return u.value(prompt), rows()
+
+        return rows, tab
+
+    def step(u):
+        prompt = "Trace console command"
+        rows, tab = tools(u, prompt)
+        u.send("resize", w=1360, h=720)
+        u.wait("Deploy SimpleVault", 120)
+        u.deploy()
+        u.click("PAY deposit")
+        u.fill("Call value", "2000")
+        u.click("Send")
+        u.wait("Transaction confirmed")
+        u.click("Debug steps")
+        u.wait(" of ")
+        time.sleep(1)
+        line, found = tab("p")
+        check("Tab fills in a command and lists what follows", line == "print " and any(row.startswith("minDeposit, uint256 = 1") for row in found), (line, found))
+        line, found = tab("p bal")
+        check("a mapping offers the key this call used", line == "p balanceOf[" and "Anvil #0" in found[0] and "used here" in found[0], (line, found))
+        u.key("tab")
+        u.key("enter")
+        time.sleep(0.5)
+        check("the completed line runs", u.has("balanceOf[0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266] (uint256) = ") and u.value(prompt) == "", u.value(prompt))
+        line, found = tab("p balanceOf[anvil #1")
+        check("an account's name finds its address", line == "p balanceOf[0x70997970C51812dc3A010C7d01b50e0d17dc79C8]" and not found, (line, found))
+        line, found = tab("find ss")
+        check("only opcodes ahead are offered", line == "find SSTORE" and not found, (line, found))
+        tab("b ")
+        u.key("down")
+        u.key("enter")
+        check("the arrows and Enter choose", u.value(prompt) == "b entry" and not rows(), u.value(prompt))
+        line, found = tab("s")
+        u.key("esc")
+        check("Escape closes the list", found and not rows() and u.value(prompt) == "s", (found, u.value(prompt)))
+        u.key("up")
+        check("the arrows still recall commands", u.value(prompt).startswith("p balanceOf[0xf39F"), u.value(prompt))
+
+    def test(u):
+        rows, tab = tools(u, "Debugger console command")
+        u.wait("Deploy WorkshopVault", 120)
+        u.click("Debugger")
+        u.click("Foundry test or capture")
+        u.menu("Panels", "Test debugger layout")
+        time.sleep(0.6)
+        u.click("Session")
+        u.click("Foundry test")
+        time.sleep(0.4)
+        # The first match of each name is its caption.
+        u.fill("Target .sol", "test/WorkshopVault.t.sol", nth=1)
+        u.fill("Test match (optional)", "testWithdraw", nth=1)
+        u.click("Confirm local code trust")
+        u.click("Start Foundry test")
+        u.wait("Debugger paused", 60)
+        line, found = tab("p v")
+        check("the test debugger offers state variables", line == "p vault" and not found, (line, found))
+        line, found = tab("b ")
+        check("breakpoints start at the stopped line", line.startswith("b ") and "vault" in found[0].lower() and not found[0].startswith("WorkshopVault.t.sol:1,"), (line, found))
+
+    def workshop(root):
+        return shutil.copytree(REPO / "examples" / "debugger", root / "sources")
+
+    session(options, "complete", step)
+    session(options, "complete-test", test, sources=workshop)
+
+
 def pages(options):
     """Every page and menu opens; compile errors and custom errors are explained."""
     def body(u):
@@ -788,7 +865,7 @@ def demo(options):
     session(options, "demo", body, sources=sources)
 
 
-FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, complete, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():
