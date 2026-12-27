@@ -27,7 +27,7 @@ impl Platform for ClipboardBackend {
 
 slint::slint! {
     import { SelectableText } from "../../ui-slint/selectable-text.slint";
-    import { Confirmation } from "../../ui-slint/main.slint";
+    import { Confirmation } from "../../ui-slint/confirmation.slint";
     import { LineEdit, TextEdit } from "std-widgets.slint";
     export component CopyFixture inherits Window {
         width: 600px;

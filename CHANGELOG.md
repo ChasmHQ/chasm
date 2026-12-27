@@ -37,6 +37,7 @@ build are gone. Technical detail for each area is in the
 - **Live Wallet** sends a native-asset transfer on an external network after a local review.
 
 ### Macros and AI control
+- **Delete** removes a saved macro after a question. A new macro never repeats the name of one that is still there.
 - Build macros from a form or from saved calls. Results say what was confirmed and what stayed applied.
 - The AI skill has a quickstart: how to connect a client, and the commands to deploy, call, debug, read state and fork. It installs with Chasm.
 - Opt-in local API and MCP server with three permission tiers. No tier can read keys, and sensitive actions need local approval.

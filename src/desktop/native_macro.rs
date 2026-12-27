@@ -813,10 +813,15 @@ fn begin_new(controller: &Arc<Controller>) -> bool {
         library.set_error("The macro library has reached its item limit.");
         return false;
     }
+    // Deleting leaves gaps, so the count alone could repeat a name.
+    let name = (library.records.len() + 1..)
+        .map(|number| format!("Macro {number}"))
+        .find(|name| library.records.iter().all(|record| &record.definition.name != name))
+        .unwrap_or_default();
     let definition = MacroDefinition {
         schema_version: MACRO_SCHEMA_VERSION,
         id: MacroId::new(),
-        name: format!("Macro {}", library.records.len() + 1),
+        name,
         description: String::new(),
         variables: BTreeMap::new(),
         snapshot_before_run: false,
@@ -916,7 +921,7 @@ fn delete(controller: &Arc<Controller>, id: &str) {
         return;
     };
     let mut records = library.records.clone();
-    records.remove(index);
+    let name = records.remove(index).definition.name;
     if commit_records(controller, &mut library, records) {
         library.selected = library
             .records
@@ -924,7 +929,7 @@ fn delete(controller: &Arc<Controller>, id: &str) {
             .map(|record| record.definition.id.clone());
         library.runs.retain(|run| run.macro_id.as_str() != id);
         library.selected_run = None;
-        library.set_status("Deleted the selected macro and its session results.");
+        library.set_status(&format!("Deleted {name}."));
     }
 }
 

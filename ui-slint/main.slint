@@ -8,6 +8,7 @@ import { AutomationData, AutomationLogic, AutomationPanel } from "automation.sli
 export { AutomationData, AutomationLogic, AutomationClient } from "automation.slint";
 import { InvestigationData, InvestigationLogic, InvestigationPanel } from "investigation.slint";
 export { InvestigationData, InvestigationLogic, InvestigationRow } from "investigation.slint";
+import { Confirmation } from "confirmation.slint";
 import { MacroWorkspace } from "macro.slint";
 export { MacroData, MacroLogic, MacroRow, MacroStep, MacroResult, MacroFormField, MacroChoice } from "macro.slint";
 import { FoundryWorkspace } from "foundry.slint";
@@ -253,66 +254,6 @@ export global Logic {
 }
 
 // Exported for the copy tests, which compose it into a test window.
-export component Confirmation inherits Rectangle {
-    in property <string> heading;
-    in property <string> detail;
-    in property <string> warning;
-    in property <string> action-label;
-    callback cancelled();
-    callback confirmed();
-    background: #00000088;
-    forward-focus: cancel-button;
-    init => { cancel-button.focus(); }
-    TouchArea { clicked => { } scroll-event(event) => { return accept; } }
-    FocusScope {
-        capture-key-pressed(event) => {
-            if event.text == Key.Escape { root.cancelled(); return accept; }
-            if event.text == Key.Tab || event.text == Key.Backtab {
-                if event.modifiers.shift || event.text == Key.Backtab {
-                    if cancel-button.has-focus { confirm-button.focus(); }
-                    else if confirm-button.has-focus { warning-text.focus(); }
-                    else if warning-text.has-focus { detail-text.focus(); }
-                    else if detail-text.has-focus { heading-text.focus(); }
-                    else { cancel-button.focus(); }
-                } else {
-                    if cancel-button.has-focus { heading-text.focus(); }
-                    else if heading-text.has-focus { detail-text.focus(); }
-                    else if detail-text.has-focus { warning-text.focus(); }
-                    else if warning-text.has-focus { confirm-button.focus(); }
-                    else { cancel-button.focus(); }
-                }
-                return accept;
-            }
-            if event.modifiers.control && !event.modifiers.alt && (event.text == "a" || event.text == "A" || event.text == "c" || event.text == "C") { return reject; }
-            if event.modifiers.control || event.modifiers.alt { return accept; }
-            return reject;
-        }
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(36rem, parent.width - 2 * Theme.pad);
-            height: confirmation-content.preferred-height;
-            background: Theme.panel;
-            border-width: 1px;
-            border-color: Theme.edge;
-            border-radius: Theme.radius;
-            confirmation-content := VerticalLayout {
-                padding: Theme.pad;
-                spacing: 0.75rem;
-                heading-text := SelectableText { text: root.heading; color: Theme.text; font-size: 1rem; font-weight: 600; wrap: word-wrap; min-width: 0px; }
-                detail-text := SelectableText { text: root.detail; color: Theme.text; font-size: 0.8125rem; wrap: word-wrap; min-width: 0px; }
-                warning-text := SelectableText { text: root.warning; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; min-width: 0px; }
-                HorizontalLayout {
-                    alignment: end;
-                    spacing: 0.5rem;
-                    cancel-button := IconButton { icon: @image-url("icons/close.svg"); label: "Cancel"; clicked => { root.cancelled(); } }
-                    confirm-button := IconButton { icon: @image-url("icons/check.svg"); label: root.action-label; primary: true; clicked => { root.confirmed(); } }
-                }
-            }
-        }
-    }
-}
-
 component Field inherits Rectangle {
     in property <string> label;
     in property <string> placeholder-text;

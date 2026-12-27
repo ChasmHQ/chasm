@@ -3,6 +3,7 @@ import { ActionControl, DockTab, IconButton, SideHeader, SideRow, Theme } from "
 import { LineEdit } from "line-edit.slint";
 import { BoundLineEdit } from "bound-input.slint";
 import { SelectableText } from "selectable-text.slint";
+import { Confirmation } from "confirmation.slint";
 
 export struct MacroRow { id: string, name: string, detail: string }
 export struct MacroStep {
@@ -152,6 +153,8 @@ export component MacroWorkspace inherits Rectangle {
         && MacroData.validated-id == MacroData.selected-id
         && MacroData.validated-json == MacroData.definition-json;
     private property <bool> adding: false;
+    // ID of the macro that the open question is about.
+    private property <string> deleting;
     min-width: 0px; min-height: 0px;
     background: Theme.canvas;
     VerticalLayout {
@@ -169,6 +172,7 @@ export component MacroWorkspace inherits Rectangle {
                     add-button := IconButton { icon: @image-url("icons/plus.svg"); label: "Add step"; enabled: root.has-selection && !MacroData.run-busy; clicked => { root.adding = !root.adding; } }
                     IconButton { icon: @image-url("icons/import.svg"); label: "Import JSON"; enabled: !MacroData.loading && !MacroData.run-busy; clicked => { MacroLogic.import-macro(); } }
                     IconButton { icon: @image-url("icons/deploy.svg"); label: "Export JSON"; enabled: root.has-selection; clicked => { MacroLogic.export-macro(); } }
+                    delete-button := IconButton { icon: @image-url("icons/trash.svg"); label: "Delete"; enabled: root.has-selection && !MacroData.loading && !MacroData.run-busy; clicked => { root.deleting = MacroData.selected-id; } }
                     Rectangle { width: 1px; background: Theme.line; }
                     IconButton { icon: @image-url("icons/check.svg"); label: "Validate"; enabled: root.has-selection && !MacroData.run-busy; clicked => { MacroData.validation-ready = false; MacroLogic.validate(); } }
                     IconButton { icon: @image-url("icons/eye.svg"); label: "Dry run"; enabled: root.validation-current && MacroData.can-dry-run && !MacroData.run-busy; clicked => { MacroLogic.dry-run(); } }
@@ -334,6 +338,15 @@ export component MacroWorkspace inherits Rectangle {
                 }
             }
         }
+    }
+    // Another selection or a run answers the question with no.
+    if root.deleting != "" && root.deleting == MacroData.selected-id && !MacroData.run-busy: Confirmation {
+        heading: "Delete macro?";
+        detail: "\{MacroData.selected-name == "" ? "Unnamed macro" : MacroData.selected-name}  ·  \{MacroData.step-summaries.length} step(s)";
+        warning: "This deletes the macro from this project, with its results from this session. It cannot be undone. To keep a copy, cancel and use Export JSON.";
+        action-label: "Delete macro";
+        cancelled => { root.deleting = ""; delete-button.focus(); }
+        confirmed => { let id = root.deleting; root.deleting = ""; delete-button.focus(); MacroLogic.delete-macro(id); }
     }
     // Add step menu.
     if root.adding: TouchArea { clicked => { root.adding = false; } }

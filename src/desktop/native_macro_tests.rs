@@ -430,8 +430,29 @@ fn multiple_hosts_share_drafts_validation_and_legacy_new_action() {
     assert_eq!(floating.global::<MacroData>().get_macros().row_count(), 2);
     assert!(!main.global::<MacroData>().get_validation_ready());
 
+    let names = || main.global::<MacroData>().get_macros().iter().map(|row| row.name.to_string()).collect::<Vec<_>>();
+    let selected = || main.global::<MacroData>().get_selected_id();
+    assert_eq!(names(), ["Macro 1", "Macro 2"]);
+    main.global::<MacroLogic>().invoke_select(0);
+    let first = selected();
+    main.global::<MacroLogic>().invoke_select(1);
+    main.global::<MacroLogic>().invoke_delete_macro(first.clone());
+    assert_eq!(names().len(), 2, "only the macro that is shown can be deleted");
+    main.global::<MacroLogic>().invoke_select(0);
+    floating.global::<MacroLogic>().invoke_delete_macro(first);
+    assert_eq!(names(), ["Macro 2"]);
+    assert_eq!(main.global::<MacroData>().get_selected(), 0, "the next macro is shown");
+    assert_eq!(load_library(dir.path()).unwrap().len(), 1, "the file no longer has it");
+    main.global::<MacroLogic>().invoke_new_macro();
+    assert_eq!(names(), ["Macro 2", "Macro 3"], "a deleted number does not repeat a name");
+
     detach_host(&floating);
     floating.global::<MacroLogic>().invoke_new_macro();
     assert_eq!(main.global::<MacroData>().get_macros().row_count(), 2);
+    for _ in 0..2 {
+        main.global::<MacroLogic>().invoke_delete_macro(selected());
+    }
+    assert_eq!((names().len(), selected().as_str()), (0, ""));
+    assert!(load_library(dir.path()).unwrap().is_empty());
     shutdown(&state);
 }

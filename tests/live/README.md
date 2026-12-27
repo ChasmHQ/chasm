@@ -25,6 +25,7 @@ python tests/live/ui_flows.py contract   # one flow
 | `demo` | the steps of the [demo guide](../../docs/DEMO.md) |
 | `debugger` | the failing line and opcode are in view, small windows, floating panels |
 | `complete` | Tab in the consoles of both debuggers |
+| `macros` | deleting a macro, with its question, and after a restart |
 | `pages` | every page and menu, compile errors, custom errors, 150% zoom |
 | `keystore` | creates an encrypted keystore in the session folder |
 | `busy_ports`, `no_foundry` | what happens when a port is taken or Foundry is missing |

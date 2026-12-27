@@ -575,6 +575,63 @@ def complete(options):
     session(options, "complete-test", test, sources=workshop)
 
 
+def macros(options):
+    """Delete a macro: cancel first, then confirm; it stays deleted after a restart."""
+    def listed(u):
+        return [item["label"] for item in u.shown() if re.fullmatch(r"Macro \d+", item["label"]) and item["role"] == "Button"]
+
+    def saved(u):
+        return [item["name"] for item in json.loads((u.workspace / ".chasm" / "desktop-macro-library.json").read_text(encoding="utf-8"))["macros"]]
+
+    def first(u):
+        u.wait("Deploy SimpleVault", 120)
+        u.click("Macros")
+        time.sleep(0.6)
+        check("Delete needs a macro", u.find("Delete")["enabled"] is False)
+        for _ in range(3):
+            u.click("New macro")
+            time.sleep(0.3)
+        u.click("Macro 2")
+        u.click("Delete")
+        u.wait("Delete macro?")
+        u.shot("question")
+        check("the question names the macro", u.has("Macro 2  ·  0 step(s)"))
+        u.click("Cancel")
+        time.sleep(0.3)
+        check("Cancel keeps it", len(listed(u)) == 3 and not u.has("Delete macro?"), listed(u))
+        u.click("Delete")
+        u.wait("Delete macro?")
+        u.key("esc")
+        check("Escape keeps it", len(listed(u)) == 3 and not u.has("Delete macro?"), listed(u))
+        u.click("Delete")
+        u.wait("Delete macro?")
+        u.click("Delete macro")
+        u.wait("Deleted Macro 2.")
+        u.shot("deleted")
+        check("only that macro is gone", listed(u) == ["Macro 1", "Macro 3"] == saved(u), (listed(u), saved(u)))
+        u.click("New macro")
+        time.sleep(0.3)
+        check("a new macro gets a free name", listed(u) == ["Macro 1", "Macro 3", "Macro 4"], listed(u))
+        u.click("Macro 1")
+        for _ in range(3):
+            u.click("Delete")
+            u.wait("Delete macro?")
+            u.click("Delete macro")
+            u.wait("Deleted Macro")
+        check("the last one can go too", not listed(u) and saved(u) == [] and u.find("Delete")["enabled"] is False, listed(u))
+        u.shot("empty")
+        u.click("New macro")
+        time.sleep(0.3)
+
+    def second(u):
+        u.wait("Deploy SimpleVault", 120)
+        u.click("Macros")
+        time.sleep(0.6)
+        check("deleted macros stay deleted", listed(u) == ["Macro 1"], listed(u))
+
+    session(options, "macros-reopen", second, root=session(options, "macros", first))
+
+
 def pages(options):
     """Every page and menu opens; compile errors and custom errors are explained."""
     def body(u):
@@ -865,7 +922,7 @@ def demo(options):
     session(options, "demo", body, sources=sources)
 
 
-FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, complete, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, complete, macros, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():
