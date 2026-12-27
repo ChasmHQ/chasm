@@ -67,6 +67,7 @@ build are gone. Technical detail for each area is in the
 - A project whose state cannot be saved or verified is kept as it was instead of being overwritten.
 
 ### Development
+- The test debugger starts in builds made with newer Cargo versions, which moved their build folder.
 - CI tests the app on Windows, macOS and Linux. A version tag builds the release packages as a draft.
 - `tests/live/ui_flows.py` clicks through the real app and checks the results.
 - The README is split into a user guide and developer notes, and there is a [demo guide](docs/DEMO.md) with its own contract.

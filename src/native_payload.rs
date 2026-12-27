@@ -34,12 +34,21 @@ fn payload(exe: &Path, checkout: &Path, cargo_profile: &Path, name: &str) -> Pat
     directory.join(executable_name(name))
 }
 
+/// `<target>/<profile>` of this build, also with a custom target dir. OUT_DIR is
+/// `build/<package>-<hash>/out` in it, or `build/<package>/<hash>/out` with newer Cargo versions.
+pub(crate) fn cargo_profile() -> &'static Path {
+    profile_of(Path::new(env!("OUT_DIR")))
+}
+
+fn profile_of(out_dir: &Path) -> &Path {
+    let build = out_dir.ancestors().find(|path| path.file_name().is_some_and(|name| name == "build"));
+    build.and_then(Path::parent).expect("Cargo profile directory")
+}
+
 fn resolve(name: &str) -> std::io::Result<PathBuf> {
     let exe = current_exe()?;
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // OUT_DIR is <target>/<profile>/build/<package>/out, also with a custom target dir.
-    let profile = Path::new(env!("OUT_DIR")).ancestors().nth(3).expect("Cargo profile directory");
-    Ok(payload(&exe, checkout, profile, name))
+    Ok(payload(&exe, checkout, cargo_profile(), name))
 }
 
 pub(crate) fn cli() -> std::io::Result<PathBuf> {
@@ -53,6 +62,14 @@ pub(crate) fn worker() -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_profile_folder_is_found_in_both_cargo_layouts() {
+        for out in ["work/build/app/target/debug/build/chainsmith-0a1b/out", "work/build/app/target/debug/build/chainsmith/0a1b/out"] {
+            assert_eq!(profile_of(Path::new(out)), Path::new("work/build/app/target/debug"), "{out}");
+        }
+        assert!(current_exe().unwrap().starts_with(cargo_profile()), "this test runs from the profile folder");
+    }
 
     #[test]
     fn development_and_installed_paths_stay_outside_the_workspace() {
