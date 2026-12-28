@@ -169,6 +169,9 @@ pub struct Session {
     /// Per program: byte offset where each source line starts, so a step's
     /// line is a binary search instead of a scan.
     line_starts: Vec<Vec<usize>>,
+    /// Steps that leave a function. solc maps them to the whole function, whose
+    /// first line would look like a second call; they show its closing brace.
+    exits: std::collections::HashSet<usize>,
     /// Per program: how many steps ran each source line (index = line).
     line_hits: Vec<Vec<i32>>,
     /// Per program: local variable declarations from its AST.
@@ -215,6 +218,7 @@ impl Session {
         if start > source.len() {
             return None;
         }
+        let (start, length) = if self.exits.contains(&index) { (start + length - 1, 1) } else { (start, length) };
         let (line, line_start) = match self.line_starts.get(program) {
             Some(starts) => {
                 let line = starts.partition_point(|at| *at <= start);
@@ -445,6 +449,7 @@ pub fn scenario(title: String, parts: Vec<(Session, Prestate)>) -> Result<Sessio
     merged.failed = merged.parts.iter().any(|part| part.failed);
     merged.title = title;
     merged.cursor = 0;
+    merged.index_exits();
     merged.index_lines();
     merged.index_functions();
     merged.set_prestate(&prestate);
@@ -528,6 +533,7 @@ pub fn from_trace(title: String, target: &str, trace: &Value, programs: Vec<Prog
     session.programs = programs;
     session.steps = steps;
     session.assign_nesting();
+    session.index_exits();
     session.collect_storage(logs);
     session.index_lines();
     session.locals = session.programs.iter().map(|program| program.ast.as_ref().map(|ast| super::trace_locals::Index::build(ast, program.source_id))).collect();
@@ -536,6 +542,66 @@ pub fn from_trace(title: String, target: &str, trace: &Value, programs: Vec<Prog
 }
 
 impl Session {
+    /// Finds the steps that leave a function: those mapped to all of it, once
+    /// its body ran in the same call.
+    fn index_exits(&mut self) {
+        #[derive(Default)]
+        struct Frame {
+            depth: u64,
+            /// Functions, as (program, start), whose body ran here.
+            ran: Vec<(usize, usize)>,
+        }
+        // Per program: each whole function's start, where its body opens, and its end.
+        let functions: Vec<Vec<(usize, usize, usize)>> = self
+            .programs
+            .iter()
+            .zip(&self.ranges)
+            .map(|(program, ranges)| {
+                let mut found: Vec<_> = ranges
+                    .iter()
+                    .flatten()
+                    .filter_map(|(start, length)| {
+                        let text = program.source.get(*start..start.checked_add(*length)?)?;
+                        is_function(text).then_some((*start, start + text.find('{')?, start + length))
+                    })
+                    .collect();
+                found.sort_unstable();
+                found.dedup();
+                found
+            })
+            .collect();
+        let mut exits = std::collections::HashSet::new();
+        let mut frames: Vec<Frame> = Vec::new();
+        for (index, step) in self.steps.iter().enumerate() {
+            if self.parts.iter().any(|part| part.first == index) {
+                frames.clear();
+            }
+            let wanted = step.nest as usize + 1;
+            while frames.len() > wanted {
+                frames.pop();
+            }
+            while frames.len() < wanted {
+                frames.push(Frame { depth: step.depth, ran: Vec::new() });
+            }
+            let frame = frames.last_mut().unwrap();
+            if frame.depth != step.depth {
+                *frame = Frame { depth: step.depth, ran: Vec::new() };
+            }
+            let Some(program) = self.mapped.get(&step.address).copied() else { continue };
+            let Some((start, length)) = self.pc_index[program].get(&step.pc).and_then(|at| *self.ranges[program].get(*at)?) else { continue };
+            let Some((first, open, end)) = functions[program].iter().rev().find(|(first, _, end)| (*first..*end).contains(&start)).copied() else { continue };
+            let function = (program, first);
+            let whole = (start, start + length) == (first, end);
+            if whole && (frame.ran.contains(&function) || (step.op == "JUMP" && self.jump_type(index) == Some('o'))) {
+                exits.insert(index);
+            }
+            if (!whole && start > open || exits.contains(&index)) && !frame.ran.contains(&function) {
+                frame.ran.push(function);
+            }
+        }
+        self.exits = exits;
+    }
+
     /// Line offsets and per-line hit counts, computed once per trace: the
     /// listing shows hit counts on every repaint.
     fn index_lines(&mut self) {
@@ -1053,6 +1119,8 @@ impl Session {
             if self.steps[index].op == "JUMP" {
                 let floor = calls.last().map(|base| base + 1).unwrap_or(0);
                 match self.jump_type(index) {
+                    // The code around a public function jumps into its body: one call, not two.
+                    Some('i') if self.enters_own_body(index) => {}
                     Some('i') => nest += 1,
                     Some('o') if nest > floor => nest -= 1,
                     _ => {}
@@ -1061,12 +1129,34 @@ impl Session {
         }
     }
 
+    /// Whether the jump at `index` and the step it lands on belong to the same
+    /// whole function. A recursive call is mapped to its expression instead.
+    fn enters_own_body(&self, index: usize) -> bool {
+        let place = |index: usize| {
+            let step = self.steps.get(index)?;
+            let program = *self.mapped.get(&step.address)?;
+            let (start, length) = (*self.ranges[program].get(*self.pc_index[program].get(&step.pc)?)?)?;
+            Some((step.depth, program, start, length))
+        };
+        let Some(from) = place(index) else { return false };
+        let (_, program, start, length) = from;
+        place(index + 1) == Some(from) && self.programs[program].source.get(start..start + length).is_some_and(is_function)
+    }
+
     fn jump_type(&self, index: usize) -> Option<char> {
         let step = &self.steps[index];
         let program = *self.mapped.get(&step.address)?;
         let instruction = *self.pc_index[program].get(&step.pc)?;
         self.jumps[program].get(instruction).copied()
     }
+}
+
+/// Whether `text` is a whole function definition with a body.
+fn is_function(text: &str) -> bool {
+    text.ends_with('}')
+        && ["function", "constructor", "modifier", "receive", "fallback"].iter().any(|word| {
+            text.strip_prefix(word).is_some_and(|rest| rest.starts_with(|next: char| next.is_whitespace() || next == '('))
+        })
 }
 
 /// Token text with decimal numbers, 0x addresses (checksummed) and 0x bytes.
@@ -1215,6 +1305,19 @@ pub fn trace_options() -> Value {
     json!({"enableMemory": true, "disableStack": false, "disableStorage": false})
 }
 
+/// `Bank.deposit()` compiled by solc 0.8.30 without the optimizer, as Anvil ran it.
+#[cfg(test)]
+pub fn deposit_fixture() -> Session {
+    let recorded: Value = serde_json::from_str(include_str!("trace_deposit_fixture.json")).unwrap();
+    let text = |key: &str| recorded[key].as_str().unwrap().to_string();
+    let runtime = ethers::utils::hex::decode(text("runtime")).unwrap();
+    let program = Program { name: "Bank".into(), runtime: runtime.clone(), source_map: text("sourceMap"), source_path: "Bank.sol".into(), source: text("source"), source_id: Some(0), layout: None, abi: None, ast: None, variable: Vec::new() };
+    let logs: Vec<Value> = recorded["steps"].as_array().unwrap().iter().map(|step| json!({"pc":step[0],"op":step[1],"gas":100,"gasCost":1,"depth":step[2],"stack":[],"memory":[]})).collect();
+    let trace = json!({"failed":false,"gas":26501,"returnValue":"","structLogs":logs});
+    let code = HashMap::from([("0x00000000000000000000000000000000000000aa".to_string(), runtime)]);
+    from_trace("t".into(), "0x00000000000000000000000000000000000000aa", &trace, vec![program], &code).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,6 +1463,86 @@ mod tests {
         session.go(3);
         assert!(session.finish(false));
         assert_eq!(session.cursor, 1);
+    }
+
+    /// A public function and the code the dispatcher wraps it in: what each
+    /// step is mapped to, its opcode and jump type.
+    fn wrapped_session(source: &str, map: &[(&str, &str, char)]) -> Session {
+        let entries: Vec<String> = map
+            .iter()
+            .map(|(text, _, jump)| match source.find(text) {
+                Some(start) if !text.is_empty() => format!("{start}:{}:0:{jump}", text.len()),
+                _ => format!("0:0:-1:{jump}"),
+            })
+            .collect();
+        let mut runtime = vec![0x5b; map.len()];
+        runtime.extend([0xa2, 0x00, 0x01]);
+        let program = Program { name: "A".into(), runtime: runtime.clone(), source_map: entries.join(";"), source_path: "A.sol".into(), source: source.into(), source_id: Some(0), layout: None, abi: None, ast: None, variable: Vec::new() };
+        let logs: Vec<Value> = map.iter().enumerate().map(|(pc, (_, op, _))| json!({"pc":pc,"op":op,"gas":100,"gasCost":1,"depth":1,"stack":[],"memory":[]})).collect();
+        let trace = json!({"failed":false,"gas":21000,"returnValue":"","structLogs":logs});
+        let code = HashMap::from([("0x00000000000000000000000000000000000000aa".to_string(), runtime)]);
+        from_trace("t".into(), "0x00000000000000000000000000000000000000aa", &trace, vec![program], &code).unwrap()
+    }
+
+    fn lines(session: &Session) -> Vec<usize> {
+        (0..session.steps.len()).map(|index| session.location(index).map_or(0, |location| location.line)).collect()
+    }
+
+    const DEPOSIT: &str = "function deposit() public {\n    x += 1;\n  }";
+
+    #[test]
+    fn leaving_a_function_shows_its_closing_brace_and_not_a_second_call() {
+        let source = format!("contract A {{\n  {DEPOSIT}\n}}\n");
+        let mut session = wrapped_session(&source, &[
+            (DEPOSIT, "JUMPDEST", '-'), (DEPOSIT, "JUMP", 'i'),
+            (DEPOSIT, "JUMPDEST", '-'), ("x += 1", "SSTORE", '-'), (DEPOSIT, "JUMP", 'o'),
+            (DEPOSIT, "JUMPDEST", '-'), ("", "MSTORE", '-'), (DEPOSIT, "STOP", '-'),
+        ]);
+        assert_eq!(lines(&session), [2, 2, 2, 3, 4, 4, 0, 4]);
+        let hits = |line| session.line_hits("0x00000000000000000000000000000000000000aa", line);
+        assert_eq!((hits(2), hits(3), hits(4)), (3, 1, 3));
+        let mut stops = vec![2];
+        while session.next_line(true) {
+            stops.push(session.location(session.cursor).unwrap().line);
+        }
+        assert_eq!(stops, [2, 3, 4, 4], "the last one is the end of the trace");
+        assert!(session.next_line(false));
+        assert_eq!(session.location(session.cursor).unwrap().line, 3, "and back the same way");
+        // A breakpoint on the function's line stops once.
+        session.toggle_breakpoint(2);
+        session.go(3);
+        session.resume(true);
+        assert_eq!(session.cursor, 7, "nothing stops before the end");
+    }
+
+    #[test]
+    fn a_recorded_deposit_reads_as_one_call() {
+        let mut session = deposit_fixture();
+        let mut stops = vec![session.location(0).unwrap().line];
+        while session.next_line(true) {
+            stops.push(session.location(session.cursor).unwrap().line);
+        }
+        stops.dedup();
+        assert_eq!(stops, [4, 19, 20, 21], "contract, function, body, closing brace");
+        let hits = |line| session.line_hits("0x00000000000000000000000000000000000000aa", line);
+        assert_eq!((hits(19), hits(20), hits(21)), (5, 36, 3));
+    }
+
+    #[test]
+    fn recursion_and_empty_functions_keep_their_entries() {
+        let f = "function f() public {\n    f();\n  }";
+        let session = wrapped_session(&format!("contract A {{\n  {f}\n}}\n"), &[
+            (f, "JUMPDEST", '-'), ("f();", "JUMP", 'i'),
+            (f, "JUMPDEST", '-'), ("f();", "POP", '-'), (f, "JUMP", 'o'),
+            ("f();", "JUMPDEST", '-'), (f, "JUMP", 'o'),
+        ]);
+        assert_eq!(lines(&session), [2, 3, 2, 3, 4, 3, 4]);
+        let empty = "function e() public {\n  }";
+        let session = wrapped_session(&format!("contract A {{\n  {empty}\n}}\n"), &[(empty, "JUMPDEST", '-'), (empty, "JUMP", 'o')]);
+        assert_eq!(lines(&session), [2, 3]);
+        // A revert leaves without reaching the brace.
+        let session = wrapped_session(&format!("contract A {{\n  {DEPOSIT}\n}}\n"), &[(DEPOSIT, "JUMPDEST", '-'), ("x += 1", "REVERT", '-')]);
+        assert_eq!(lines(&session), [2, 3]);
     }
 
     #[test]

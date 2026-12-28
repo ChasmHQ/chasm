@@ -32,6 +32,9 @@ build are gone. Technical detail for each area is in the
 - **Both debuggers use the same keys:** F11 into, F10 over, Shift+F11 out, F7 one instruction. In the test debugger F6, F7, F8 and F10 meant something else before. `chasm cli` keeps its keys.
 - Every pane of the test debugger reads as text instead of JSON: variables, calls, stack, memory, storage, calldata, logs, gas and changes. All *State* tabs stay in view.
 - The status bar says *Debugger unavailable*, with the reason, when the debugger worker is missing. It used to say *ready*.
+- Leaving a function stops on its closing `}`. It used to go back to the `function` line, which looked like a second call and stopped at a breakpoint there again.
+- **Step over** from a public function's first line goes to its body. In unoptimized builds it ran the whole function.
+- Instruction counts beside the source show only with the Opcodes pane open.
 - **Breakpoints by function** in the step debugger too: `b deposit` or `b Vault.deposit`.
 - **Tab completes commands** in both debugger consoles, from what the session holds: variables with their values, mapping keys by account name, lines that ran, functions, opcodes and breakpoints. It says when nothing matches.
 - The *Panels* menu shows what is open, and says why a panel is not available on this page.

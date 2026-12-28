@@ -131,6 +131,16 @@ fn bank_state(root: &std::path::Path) -> DesktopState {
     state
 }
 
+/// The step debugger where a recorded deposit() leaves the function.
+fn open_deposit(state: &mut DesktopState) {
+    let mut session = trace_debug::deposit_fixture();
+    session.go(119);
+    session.workspace_artifacts = native_trace::workspace_artifact_stamp(state);
+    session.program_snapshot_verified = true;
+    state.trace = Some(session);
+    state.open_debugger(0);
+}
+
 #[test]
 fn every_view_renders_at_supported_sizes_and_zooms() {
     slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
@@ -156,7 +166,7 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
     // `CHASM_VIEW_ONLY=debugger,wallet` limits a capture run to those views.
     let only = std::env::var("CHASM_VIEW_ONLY").ok();
     // (name, preparation) applied to a fresh layout for each capture.
-    let views: [(&str, fn(&mut DesktopState)); 9] = [
+    let views: [(&str, fn(&mut DesktopState)); 10] = [
         ("contract", |state| state.select_contract(0)),
         ("deploy", |state| { state.select_contract(0); state.open_deploy_doc(); }),
         ("wallet", |state| state.open_wallet_doc()),
@@ -165,6 +175,7 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
         ("macros", |state| state.open_activity(3)),
         ("foundry", |state| state.open_foundry_build()),
         ("debugger", |state| state.open_debugger(1)),
+        ("trace", open_deposit),
         ("investigation", |state| state.open_activity(0)),
     ];
     for (width, height) in [(1180.0, 720.0), (1360.0, 820.0), (1600.0, 960.0)] {

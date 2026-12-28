@@ -105,7 +105,8 @@ trace ends there.
 
 - Click a line number in the source pane to set or clear a breakpoint.
   Continue and Back stop when execution reaches that line.
-- The number at the right of a line counts how many steps ran on it.
+- With the Opcodes pane open, a number such as `36×` beside a line counts the EVM instructions that ran for it, not how often the line was called.
+- Leaving a function stops on its closing `}`. A breakpoint on the `function` line stops once per call.
 - **Find** jumps to the next or previous step with an opcode, for example
   `SSTORE`, `CALL`, `LOG2` or `REVERT`.
 

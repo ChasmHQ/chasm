@@ -540,7 +540,7 @@ fn workspace_program_is_stale(state: &DesktopState, program: &Program) -> bool {
     workspace_name_is_stale(state, &program.name)
 }
 
-fn workspace_artifact_stamp(state: &DesktopState) -> Option<Vec<(String, Option<super::contract_state::ArtifactId>)>> {
+pub(super) fn workspace_artifact_stamp(state: &DesktopState) -> Option<Vec<(String, Option<super::contract_state::ArtifactId>)>> {
     if state.artifact_block_reason(None).is_some() {
         return None;
     }

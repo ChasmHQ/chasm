@@ -412,6 +412,8 @@ export component TraceConsolePane inherits Rectangle {
 
 export component TraceDebugger inherits Rectangle {
     private property <string> tip;
+    // Instruction counts are only for reading opcodes; elsewhere they look like call counts.
+    private property <bool> counts-shown: TraceData.ops-docked || root.ops-shown;
     // Too narrow for source, opcodes and state side by side.
     private property <bool> narrow: root.width < 52rem;
     private property <bool> ops-shown: !TraceData.ops-docked && (root.narrow ? TraceData.narrow-pane == 0 : TraceData.show-opcodes);
@@ -613,7 +615,11 @@ export component TraceDebugger inherits Rectangle {
                                                 Text { text: line.number; color: line.current ? Theme.accent : Theme.faint; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; }
                                             }
                                         }
-                                        Text { text: line.hits > 0 ? "\{line.hits}×" : ""; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.625rem; vertical-alignment: center; width: 2rem; horizontal-alignment: right; }
+                                        if root.counts-shown: count := TouchArea {
+                                            width: 2rem;
+                                            changed has-hover => { root.tip = self.has-hover && line.hits > 0 ? "\{line.hits} EVM instruction\{line.hits == 1 ? "" : "s"} ran for line \{line.number}. This is not how often it was called." : ""; }
+                                            Text { width: parent.width; height: parent.height; text: line.hits > 0 ? "\{line.hits}×" : ""; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.625rem; vertical-alignment: center; horizontal-alignment: right; accessible-label: line.hits > 0 ? "\{line.hits} EVM instructions ran for line \{line.number}" : ""; }
+                                        }
                                         Text { text: line.current ? "›" : " "; width: 1rem; horizontal-alignment: center; color: Theme.accent; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; }
                                         Text { text: line.text; color: line.hits > 0 ? Theme.text : Theme.muted; font-family: "Cascadia Mono"; font-size: root.mono; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; }
                                     }

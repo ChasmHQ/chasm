@@ -1,6 +1,6 @@
 # Rencana perbaikan tampilan debugger
 
-**Status:** D0–D3 selesai. **Baseline:** `UI` di `3d1ffd3`. **Asal:** masukan penguji (27–28 Desember 2026), lalu dicoba ulang di aplikasi headless dengan fixture `examples/debugger` dan `SimpleVault`.
+**Status:** D0–D3 selesai; D6 selesai; D4, D5 dan D7–D10 dicatat, belum dikerjakan. **Baseline:** `UI` di `3d1ffd3`. **Asal:** masukan penguji (27–28 Desember 2026), lalu dicoba ulang di aplikasi headless dengan fixture `examples/debugger` dan `SimpleVault`.
 
 ## Tujuan dan kriteria lulus
 
@@ -59,6 +59,75 @@
 - **Nama dan shortcut** kedua debugger di GUI disamakan dengan step debugger: Into `F11`, Over `F10`, Out `Shift+F11`, Instruction `F7`. Tombol mundur di step debugger memakai panah: `← Into`, `← Over`, `← Out`, `← Instr`. TUI terminal tidak diubah, jadi `DEBUGGER.md` harus menjelaskan perbedaannya.
 - Nama tab utuh di jendela 1360 px dan 1100 px.
 
+### D4: Toolbar step debugger lebih ringkas
+
+- Baris atas hanya berisi `← Back`, `Continue`, `← Over`, `Step over`, `Step into`, `Step out` dan menu **More**. *More* berisi `← Into`, `← Out`, `Step instruction` dan `← Instruction`.
+- Baris bawah berisi posisi (`Bank.sol:4`), `Step 1 of 122`, hash transaksi yang lebih kecil, dan menu **View** untuk Ops, State, Console dan Compact.
+- *Find*, `pc` dan nama opcode pindah ke panel Ops. Selama panel Ops terbuka, *Find* dan *Step instruction* langsung terlihat.
+- Saat pertama dibuka, yang tampil adalah kode, variabel dan konsol.
+- Shortcut tidak berubah dan ditulis di tooltip. Tidak ada fitur yang dihapus.
+
+### D5: Membaca isi mapping di tab Storage
+
+- Kolom key langsung aktif kalau kontrak hanya punya satu mapping.
+- Setelah *Read key* diklik, kursor pindah ke kolom key. Kolom yang terkunci terlihat jelas berbeda dari kolom aktif.
+- Mapping bertingkat seperti `allowance[a][b]` meminta key kedua. Sekarang hanya ada satu key, sehingga hasilnya bisa 0 dan menyesatkan.
+
+### D6: Satu pemanggilan tidak terlihat seperti dua kali
+
+- Saat keluar dari fungsi, penanda berhenti di `}` penutupnya, bukan kembali ke baris `function …`. Compiler mencatat instruksi keluar sebagai milik seluruh fungsi, dan sekarang yang ditampilkan adalah baris pertamanya.
+- Berlaku maju dan mundur. Breakpoint di baris `function …` tidak lagi berhenti saat keluar.
+- Angka seperti `8×` di samping baris hanya tampil saat panel Ops terbuka, dengan keterangan "8 instruksi EVM". Angka itu bukan jumlah pemanggilan.
+- Contoh untuk tes: `deposit()` di `Bank.sol`. Sekarang urutannya baris 19, 20, 19; seharusnya 19, 20, 21.
+
+### D7: Tombol nilai otomatis di form Macro
+
+- Di bawah sebuah kolom hanya tampil nilai yang diterima kolom itu. Sekarang kolom *Contract address* juga menawarkan snapshot, hash, block dan gas, yang pasti ditolak saat macro diperiksa.
+- Saringannya memakai aturan yang sama dengan pemeriksaan macro (`Expected` di `macro_model.rs`), supaya keduanya tidak bisa berbeda.
+- Tombol memakai nama yang mudah dibaca, misalnya "Alamat contract dari langkah deploy" atau "Akun Anvil #0". Teks `${...}` tetap yang disimpan di macro dan terlihat di kolomnya.
+- Ada judul kecil di atasnya, misalnya "Isi dari langkah sebelumnya". Kalau tidak ada nilai yang cocok, judul dan tombolnya tidak tampil.
+- Akun Anvil tidak ditawarkan untuk *Contract address*, karena akun biasa bukan contract. Mengetiknya sendiri tetap boleh.
+
+### D8: Halaman Macros dibagi dua
+
+Dipilih pengguna dari dua contoh: daftar macro dan isi macro tidak pernah tampil bersama, supaya *New macro* dan *Add step* tidak tertukar.
+
+- **Halaman daftar:** semua macro dengan jumlah langkahnya, *New macro* dan *Import JSON*. Klik satu macro untuk membukanya.
+- **Halaman macro:** *← All macros*, nama macro, menu `⋯`, dan *Run* sebagai satu-satunya tombol utama. Daftar langkah di kiri, isi langkah dan hasilnya di kanan.
+- *Add step* ada di bawah daftar langkah. Setiap jenis langkah punya penjelasan satu baris, termasuk apakah langkah itu mengubah chain. Langkah baru tetap masuk setelah langkah yang dipilih.
+- *Run* menjalankan *Validate* lebih dulu. Kalau ada yang salah, langkah yang bermasalah dibuka dan tidak ada yang dijalankan.
+- Panah di sebelah *Run* berisi *Try without sending* (dry run) dan *Group sends in one block* (bundle). Bundle yang aktif tetap terlihat tanpa membuka menu. *Cancel* tampil selama macro berjalan.
+- Menu `⋯` macro berisi Export, edit JSON dan Delete, dengan pertanyaan seperti sekarang. Menu `⋯` langkah berisi pindah, matikan dan hapus.
+- Hasil langkah berupa satu kalimat; JSON lengkap ada di *Show details*. Revert yang tidak diverifikasi ditulis *Not verified*, tidak pernah centang hijau.
+- Langkah ditulis seperti `Bank.deposit()` kalau contract dan ABI-nya dikenal; kalau tidak, alamat dan calldata tetap tampil.
+- Format file macro dan control API tidak berubah.
+- Dikerjakan bersama D7 karena halamannya sama.
+
+### D9: Halaman Contracts tanpa pengulangan
+
+Dipilih pengguna dari dua contoh: isian di tengah, hasil di kanan. Syarat dari pengguna: menu di sidebar tidak dihilangkan, dan tampilannya tidak terlalu disederhanakan.
+
+- **Yang tetap ada:** ikon halaman di kiri, semua menu atas, tab contract, serta isi sidebar: Contracts dengan Deploy, New contract from template, Deployed dengan alamat, tanda VIEW/PAY/TX dan tombol hapus.
+- Daftar fungsi cukup di sidebar. Kolom *Functions* di tengah hanya tampil saat sidebar disembunyikan, supaya fungsi tetap bisa dipilih.
+- Fungsi view dan pure hanya punya *Read*. Fungsi lain punya *Send* dan *Try without sending*, tepat di bawah isian.
+- Hasil dimulai dari status, nilai penting dan *Debug*. Raw JSON, Trace, Copy dan Save tetap ada di *Show details*.
+- Tombol toolbar yang juga ada di menu dilepas dari toolbar. Shortcut tidak berubah.
+- Nomor block cukup tampil sekali. Ikon lepas, pindah dan sembunyikan muncul saat kursor atau fokus keyboard ada di panel itu.
+- Di jendela sempit, hasil pindah ke bawah isian.
+
+### D10: Navigasi
+
+Keputusan pengguna: tab dokumen di atas dihapus. Tab hanya dipakai untuk submenu halaman yang sedang dibuka.
+
+- **Ikon paling kiri** memindahkan halaman, dengan nama kecil di bawah setiap ikon.
+- **Sidebar** berisi isi halaman itu dan tidak ada menunya yang dihilangkan. *Chain* ditambahkan ke sidebar Explorer.
+- **Tab** hanya submenu: Interact, Storage dan Details untuk contract; Chain, Investigation, History dan Timeline untuk Explorer. Pilihan di sidebar dan tab selalu sama.
+- Berpindah contract lewat sidebar. Setiap contract yang terbuka, termasuk alamat yang dipasang di Details, harus bisa dicapai dari sana. Isian dan hasilnya tetap ada saat kembali.
+- **Macros:** daftar macro dan *New macro* ada di sidebar, isi macro di tengah. Ini menggantikan halaman daftar terpisah di D8; *Add step* tetap di bawah daftar langkah.
+- **Toolbar:** hanya *Recompile* yang tetap terlihat. Open project, Deploy, Open storage dan Layout ada di menu atau sidebar.
+- Perintah dokumen di control API tetap berfungsi.
+- **Ditunda oleh pengguna:** siapa yang diutamakan (pengguna baru atau auditor) dan tenggat demo.
+
 ## Batasan
 
 - Persetujuan menjalankan kode lokal tetap wajib dan tetap berlaku untuk satu kali jalan.
@@ -81,3 +150,10 @@
 | D1 | Selesai |
 | D2 | Selesai |
 | D3 | Selesai |
+| D4 | Dicatat, belum dimulai |
+| D5 | Dicatat, belum dimulai |
+| D6 | Selesai; flow di aplikasi yang berjalan belum diulang |
+| D7 | Dicatat, belum dimulai |
+| D8 | Dicatat, belum dimulai |
+| D9 | Dicatat, belum dimulai |
+| D10 | Dicatat, belum dimulai |
