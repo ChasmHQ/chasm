@@ -498,9 +498,15 @@ async fn boot_with_gateway_port(cli: Cli, zoom: f32, gateway_port: u16) -> anyho
         state.push_log(text);
     }
     match establish_debugger_at(&state.client, state.debug_authority).await {
-        Ok(csrf) => {
-            state.csrf = csrf;
-            state.debugger_label = "Debugger ready".into();
+        Ok(owner) => {
+            state.csrf = owner.csrf;
+            state.debugger_label = if owner.unavailable.is_some() { "Debugger unavailable" } else { "Debugger ready" }.into();
+            if let Some(reason) = owner.unavailable {
+                if state.notice.is_empty() { state.notice = reason.clone(); }
+                // The test debugger's form shows it too.
+                state.debug.notice = reason.clone();
+                state.push_log(reason);
+            }
         }
         Err(error) => {
             state.debugger_label = "Debugger unavailable".into();

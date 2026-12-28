@@ -1444,3 +1444,12 @@ fn args_parsing() {
         vec!["[1,2,3]", "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"]
     );
 }
+
+#[test]
+fn a_gateway_without_a_worker_is_not_ready() {
+    let owner = |value| debugger_client::debugger_owner(&value);
+    assert_eq!(owner(json!({"csrfToken":"t","available":true,"reason":null})).unwrap().unavailable, None);
+    let missing = owner(json!({"csrfToken":"t","available":false,"reason":"The worker is missing."})).unwrap();
+    assert_eq!((missing.csrf.as_str(), missing.unavailable.as_deref()), ("t", Some("The worker is missing.")));
+    assert!(owner(json!({"available":true})).is_err());
+}

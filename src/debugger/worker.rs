@@ -566,7 +566,7 @@ impl Worker {
         let mut command = if let Some(path) = &config.native_worker {
             let native = std::path::absolute(path).map_err(|_| GatewayError::worker("Invalid native debugger payload path."))?;
             if !native.is_file() {
-                return Err(GatewayError::worker("The bundled native debugger worker is unavailable; build or install the native payload."));
+                return Err(GatewayError::worker("The native debugger worker is missing from this installation. Install Chasm again, or build native-debugger when you run it from source."));
             }
             let mut command = Command::new(native);
             #[cfg(test)]

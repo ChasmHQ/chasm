@@ -200,7 +200,8 @@ pub async fn start(
     }
     *csrf = super::session::establish_debugger_at(http, authority)
         .await
-        .map_err(|message| failure((message, false)))?;
+        .map_err(|message| failure((message, false)))?
+        .csrf;
     match launch_at(http, csrf, request, &base).await {
         Launch::Done(result) => result.map_err(failure),
         Launch::OwnerExpired => Err(failure((OWNER_LOST.into(), false))),

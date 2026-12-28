@@ -644,6 +644,26 @@ def test_debugger(options):
         u.shot("5-no-match")
         u.key("esc")
 
+        u.click("State")
+        time.sleep(0.4)
+        panes = {"Stack": ("stack", "0x"), "Memory": ("memory", "free memory pointer"), "Storage": ("storage", "owner"), "Calldata": ("calldata", "withdraw(uint256)"),
+                 "Logs": ("logs", "No events"), "Gas": ("gas", "by source line"), "Changes": ("last-stop diff", "gas used"), "Output": ("output", "")}
+        for width in (1360, 1100, 900):
+            u.send("resize", w=width, h=820)
+            time.sleep(0.6)
+            u.shot(f"5-state-{width}")
+            tabs = {name: button(u, name) for name in panes}
+            check(f"every State tab is in view at {width} px", all(tab and tab["x"] + tab["w"] <= width + 1 for tab in tabs.values()), tabs)
+        u.send("resize", w=1360, h=820)
+        time.sleep(0.6)
+        for name, (label, expected) in panes.items():
+            u.click(name)
+            time.sleep(0.3)
+            u.shot(f"5-state-{name.lower()}")
+            text = u.value(f"Debugger {label}") or ""
+            check(f"{name} reads as text", expected in text and '"' not in text.split("by source line")[0] and "{" not in text.split("by source line")[0], text[:300])
+        u.click("Variables")
+
         u.click("Contracts")
         time.sleep(0.4)
         check("another page shows none of the run", not u.find("Debugger console command") and not button(u, "Stop and close"))

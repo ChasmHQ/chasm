@@ -1,11 +1,18 @@
 //! Requests from the desktop to its own debugger gateway.
 use super::*;
 
-pub async fn establish_debugger(client: &reqwest::Client) -> Result<String, String> {
+/// The gateway's owner token, and why no debugger can run although the gateway answers.
+#[derive(Debug, PartialEq)]
+pub struct DebuggerOwner {
+    pub csrf: String,
+    pub unavailable: Option<String>,
+}
+
+pub async fn establish_debugger(client: &reqwest::Client) -> Result<DebuggerOwner, String> {
     establish_debugger_at(client, Default::default()).await
 }
 
-pub(crate) async fn establish_debugger_at(client: &reqwest::Client, authority: crate::desktop::debug_transport::DebuggerAuthority) -> Result<String, String> {
+pub(crate) async fn establish_debugger_at(client: &reqwest::Client, authority: crate::desktop::debug_transport::DebuggerAuthority) -> Result<DebuggerOwner, String> {
     let response = client
         .get(format!("{}/api/debugger/capabilities", authority.base()))
         .header("host", authority.host())
@@ -20,11 +27,13 @@ pub(crate) async fn establish_debugger_at(client: &reqwest::Client, authority: c
         return Err(format!("debugger capabilities failed: {status} {body}"));
     }
     let value: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
-    value
-        .get("csrfToken")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "debugger did not return an owner token".into())
+    debugger_owner(&value)
+}
+
+pub(super) fn debugger_owner(value: &Value) -> Result<DebuggerOwner, String> {
+    let csrf = value["csrfToken"].as_str().ok_or("debugger did not return an owner token")?.to_string();
+    let unavailable = (value["available"] == false).then(|| value["reason"].as_str().unwrap_or("The debugger worker is not available.").to_string());
+    Ok(DebuggerOwner { csrf, unavailable })
 }
 
 pub async fn debugger_command(

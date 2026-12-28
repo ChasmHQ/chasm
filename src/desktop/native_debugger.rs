@@ -320,8 +320,8 @@ fn open_capture(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Ha
     let Some((mut client, content)) = prepared else { return };
     runtime.spawn(async move {
         if client.csrf.is_empty() {
-            if let Ok(csrf) = session::establish_debugger_at(&client.http, client.authority).await {
-                client.csrf = csrf;
+            if let Ok(owner) = session::establish_debugger_at(&client.http, client.authority).await {
+                client.csrf = owner.csrf;
             }
         }
         let uploaded = session::debugger_upload_capture(&client.http, client.authority, &client.csrf, &name, content).await;
@@ -481,7 +481,6 @@ fn start(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) {
             let mut state = held.lock().unwrap();
             if same_workspace(&state, &client) {
                 state.csrf = client.csrf.clone();
-                state.debugger_label = "Debugger ready".into();
             }
         }
         match result {
@@ -1232,7 +1231,14 @@ fn values_view(rows: &Value, empty: &str) -> String {
         .join("\n")
 }
 
+fn locals_view(pane: &Value) -> String {
+    unavailable(pane).unwrap_or_else(|| values_view(&pane["locals"], "No locals here."))
+}
+
 fn arguments_view(pane: &Value) -> String {
+    if let Some(reason) = unavailable(pane) {
+        return reason;
+    }
     if pane["decoded"] == true {
         return format!("{}\n\n{}", text_of(&pane["signature"]), values_view(&pane["args"], "No arguments."));
     }
@@ -1244,7 +1250,7 @@ fn arguments_view(pane: &Value) -> String {
 
 /// One call per line, the current one first.
 fn calls_view(pane: &Value) -> String {
-    let Some(rows) = pane["frames"].as_array() else { return pretty(pane) };
+    let Some(rows) = pane["frames"].as_array() else { return unavailable(pane).unwrap_or_else(|| pretty(pane)) };
     rows.iter()
         .map(|row| {
             let file = text_of(&row["file"]).rsplit(['/', '\\']).next().unwrap_or_default();
@@ -1260,7 +1266,7 @@ fn calls_view(pane: &Value) -> String {
 
 /// One word per line, the top first.
 fn stack_view(pane: &Value) -> String {
-    let Some(rows) = pane["items"].as_array() else { return pretty(pane) };
+    let Some(rows) = pane["items"].as_array() else { return unavailable(pane).unwrap_or_else(|| pretty(pane)) };
     if rows.is_empty() {
         return "The stack is empty.".into();
     }
@@ -1272,6 +1278,165 @@ fn stack_view(pane: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Why a pane has nothing to show, when the worker says so.
+fn unavailable(pane: &Value) -> Option<String> {
+    let reason = pane["error"]["message"].as_str().or_else(|| if pane["available"] == false { pane["reason"].as_str() } else { None });
+    reason.map(|reason| format!("Not available here: {reason}")).or_else(|| pane.is_null().then(|| pretty(pane)))
+}
+
+fn hex_offset(value: &Value) -> String {
+    value.as_u64().map_or_else(|| display(value), |offset| format!("0x{offset:02x}"))
+}
+
+/// A 32-byte word without its leading zeros, as the stack shows it.
+fn short_word(word: &str) -> String {
+    let digits = word.trim_start_matches("0x");
+    if digits.len() < 64 {
+        return format!("0x{digits}");
+    }
+    let short = digits.trim_start_matches('0');
+    format!("0x{}", if short.is_empty() { "0" } else { short })
+}
+
+/// One word per line under the name of its region.
+fn memory_view(pane: &Value) -> String {
+    if let Some(reason) = unavailable(pane) {
+        return reason;
+    }
+    let size = pane["memory_size"].as_u64().unwrap_or(0);
+    let mut lines = Vec::new();
+    let mut region = None;
+    for row in pane["items"].as_array().into_iter().flatten().filter(|row| row["beyond"] != true) {
+        let name = Some(text_of(&row["region"])).filter(|name| !name.is_empty()).unwrap_or("data");
+        if region != Some(name) {
+            lines.push(format!("# {name}"));
+            region = Some(name);
+        }
+        lines.push(format!("{:>6}  {}", hex_offset(&row["offset"]), short_word(text_of(&row["hex"]))));
+    }
+    if lines.is_empty() {
+        return format!("Nothing here: memory is {size} bytes long.");
+    }
+    lines.push(if pane["truncated"] == true { format!("(memory is {size} bytes long; read another offset for more)") } else { format!("(end of memory, {size} bytes)") });
+    lines.join("\n")
+}
+
+fn storage_view(pane: &Value) -> String {
+    if let Some(reason) = unavailable(pane) {
+        return reason;
+    }
+    let rows: Vec<&Value> = pane["items"].as_array().into_iter().flatten().collect();
+    let width = rows.iter().map(|row| display(&row["slot"]).len()).max().unwrap_or(0).min(8);
+    let mut lines = vec![format!("Contract {}", text_of(&pane["address"])), String::new()];
+    lines.extend(rows.iter().map(|row| {
+        let slot = format!("slot {:<width$}", display(&row["slot"]));
+        match row["name"].as_str() {
+            Some(name) => format!("{slot}  {name} = {}  ({})", display(&row["value"]), text_of(&row["type"])),
+            None => format!("{slot}  {}", display(&row["hex"])),
+        }
+    }));
+    if pane["truncated"] == true {
+        lines.push("(more variables are not shown; read their slots above)".into());
+    }
+    lines.join("\n")
+}
+
+/// The function, then its arguments as 32-byte words.
+fn calldata_view(pane: &Value) -> String {
+    if let Some(reason) = unavailable(pane) {
+        return reason;
+    }
+    let total = pane["total"].as_u64().unwrap_or(0);
+    if total == 0 {
+        return "This call has no calldata.".into();
+    }
+    let data = text_of(&pane["hex"]).trim_start_matches("0x");
+    let selector = pane["selector"].as_str();
+    let mut lines = vec![match (pane["signature"].as_str(), selector) {
+        (Some(signature), Some(selector)) => format!("{signature}  {selector}"),
+        (None, Some(selector)) => format!("Unknown function  {selector}"),
+        _ => "No function selector".into(),
+    }];
+    let skipped = if selector.is_some() { 4 } else { 0 };
+    let words = data.as_bytes().get(skipped * 2..).unwrap_or_default().chunks(64);
+    lines.extend(words.enumerate().map(|(at, word)| format!("{:>6}  {}", format!("0x{:02x}", skipped + at * 32), short_word(&String::from_utf8_lossy(word)))));
+    lines.push(if pane["truncated"] == true { format!("(first {} of {total} bytes)", display(&pane["size"])) } else { format!("({total} bytes)") });
+    lines.join("\n")
+}
+
+fn logs_view(pane: &Value) -> String {
+    if let Some(reason) = unavailable(pane) {
+        return reason;
+    }
+    let rows: Vec<&Value> = pane["logs"].as_array().into_iter().flatten().collect();
+    if rows.is_empty() {
+        return "No events were emitted yet.".into();
+    }
+    let mut lines = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        let event = row["event"].as_str();
+        lines.push(format!("{at}  {}  from {}", event.unwrap_or("Unknown event"), text_of(&row["address"])));
+        // The first topic only repeats a known event's name.
+        let topics = row["topics"].as_array().into_iter().flatten().enumerate().skip(usize::from(event.is_some()));
+        lines.extend(topics.map(|(index, topic)| format!("   topic {index}  {}", display(topic))));
+        if !matches!(text_of(&row["data"]), "" | "0x") {
+            let cut = if row["truncated"] == true { format!("…  ({} bytes)", display(&row["data_size"])) } else { String::new() };
+            lines.push(format!("   data     {}{cut}", text_of(&row["data"])));
+        }
+    }
+    if pane["truncated"] == true {
+        lines.push(format!("(first {} of {} events)", rows.len(), display(&pane["total"])));
+    }
+    lines.join("\n")
+}
+
+/// Most expensive first, by source line and by opcode.
+fn gas_view(pane: &Value) -> String {
+    if let Some(reason) = unavailable(pane) {
+        return reason;
+    }
+    let mut lines = vec!["# by source line".to_string()];
+    for row in pane["by_source_line"].as_array().into_iter().flatten() {
+        let file = text_of(&row["file"]).rsplit(['/', '\\']).next().unwrap_or_default();
+        let place = match row["line"].as_u64() {
+            Some(line) if line > 0 => format!("{file}:{line}  {}", text_of(&row["text"])),
+            _ => "(code without a source line)".into(),
+        };
+        lines.push(format!("{:>8}  {place}", display(&row["gas"])));
+    }
+    let mut opcodes: Vec<(&String, u64)> = pane["by_opcode"].as_object().into_iter().flatten().map(|(name, gas)| (name, gas.as_u64().unwrap_or(0))).collect();
+    if opcodes.is_empty() && lines.len() == 1 {
+        return "No gas was measured yet.".into();
+    }
+    opcodes.sort_by_key(|(_, gas)| std::cmp::Reverse(*gas));
+    lines.extend([String::new(), "# by opcode".to_string()]);
+    lines.extend(opcodes.iter().map(|(name, gas)| format!("{gas:>8}  {name}")));
+    lines.join("\n")
+}
+
+/// What changed between the last two stops.
+fn changes_view(pane: &Value) -> String {
+    if let Some(reason) = unavailable(pane) {
+        return reason;
+    }
+    let mut lines = vec!["Since the previous stop:".to_string(), format!("gas used     {}", display(&pane["gas_used"]))];
+    for (key, name) in [("pc", "pc"), ("depth", "call depth"), ("memory_size", "memory bytes"), ("stack", "stack words")] {
+        let (from, to) = (&pane[key]["from"], &pane[key]["to"]);
+        if from.is_null() || to.is_null() {
+            continue;
+        }
+        let show = |value| if key == "pc" { hex_offset(value) } else { display(value) };
+        lines.push(if from == to { format!("{name:<12} {} (same)", show(to)) } else { format!("{name:<12} {} → {}", show(from), show(to)) });
+    }
+    for (key, name) in [("pushed", "pushed"), ("popped", "popped")] {
+        lines.extend(pane["stack"][key].as_array().into_iter().flatten().map(|row| format!("  {name}  {}", display(&row["hex"]))));
+    }
+    lines.extend(pane["memory_changed"].as_array().into_iter().flatten().map(|row| {
+        format!("  memory at {}, {} bytes: {}{}", hex_offset(&row["offset"]), display(&row["length"]), text_of(&row["new_hex"]), if row["length"].as_u64() > Some(32) { "…" } else { "" })
+    }));
+    lines.join("\n")
 }
 
 /// `1  function Vault.deposit, hit 2 times` per breakpoint.
@@ -1317,7 +1482,10 @@ fn local_snapshot(debug: &DebugSession, pane: Option<&str>) -> String {
         return format!("{prefix}{}\n{}", debug.phase.label(), pretty(&Value::Object(public)));
     }
     let text = match pane {
-        Some("locals") => values_view(&value["locals"], "No locals here."),
+        Some("locals") => locals_view(value),
+        Some("gas") => gas_view(value),
+        Some("logs") => logs_view(value),
+        Some("storage") => storage_view(value),
         Some("arguments") => arguments_view(value),
         Some("frames") => calls_view(value),
         Some("breakpoints") => breakpoints_view(value),
@@ -1566,10 +1734,16 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
                 }
             }};
         }
-        pane_view!(values_view(&snapshot.panes.locals["locals"], "No locals here."), get_locals_view, set_locals_view);
+        pane_view!(locals_view(&snapshot.panes.locals), get_locals_view, set_locals_view);
         pane_view!(arguments_view(&snapshot.panes.arguments), get_arguments_view, set_arguments_view);
         pane_view!(calls_view(&snapshot.panes.frames), get_calls_view, set_calls_view);
         pane_view!(stack_view(&snapshot.panes.stack), get_stack_view, set_stack_view);
+        pane_view!(memory_view(&snapshot.panes.memory), get_memory_view, set_memory_view);
+        pane_view!(storage_view(&snapshot.panes.storage), get_storage_view, set_storage_view);
+        pane_view!(calldata_view(&snapshot.panes.calldata), get_calldata_view, set_calldata_view);
+        pane_view!(logs_view(&snapshot.panes.logs), get_logs_view, set_logs_view);
+        pane_view!(gas_view(&snapshot.panes.gas), get_gas_view, set_gas_view);
+        pane_view!(changes_view(&snapshot.panes.diff), get_diff_view, set_diff_view);
         let (title, rows) = code_rows(snapshot, debug.code_mode);
         data.set_code_title(title.into());
         let previous = data.get_code_rows();
@@ -1650,6 +1824,12 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
             DebugData::set_arguments_view,
             DebugData::set_calls_view,
             DebugData::set_stack_view,
+            DebugData::set_memory_view,
+            DebugData::set_storage_view,
+            DebugData::set_calldata_view,
+            DebugData::set_logs_view,
+            DebugData::set_gas_view,
+            DebugData::set_diff_view,
             DebugData::set_locals_text,
             DebugData::set_arguments_text,
             DebugData::set_inspect_text,
@@ -2016,6 +2196,40 @@ mod tests {
         assert_eq!(breakpoints_view(&json!({"breakpoints":[{"id":2,"description":"2   function Vault.withdraw hits 1","condition":"amount > 5"}]})), "2  function Vault.withdraw hits 1  if amount > 5");
         assert_eq!(breakpoints_view(&json!({})), "No breakpoints.");
         assert!(arguments_view(&json!({"decoded":false,"calldata_hex":"0x01"})).ends_with("0x01"));
+    }
+
+    #[test]
+    fn state_panes_read_as_text() {
+        let memory = json!({"memory_size":96,"truncated":false,"items":[
+            {"offset":0,"hex":"0xaa","region":"scratch space"}, {"offset":32,"hex":"0xbb","region":"scratch space"},
+            {"offset":64,"hex":"0x80","region":"free memory pointer"}, {"offset":96,"hex":"0x00","region":"zero slot","beyond":true}]});
+        assert_eq!(memory_view(&memory), "# scratch space\n  0x00  0xaa\n  0x20  0xbb\n# free memory pointer\n  0x40  0x80\n(end of memory, 96 bytes)");
+        assert_eq!(memory_view(&json!({"memory_size":64,"items":[{"offset":128,"hex":"0x00","beyond":true}]})), "Nothing here: memory is 64 bytes long.");
+
+        let storage = json!({"address":"0xvault","truncated":false,"items":[{"slot":0,"name":"owner","type":"address","value":"0xabc"}, {"slot":10,"name":"fee","type":"uint96","value":"25"}, {"slot":7,"hex":"0x01"}]});
+        assert_eq!(storage_view(&storage), "Contract 0xvault\n\nslot 0   owner = 0xabc  (address)\nslot 10  fee = 25  (uint96)\nslot 7   0x01");
+
+        let word = "0".repeat(61) + "3e8";
+        let calldata = json!({"hex":format!("0x2e1a7d4d{word}"),"selector":"0x2e1a7d4d","signature":"withdraw(uint256)","size":36,"total":36,"truncated":false});
+        assert_eq!(calldata_view(&calldata), "withdraw(uint256)  0x2e1a7d4d\n  0x04  0x3e8\n(36 bytes)");
+        assert_eq!(calldata_view(&json!({"hex":"0x","size":0,"total":0})), "This call has no calldata.");
+        assert_eq!((short_word(&format!("0x{}", "0".repeat(64))), short_word("0x0001")), ("0x0".into(), "0x0001".into()), "a cut word keeps its zeros");
+
+        let logs = json!({"total":2,"truncated":false,"logs":[{"address":"0xa","event":"Paid","topics":["0x01","0x02"],"data":"0x05"}, {"address":"0xb","event":null,"topics":["0x09"],"data":"0x"}]});
+        assert_eq!(logs_view(&logs), "0  Paid  from 0xa\n   topic 1  0x02\n   data     0x05\n1  Unknown event  from 0xb\n   topic 0  0x09");
+        assert_eq!(logs_view(&json!({"logs":[]})), "No events were emitted yet.");
+
+        let gas = json!({"by_opcode":{"ADD":3,"SSTORE":2900},"by_source_line":[{"file":"file 2","line":0,"gas":40,"text":""}, {"file":"src/Vault.sol","line":27,"gas":31,"text":"total -= amount;"}]});
+        assert_eq!(gas_view(&gas), "# by source line\n      40  (code without a source line)\n      31  Vault.sol:27  total -= amount;\n\n# by opcode\n    2900  SSTORE\n       3  ADD");
+
+        let changes = json!({"available":true,"gas_used":12,"pc":{"from":1,"to":26},"depth":{"from":1,"to":1},"memory_size":{"from":0,"to":32},"stack":{"available":true,"from":1,"to":2,"pushed":[{"index":0,"hex":"0x05"}]},
+            "memory_changed":[{"offset":0,"length":32,"new_hex":"0xff"}]});
+        assert_eq!(changes_view(&changes), "Since the previous stop:\ngas used     12\npc           0x01 → 0x1a\ncall depth   1 (same)\nmemory bytes 0 → 32\nstack words  1 → 2\n  pushed  0x05\n  memory at 0x00, 32 bytes: 0xff");
+        // A pane the worker could not read gives its reason, not a raw error or an empty list.
+        for view in [memory_view, storage_view, calldata_view, logs_view, gas_view, changes_view, locals_view, stack_view, calls_view, arguments_view] {
+            assert_eq!(view(&json!({"error":{"code":"pane_unavailable","message":"no stop"}})), "Not available here: no stop");
+        }
+        assert_eq!(changes_view(&json!({"available":false,"reason":"no previous stop"})), "Not available here: no previous stop");
     }
 
     #[test]

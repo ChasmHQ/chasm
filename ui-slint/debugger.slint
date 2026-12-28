@@ -50,6 +50,12 @@ export global DebugData {
     in property <string> arguments-view;
     in property <string> calls-view;
     in property <string> stack-view;
+    in property <string> memory-view;
+    in property <string> storage-view;
+    in property <string> calldata-view;
+    in property <string> logs-view;
+    in property <string> gas-view;
+    in property <string> diff-view;
     in property <string> inspect-text;
     in property <string> stack-text;
     in property <string> memory-text;
@@ -293,7 +299,15 @@ export component DebugInspectorPane inherits Rectangle {
     }
 }
 
+component InspectTab inherits DockTab {
+    in property <int> index;
+    selected: DebugData.inspect-tab == root.index;
+    clicked => { DebugLogic.inspect-tab(root.index); }
+}
+
 export component DebugInspectionPane inherits Rectangle {
+    // One row when all eight tabs fit, otherwise two: none may hide behind a scroll bar.
+    private property <bool> wide: root.width >= 34rem;
     min-width: 0px;
     min-height: 0px;
     background: Theme.panel;
@@ -301,23 +315,23 @@ export component DebugInspectionPane inherits Rectangle {
     border-color: Theme.edge;
     VerticalLayout {
         padding: 1px;
-        ScrollView {
-            height: Theme.control-height;
-            min-width: 0px;
-            content-width: max(self.visible-width, low-controls.preferred-width);
-            content-height: self.visible-height;
-            vertical-scrollbar-policy: always-off;
-            low-controls := HorizontalLayout {
-                alignment: start;
-                DockTab { label: "Stack"; selected: DebugData.inspect-tab == 0; clicked => { DebugLogic.inspect-tab(0); } }
-                DockTab { label: "Memory"; selected: DebugData.inspect-tab == 1; clicked => { DebugLogic.inspect-tab(1); } }
-                DockTab { label: "Storage"; selected: DebugData.inspect-tab == 2; clicked => { DebugLogic.inspect-tab(2); } }
-                DockTab { label: "Calldata"; selected: DebugData.inspect-tab == 3; clicked => { DebugLogic.inspect-tab(3); } }
-                DockTab { label: "Logs"; selected: DebugData.inspect-tab == 4; clicked => { DebugLogic.inspect-tab(4); } }
-                DockTab { label: "Gas"; selected: DebugData.inspect-tab == 5; clicked => { DebugLogic.inspect-tab(5); } }
-                DockTab { label: "Changes"; selected: DebugData.inspect-tab == 6; clicked => { DebugLogic.inspect-tab(6); } }
-                DockTab { label: "Output"; selected: DebugData.inspect-tab == 7; clicked => { DebugLogic.inspect-tab(7); } }
-            }
+        HorizontalLayout {
+            alignment: start;
+            InspectTab { label: "Stack"; index: 0; }
+            InspectTab { label: "Memory"; index: 1; }
+            InspectTab { label: "Storage"; index: 2; }
+            InspectTab { label: "Calldata"; index: 3; }
+            if root.wide: InspectTab { label: "Logs"; index: 4; }
+            if root.wide: InspectTab { label: "Gas"; index: 5; }
+            if root.wide: InspectTab { label: "Changes"; index: 6; }
+            if root.wide: InspectTab { label: "Output"; index: 7; }
+        }
+        if !root.wide: HorizontalLayout {
+            alignment: start;
+            InspectTab { label: "Logs"; index: 4; }
+            InspectTab { label: "Gas"; index: 5; }
+            InspectTab { label: "Changes"; index: 6; }
+            InspectTab { label: "Output"; index: 7; }
         }
         if DebugData.inspect-tab == 1 || DebugData.inspect-tab == 2: HorizontalLayout {
             height: Theme.control-height;
@@ -330,12 +344,12 @@ export component DebugInspectionPane inherits Rectangle {
         Rectangle {
             min-width: 0px; min-height: 0px; vertical-stretch: 1;
             DebugOutput { visible: DebugData.inspect-tab == 0; width: parent.width; height: parent.height; accessible-label: "Debugger stack"; text: DebugData.stack-view; }
-            DebugOutput { visible: DebugData.inspect-tab == 1; width: parent.width; height: parent.height; accessible-label: "Debugger memory"; text: DebugData.memory-text; }
-            DebugOutput { visible: DebugData.inspect-tab == 2; width: parent.width; height: parent.height; accessible-label: "Debugger storage"; text: DebugData.storage-text; }
-            DebugOutput { visible: DebugData.inspect-tab == 3; width: parent.width; height: parent.height; accessible-label: "Debugger calldata"; text: DebugData.calldata-text; }
-            DebugOutput { visible: DebugData.inspect-tab == 4; width: parent.width; height: parent.height; accessible-label: "Debugger logs"; text: DebugData.logs-text; }
-            DebugOutput { visible: DebugData.inspect-tab == 5; width: parent.width; height: parent.height; accessible-label: "Debugger gas"; text: DebugData.gas-text; }
-            DebugOutput { visible: DebugData.inspect-tab == 6; width: parent.width; height: parent.height; accessible-label: "Debugger last-stop diff"; text: DebugData.diff-text; }
+            DebugOutput { visible: DebugData.inspect-tab == 1; width: parent.width; height: parent.height; accessible-label: "Debugger memory"; text: DebugData.memory-view; }
+            DebugOutput { visible: DebugData.inspect-tab == 2; width: parent.width; height: parent.height; accessible-label: "Debugger storage"; text: DebugData.storage-view; }
+            DebugOutput { visible: DebugData.inspect-tab == 3; width: parent.width; height: parent.height; accessible-label: "Debugger calldata"; text: DebugData.calldata-view; }
+            DebugOutput { visible: DebugData.inspect-tab == 4; width: parent.width; height: parent.height; accessible-label: "Debugger logs"; text: DebugData.logs-view; }
+            DebugOutput { visible: DebugData.inspect-tab == 5; width: parent.width; height: parent.height; accessible-label: "Debugger gas"; text: DebugData.gas-view; }
+            DebugOutput { visible: DebugData.inspect-tab == 6; width: parent.width; height: parent.height; accessible-label: "Debugger last-stop diff"; text: DebugData.diff-view; }
             DebugOutput { visible: DebugData.inspect-tab == 7; width: parent.width; height: parent.height; accessible-label: "Debugger output"; text: DebugData.output-text; }
         }
     }
