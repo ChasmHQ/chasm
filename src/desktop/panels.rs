@@ -1786,6 +1786,11 @@ fn keep_request_rows(shown: super::ContractViewData, mut next: super::ContractVi
         next.fields = super::keep_rows(shown.fields, next.fields, |old, new| old.name == new.name && old.kind == new.kind);
     }
     if shown.details == next.details {
+        // The key fields sit inside the variable rows, so both keep their models.
+        next.variables = super::keep_rows(shown.variables, next.variables, |old, new| old.label == new.label && old.kind == new.kind && old.slot == new.slot);
+        if shown.mapping_variable == next.mapping_variable {
+            next.mapping_keys = super::keep_rows(shown.mapping_keys, next.mapping_keys, |old, new| old.kind == new.kind);
+        }
         next.constructor_fields =
             super::keep_rows(shown.constructor_fields, next.constructor_fields, |old, new| old.name == new.name && old.kind == new.kind);
     }

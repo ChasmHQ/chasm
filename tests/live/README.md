@@ -28,6 +28,7 @@ python tests/live/ui_flows.py contract   # one flow
 | `test_debugger` | choose a test, run it, break in a function, close it, and recover from a compile error |
 | `menus` | every enabled row of *Panels* and *View* changes the page, and a second click undoes it |
 | `complete` | Tab and function breakpoints in the consoles of both debuggers |
+| `storage` | one entry of a mapping, and of a mapping of mappings |
 | `macros` | deleting a macro, with its question; adding steps, Run on a macro with a mistake, and what is kept after a restart |
 | `pages` | every page and menu, compile errors, custom errors, 150% zoom |
 | `keystore` | creates an encrypted keystore in the session folder |

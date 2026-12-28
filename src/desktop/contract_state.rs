@@ -62,7 +62,11 @@ pub struct ContractView {
     pub variables_status: String,
     pub variables_generation: u64,
     pub mapping_variable: String,
-    pub mapping_key: String,
+    /// One key per level: `allowance[a][b]` has two.
+    pub mapping_keys: Vec<String>,
+    /// The entry last read, its value and what the value leaves out.
+    pub mapping_result: Option<(String, String, String)>,
+    pub mapping_error: String,
     pub call_generation: u64,
     pub result_generation: u64,
     /// `revision` of the inputs that produced `result`.

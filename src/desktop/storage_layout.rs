@@ -108,7 +108,7 @@ impl Layout {
                 let (value, note) = match encoding {
                     "mapping" => (
                         String::new(),
-                        "Mapping: enter a key below to read one entry.".into(),
+                        "A mapping has no list of its keys. Read one entry by its key.".into(),
                     ),
                     "dynamic_array" => self.dynamic_array(entry, info, read),
                     "bytes" => match read(entry.slot) {
@@ -165,20 +165,77 @@ impl Layout {
         (format!("[{}{more}]", items.join(", ")), format!("length {length}"))
     }
 
-    /// Slot holding `mapping[key]` for a mapping variable, for the key reader.
-    pub fn mapping_slot(&self, label: &str, key: &str) -> Result<(U256, String), String> {
-        let entry = self.entries.iter().find(|entry| entry.label == label).ok_or("Unknown variable.")?;
-        let info = self.type_info(&entry.type_id);
-        if info["encoding"] != "mapping" {
+    /// Types of the keys that lead to one value of a mapping variable:
+    /// one for `mapping(address => uint256)`, two when its value is a mapping.
+    pub fn mapping_keys(&self, label: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut type_id = self.entries.iter().find(|entry| entry.label == label).map(|entry| entry.type_id.as_str()).unwrap_or_default();
+        while self.type_info(type_id)["encoding"] == "mapping" && keys.len() < 8 {
+            let info = self.type_info(type_id);
+            keys.push(self.label_of(info["key"].as_str().unwrap_or("")));
+            type_id = info["value"].as_str().unwrap_or("");
+        }
+        keys
+    }
+
+    /// Where one value of a mapping variable is, for the key reader. Every key
+    /// is needed: the slot of an inner mapping is empty, which reads as 0.
+    pub fn mapping_entry(&self, label: &str, keys: &[String]) -> Result<MappingEntry, String> {
+        let kinds = self.mapping_keys(label);
+        if kinds.is_empty() {
             return Err("This variable is not a mapping.".into());
         }
-        let key_type = self.type_info(info["key"].as_str().unwrap_or(""))["label"].as_str().unwrap_or("").to_string();
-        let encoded = encode_key(&key_type, key)?;
-        let mut data = encoded;
-        data.extend_from_slice(&word(entry.slot));
-        let value_type = self.type_info(info["value"].as_str().unwrap_or(""))["label"].as_str().unwrap_or("").to_string();
-        Ok((U256::from_big_endian(&keccak256(data)), value_type))
+        let mut slot = self.entries.iter().find(|entry| entry.label == label).ok_or("Unknown variable.")?.slot;
+        let mut type_id = self.entries.iter().find(|entry| entry.label == label).map(|entry| entry.type_id.clone()).unwrap_or_default();
+        let mut path = label.to_string();
+        for (index, kind) in kinds.iter().enumerate() {
+            let place = if kinds.len() > 1 { format!("Key {}: ", index + 1) } else { String::new() };
+            let key = keys.get(index).map(|key| key.trim()).filter(|key| !key.is_empty() || kind == "string").ok_or_else(|| format!("{place}enter a value of type {kind}."))?;
+            let mut data = encode_key(kind, key).map_err(|error| format!("{place}{error}"))?;
+            data.extend_from_slice(&word(slot));
+            slot = U256::from_big_endian(&keccak256(data));
+            type_id = self.type_info(&type_id)["value"].as_str().unwrap_or("").to_string();
+            path.push_str(&format!("[{key}]"));
+        }
+        Ok(MappingEntry { path, slot, type_id })
     }
+
+    /// The value in the first slot of `type_id`, and what is not shown.
+    pub fn entry_value(&self, type_id: &str, word: H256) -> (String, String) {
+        let info = self.type_info(type_id);
+        let label = self.label_of(type_id);
+        if let Some(members) = info["members"].as_array() {
+            let text = |member: &Value, key: &str| member[key].as_str().unwrap_or("").to_string();
+            let shown: Vec<String> = members
+                .iter()
+                .filter(|member| member["slot"] == "0" && self.suffix(&text(member, "type")).is_empty())
+                .map(|member| {
+                    let kind = text(member, "type");
+                    let value = if self.type_info(&kind)["encoding"] == "bytes" { short_bytes(word).0 } else { scalar(&self.label_of(&kind), word, member["offset"].as_u64().unwrap_or(0), self.bytes(&kind)) };
+                    format!("{} = {value}", text(member, "label"))
+                })
+                .collect();
+            let note = if shown.len() < members.len() { format!("{label}: {} of {} members, from its first slot.", shown.len(), members.len()) } else { label };
+            return (shown.join(", "), note);
+        }
+        match info["encoding"].as_str().unwrap_or("inplace") {
+            "dynamic_array" => (format!("length {}", U256::from_big_endian(word.as_bytes())), format!("{label}: its items are in other slots.")),
+            "bytes" => {
+                let (value, note) = short_bytes(word);
+                (value, format!("{label}, {note}"))
+            }
+            _ if info["base"].is_string() => (format!("0x{}", hex(word.as_bytes())), format!("{label}: only its first slot.")),
+            _ => (scalar(&label, word, 0, self.bytes(type_id)), label),
+        }
+    }
+}
+
+/// One value of a mapping: `allowance[0x…][0x…]`, its slot and its type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MappingEntry {
+    pub path: String,
+    pub slot: U256,
+    pub type_id: String,
 }
 
 /// One named piece of a storage slot: the access path (`balanceOf[0xf39F…]`),
@@ -575,7 +632,11 @@ fn encode_key(key_type: &str, key: &str) -> Result<Vec<u8>, String> {
         return Ok(out);
     }
     if key_type == "bool" {
-        return Ok(padded(U256::from(matches!(key, "true" | "1") as u8)));
+        return match key {
+            "true" | "1" => Ok(padded(U256::one())),
+            "false" | "0" => Ok(padded(U256::zero())),
+            _ => Err("Enter true or false.".into()),
+        };
     }
     if key_type.starts_with("uint") || key_type.starts_with("int") {
         let value = if let Some(hex) = key.strip_prefix("0x") {
@@ -737,12 +798,35 @@ mod tests {
     }
 
     #[test]
-    fn mapping_slot_matches_solidity_keccak_rule() {
-        let (slot, value_type) = bank().mapping_slot("balanceOf", "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266").unwrap();
+    fn mapping_entries_match_the_solidity_keccak_rule_and_need_every_key() {
+        let owner = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266".to_string();
+        let entry = bank().mapping_entry("balanceOf", std::slice::from_ref(&owner)).unwrap();
         // cast index address 0xf39F...2266 0
-        assert_eq!(format!("{slot:#x}"), "0x723077b8a1b173adc35e5f0e7e3662fd1208212cb629f9c128551ea7168da722");
-        assert_eq!(value_type, "uint256");
-        assert!(bank().mapping_slot("owner", "1").is_err());
+        assert_eq!(format!("{:#x}", entry.slot), "0x723077b8a1b173adc35e5f0e7e3662fd1208212cb629f9c128551ea7168da722");
+        assert_eq!(entry.path, format!("balanceOf[{owner}]"));
+        assert!(bank().mapping_entry("owner", &["1".into()]).unwrap_err().contains("not a mapping"));
+        assert!(bank().mapping_keys("owner").is_empty() && bank().mapping_keys("missing").is_empty());
+
+        let other = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8".to_string();
+        assert_eq!(vault().mapping_keys("allowance"), ["address", "address"]);
+        let entry = vault().mapping_entry("allowance", &[owner.clone(), other.clone()]).unwrap();
+        assert_eq!(entry.slot, vault().resolve(&format!("allowance[{owner}][{other}]")).unwrap().0);
+        assert_eq!(entry.type_id, "t_uint256");
+        // One key used to be enough, and read the empty slot of the inner mapping as 0.
+        assert_eq!(vault().mapping_entry("allowance", std::slice::from_ref(&owner)).unwrap_err(), "Key 2: enter a value of type address.");
+        assert!(vault().mapping_entry("allowance", &[owner, "7".into()]).unwrap_err().starts_with("Key 2: "));
+        assert!(encode_key("bool", "ture").is_err(), "a typo is not false");
+    }
+
+    #[test]
+    fn entry_values_say_what_they_leave_out() {
+        let layout = vault();
+        let mut bytes = [0u8; 32];
+        (bytes[15], bytes[31]) = (3, 9);
+        let read = |kind: &str| layout.entry_value(kind, H256::from(bytes));
+        assert_eq!(read("t_struct(Total)"), ("amount = 9, shares = 3".into(), "struct Vault.Total: 2 of 3 members, from its first slot.".into()));
+        assert_eq!(layout.entry_value("t_uint256", H256::from_low_u64_be(5)), ("5".into(), "uint256".into()));
+        assert!(layout.entry_value("t_array(t_uint64)dyn_storage", H256::from_low_u64_be(4)).0.contains("length 4"));
     }
 
     fn vault() -> Layout {

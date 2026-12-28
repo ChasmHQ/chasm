@@ -376,6 +376,8 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                     view.storage.clear();
                     view.storage_raw = None;
                     view.storage_status.clear();
+                    view.mapping_result = None;
+                    view.mapping_error.clear();
                     view.call_generation = view.call_generation.wrapping_add(1);
                     view.result = None;
                     view.reverted_call = None;
@@ -524,7 +526,30 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
         }
         edit_view(&mut held.lock().unwrap(), owner.as_str(), |view| {
             view.mapping_variable = variable.to_string();
-            view.mapping_key = key.to_string();
+            view.mapping_keys = vec![key.to_string()];
+            view.mapping_result = None;
+            view.mapping_error.clear();
+        });
+        super::paint(&weak, &held);
+    });
+    let weak = ui.as_weak();
+    let held = state.clone();
+    ui.global::<ContractLogic>().on_mapping_key_edited(move |owner, variable, index, key| {
+        let Ok(index) = usize::try_from(index) else { return };
+        if key.len() > 512 || variable.len() > 256 || index >= 8 {
+            return;
+        }
+        edit_view(&mut held.lock().unwrap(), owner.as_str(), |view| {
+            if view.mapping_variable != variable.as_str() {
+                view.mapping_variable = variable.to_string();
+                view.mapping_keys.clear();
+            }
+            if view.mapping_keys.len() <= index {
+                view.mapping_keys.resize(index + 1, String::new());
+            }
+            view.mapping_keys[index] = key.to_string();
+            view.mapping_result = None;
+            view.mapping_error.clear();
         });
         super::paint(&weak, &held);
     });
@@ -542,19 +567,41 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                 super::paint(&weak, &held);
                 return;
             }
+            if doc.contract_view.storage_busy {
+                return;
+            }
+            let variable = open_mapping(&state, doc).map(|(label, _)| label).unwrap_or_else(|| doc.contract_view.mapping_variable.clone());
+            state.documents[index].contract_view.mapping_variable = variable;
+            let doc = &state.documents[index];
             let view = &doc.contract_view;
             let layout = doc.contract_name().and_then(|name| state.storage_layouts.get(name)).map(super::storage_layout::Layout::from_json);
-            let result = layout.map(|layout| layout.and_then(|layout| layout.mapping_slot(&view.mapping_variable, &view.mapping_key)));
+            let result = layout.map(|layout| layout.and_then(|layout| {
+                let depth = layout.mapping_keys(&view.mapping_variable).len();
+                // The control API sends all keys of an entry in one text.
+                let keys = match view.mapping_keys.as_slice() {
+                    [text] if depth > 1 && text.contains(',') => text.split(',').map(|key| key.trim().to_string()).collect(),
+                    keys => keys.to_vec(),
+                };
+                if keys.len() > depth.max(1) {
+                    return Err(format!("{} takes {depth} key(s).", view.mapping_variable));
+                }
+                let entry = layout.mapping_entry(&view.mapping_variable, &keys)?;
+                Ok((entry, layout, keys))
+            }));
             match result {
-                Some(Ok((slot, _))) => {
+                Some(Ok((entry, layout, keys))) => {
                     let view = &mut state.documents[index].contract_view;
-                    view.slot = format!("{slot:#x}");
+                    view.slot = format!("{:#x}", entry.slot);
+                    view.mapping_keys = keys;
                     view.storage_generation = view.storage_generation.wrapping_add(1);
                     view.storage_busy = false;
-                    view.target.clone().map(|target| (target, view.storage_generation))
+                    view.target.clone().map(|target| (target, view.storage_generation, entry, layout))
                 }
                 Some(Err(error)) => {
-                    state.documents[index].contract_view.storage_status = error;
+                    let view = &mut state.documents[index].contract_view;
+                    view.mapping_result = None;
+                    view.mapping_error = error.clone();
+                    view.storage_status = error;
                     None
                 }
                 None => {
@@ -995,7 +1042,7 @@ fn read_storage_for(
     held: State,
     runtime: tokio::runtime::Handle,
     owner: String,
-    expected: Option<(Target, u64)>,
+    mapping: Option<(Target, u64, super::storage_layout::MappingEntry, super::storage_layout::Layout)>,
 ) {
     let prepared = {
         let mut state = held.lock().unwrap();
@@ -1011,7 +1058,7 @@ fn read_storage_for(
             super::paint(&weak, &held);
             return;
         }
-        if expected.as_ref().is_some_and(|(target, generation)| {
+        if mapping.as_ref().is_some_and(|(target, generation, ..)| {
             let view = &state.documents[index].contract_view;
             view.target.as_ref() != Some(target) || view.storage_generation != *generation
         }) {
@@ -1034,6 +1081,8 @@ fn read_storage_for(
         view.storage_generation = view.storage_generation.wrapping_add(1);
         view.storage_busy = true;
         view.storage_status = "Reading the selected slot at a pinned block…".into();
+        view.mapping_result = None;
+        view.mapping_error.clear();
         (
             doc.id.clone(),
             epoch,
@@ -1065,11 +1114,21 @@ fn read_storage_for(
                     } else {
                         match result {
                             Ok((text, raw)) => {
+                                view.mapping_result = mapping.and_then(|(_, _, entry, layout)| {
+                                    let word = raw["data"]["value"].as_str()?.parse().ok()?;
+                                    let (value, note) = layout.entry_value(&entry.type_id, word);
+                                    Some((entry.path, value, note))
+                                });
                                 view.storage = text;
                                 view.storage_raw = Some(raw);
                                 view.storage_status = "Pinned slot read complete.".into();
                             }
-                            Err(error) => view.storage_status = format!("Slot read failed: {error}"),
+                            Err(error) => {
+                                view.storage_status = format!("Slot read failed: {error}");
+                                if mapping.is_some() {
+                                    view.mapping_error = view.storage_status.clone();
+                                }
+                            }
                         }
                     }
                 }
@@ -1225,11 +1284,34 @@ fn trace(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle, o
     });
 }
 
+/// The mapping whose key fields are open, and its key types: the chosen one, or
+/// the only one there is.
+fn open_mapping(state: &DesktopState, doc: &Document) -> Option<(String, Vec<String>)> {
+    let view = &doc.contract_view;
+    let mut mappings = view.variables.iter().filter(|variable| variable.type_label.starts_with("mapping("));
+    let label = if view.mapping_variable.is_empty() {
+        let only = mappings.next()?.label.clone();
+        mappings.next().is_none().then_some(only)?
+    } else {
+        view.mapping_variable.clone()
+    };
+    let layout = super::storage_layout::Layout::from_json(state.storage_layouts.get(doc.contract_name()?)?).ok()?;
+    let kinds = layout.mapping_keys(&label);
+    (!kinds.is_empty()).then_some((label, kinds))
+}
+
 pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
     let view = &doc.contract_view;
+    let (mapping_variable, mapping_kinds) = open_mapping(state, doc).unwrap_or_default();
+    let mapping_keys = mapping_kinds
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| super::MappingKey { kind: kind.into(), value: view.mapping_keys.get(index).cloned().unwrap_or_default().into() })
+        .collect();
     let functions = functions_for(state, doc);
     let function = functions.get(view.selected_function as usize);
     let storage_reason = storage_identity_block_reason(state, doc);
+    let mapping_result = view.mapping_result.as_ref().filter(|_| storage_reason.is_none());
     let ready = state.workspace_ready
         && !state.transition_pending()
         && !state.send_busy
@@ -1330,8 +1412,12 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
             view.variables_status.clone()
         }
         .into(),
-        mapping_variable: view.mapping_variable.clone().into(),
-        mapping_key: view.mapping_key.clone().into(),
+        mapping_keys: super::model(mapping_keys),
+        mapping_variable: mapping_variable.into(),
+        mapping_path: mapping_result.map(|(path, ..)| path.as_str()).unwrap_or_default().into(),
+        mapping_value: mapping_result.map(|(_, value, _)| super::address_book::annotate(value, &super::address_book::labels(state))).unwrap_or_default().into(),
+        mapping_note: mapping_result.map(|(.., note)| note.as_str()).unwrap_or_default().into(),
+        mapping_error: view.mapping_error.clone().into(),
         functions_scroll_y: view.scroll.get("functions").copied().unwrap_or(0.0),
         request_scroll_y: view.scroll.get("request").copied().unwrap_or(0.0),
         details_scroll_y: view.scroll.get("details").copied().unwrap_or(0.0),

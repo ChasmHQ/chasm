@@ -427,7 +427,7 @@ def ai(options):
         eventually(lambda: view()["variables"] and not view()["variablesBusy"], "the variables")
         check("state variables have names", any(item["name"] == "minDeposit" for item in view()["variables"]), view()["variables"])
         chasm.command("contracts.storage.mapping", variable="balanceOf", key="0x" + OWNER)
-        eventually(lambda: "5000" in json.dumps([view()["storage"], view()["variables"]]), "the mapping entry")
+        eventually(lambda: "5000" in view()["mappingEntry"]["value"], "the mapping entry")
 
         other = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
         chasm.command("chain.cheat", action="deal", address=other, value="10")
@@ -893,6 +893,55 @@ def macros(options):
     session(options, "macros-reopen", second, root=session(options, "macros", first))
 
 
+def ledger_sources(root):
+    """The vault, which has one mapping, and a contract with a mapping of mappings."""
+    sources = vault_sources(root)
+    (sources / "Ledger.sol").write_text(
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.13;\ncontract Ledger {\n"
+        "    mapping(address => uint256) public balanceOf;\n    mapping(address => mapping(address => uint256)) public allowance;\n"
+        "    constructor() {\n        balanceOf[msg.sender] = 5;\n        allowance[msg.sender][address(1)] = 7;\n    }\n}\n", encoding="utf-8")
+    return sources
+
+
+def storage(options):
+    """Read one entry of a mapping, and of a mapping of mappings, by clicks and keys."""
+    def body(u):
+        u.wait("Deploy Ledger", 120)
+        u.deploy()
+        u.click("Storage")
+        u.wait("5 variable(s)")
+        check("the only mapping has its field ready", bool(u.find("Key of balanceOf (address)", role="TextInput")) and not u.has("Read key"))
+        u.fill("Key of balanceOf (address)", "0x" + OWNER)
+        check("typing keeps the field", u.value("Key of balanceOf (address)") == "0x" + OWNER, u.value("Key of balanceOf (address)"))
+        u.key("enter")
+        u.wait("] = 0")
+        u.shot("one-mapping")
+
+        u.click("Deploy Ledger")
+        time.sleep(0.5)
+        u.click("Deploy", nth=1)
+        u.wait("Connected instance")
+        u.click("Storage")
+        u.wait("2 variable(s)")
+        check("two mappings wait for a choice", not u.find("Key of balanceOf (address)", role="TextInput"))
+        u.click("Read key of balanceOf")
+        u.send("type", text="0x" + OWNER)
+        u.key("enter")
+        u.wait("] = 5")
+        check("Read key puts the cursor in the field", True)
+        u.click("Read key of allowance")
+        u.send("type", text="0x" + OWNER)
+        u.click("Read entry")
+        u.wait("Key 2: enter a value of type address.")
+        check("one key of two gives no value", not u.has("allowance[0x"))
+        u.fill("Key 2 of allowance (address)", "0x" + "1".rjust(40, "0"))
+        u.click("Read entry")
+        u.wait("] = 7")
+        u.shot("two-keys")
+
+    session(options, "storage", body, sources=ledger_sources)
+
+
 def pages(options):
     """Every page and menu opens; compile errors and custom errors are explained."""
     def body(u):
@@ -1183,7 +1232,7 @@ def demo(options):
     session(options, "demo", body, sources=sources)
 
 
-FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, debugger_views, test_debugger, menus, complete, macros, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, debugger_views, test_debugger, menus, complete, macros, storage, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():

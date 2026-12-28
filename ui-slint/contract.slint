@@ -5,6 +5,7 @@ import { SelectableText } from "selectable-text.slint";
 
 export struct ContractFunction { name: string, inputs: string, mutability: string }
 export struct StorageVariable { label: string, kind: string, slot: string, value: string, note: string, mapping: bool }
+export struct MappingKey { kind: string, value: string }
 export struct RequestField { name: string, kind: string, value: string, hint: string, placeholder: string, error: string, amount: bool }
 
 export struct ContractViewData {
@@ -26,7 +27,11 @@ export struct ContractViewData {
     variables-busy: bool,
     variables-status: string,
     mapping-variable: string,
-    mapping-key: string,
+    mapping-keys: [MappingKey],
+    mapping-path: string,
+    mapping-value: string,
+    mapping-note: string,
+    mapping-error: string,
     details: string,
     section: int,
     interact-view: int,
@@ -122,6 +127,7 @@ export global ContractLogic {
     callback read-slot(string);
     callback refresh-variables(string);
     callback mapping-edited(string, string, string);
+    callback mapping-key-edited(string, string, int, string);
     callback read-mapping(string);
     callback result-view(string, int);
     callback trace(string);
@@ -571,6 +577,8 @@ export component ContractResult inherits Rectangle {
 export component ContractStorage inherits Rectangle {
     in property <ContractViewData> view;
     in property <string> owner;
+    // Read key was chosen, so the first key field takes the focus when it appears.
+    private property <bool> focus-key;
     min-width: 0px;
     min-height: 0px;
     background: Theme.canvas;
@@ -600,7 +608,9 @@ export component ContractStorage inherits Rectangle {
                 Text { text: "Type"; width: 10rem; color: Theme.faint; font-size: 0.75rem; }
                 Text { text: "Value"; horizontal-stretch: 1; color: Theme.faint; font-size: 0.75rem; }
             }
-            for variable in root.view.variables: Rectangle {
+            for variable in root.view.variables: VerticalLayout {
+              private property <bool> open: variable.mapping && root.view.mapping-variable == variable.label;
+              Rectangle {
                 height: max(Theme.row-height, variable-row.preferred-height);
                 Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
                 variable-row := HorizontalLayout {
@@ -615,31 +625,38 @@ export component ContractStorage inherits Rectangle {
                         if variable.value != "": SelectableText { text: variable.value; font-family: "Cascadia Mono"; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
                         if variable.note != "": Text { text: variable.note; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
                     }
-                    if variable.mapping: ContractButton {
+                    if variable.mapping && !open: ContractButton {
                         label: "Read key";
-                        clicked => { ContractLogic.mapping-edited(root.owner, variable.label, root.view.mapping-variable == variable.label ? root.view.mapping-key : ""); }
+                        accessible-label: "Read key of \{variable.label}";
+                        clicked => { root.focus-key = true; ContractLogic.mapping-edited(root.owner, variable.label, ""); }
                     }
                 }
+              }
+              // The keys of one entry, right under their mapping, and its value.
+              if open: VerticalLayout {
+                padding-left: 3.75rem; padding-top: 0.375rem; padding-bottom: 0.5rem;
+                spacing: 0.375rem;
+                for key[index] in root.view.mapping-keys: HorizontalLayout {
+                    spacing: 0.375rem;
+                    Text { width: 8.625rem; text: root.view.mapping-keys.length > 1 ? "Key \{index + 1} (\{key.kind})" : "Key (\{key.kind})"; color: Theme.muted; font-size: 0.75rem; overflow: elide; vertical-alignment: center; }
+                    BoundLineEdit {
+                        horizontal-stretch: 1;
+                        label: root.view.mapping-keys.length > 1 ? "Key \{index + 1} of \{variable.label} (\{key.kind})" : "Key of \{variable.label} (\{key.kind})";
+                        placeholder-text: key.kind == "address" ? "0x… address" : key.kind == "bool" ? "true or false" : key.kind;
+                        value: key.value;
+                        init => { if root.focus-key && index == 0 { root.focus-key = false; self.focus(); } }
+                        edited => { ContractLogic.mapping-key-edited(root.owner, variable.label, index, self.text); }
+                        accepted => { ContractLogic.read-mapping(root.owner); }
+                    }
+                    if index == root.view.mapping-keys.length - 1: ContractButton { label: root.view.storage-busy ? "Reading…" : "Read entry"; enabled: root.view.can-read-storage && !root.view.storage-busy; clicked => { ContractLogic.read-mapping(root.owner); } }
+                }
+                if root.view.mapping-error != "": SelectableText { text: root.view.mapping-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+                if root.view.mapping-path != "": SelectableText { text: "\{root.view.mapping-path} = \{root.view.mapping-value}"; font-family: "Cascadia Mono"; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+                if root.view.mapping-path != "" && root.view.mapping-note != "": SelectableText { text: root.view.mapping-note; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+              }
             }
 
             Rectangle { height: 1px; background: Theme.edge; }
-            SelectableText { text: "Mapping entry"; font-weight: 600; }
-            SelectableText { text: root.view.mapping-variable == "" ? "Choose Read key on a mapping above, then enter the key." : "Key for \{root.view.mapping-variable}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 0.375rem;
-                BoundLineEdit {
-                    min-width: 0px;
-                    horizontal-stretch: 1;
-                    enabled: root.view.mapping-variable != "";
-                    label: "Mapping key";
-                    placeholder-text: "0x… address or number";
-                    value: root.view.mapping-key;
-                    edited => { ContractLogic.mapping-edited(root.owner, root.view.mapping-variable, self.text); }
-                    accepted => { ContractLogic.read-mapping(root.owner); }
-                }
-                ContractButton { label: "Read entry"; enabled: root.view.mapping-variable != "" && root.view.mapping-key != "" && root.view.can-read-storage && !root.view.storage-busy; clicked => { ContractLogic.read-mapping(root.owner); } }
-            }
-
             SelectableText { text: "Raw slot"; font-weight: 600; }
             HorizontalLayout {
                 spacing: 0.375rem;

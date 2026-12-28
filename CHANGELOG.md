@@ -41,6 +41,11 @@ build are gone. Technical detail for each area is in the
 - Contracts built in another Foundry folder map to source without recompiling.
 - `chasm cli` opens the same debugger in a terminal.
 
+### Storage
+- **Read key** opens its fields right under the mapping, and the value appears there. With one mapping the field is ready at once; before, it looked like an empty field that did nothing.
+- A mapping of mappings, such as `allowance`, asks for every key. With one key it used to show a wrong 0.
+- A key that is not a `bool` is refused instead of read as `false`.
+
 ### Networks
 - Fork Ethereum, Base, Arbitrum, Optimism, Polygon, Sepolia or any RPC. Each saved network keeps its own state and resumes where you left it.
 - *Test RPC* checks a URL before it is used, and only its host is ever shown.

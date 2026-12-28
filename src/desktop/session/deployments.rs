@@ -222,6 +222,8 @@ impl DesktopState {
         view.storage_raw = None;
         view.storage_busy = false;
         view.storage_status.clear();
+        view.mapping_result = None;
+        view.mapping_error.clear();
         view.reverted_call = None;
         view.call_status.clear();
         self.address_input = address;

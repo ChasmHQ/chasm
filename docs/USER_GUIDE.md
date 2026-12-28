@@ -21,7 +21,7 @@ for AI clients see [AI_CONTROL.md](../AI_CONTROL.md).
 - **Readable reverts.** A Send that would revert is stopped before signing and shows the decoded reason (`Error`, `Panic` or a custom error). *Debug this call* opens the failing line.
 - **Storage by name.**
   - Every state variable is read and decoded from the compiler's storage layout.
-  - A mapping key reader and a raw slot reader sit below.
+  - *Read key* opens key fields under a mapping, one per level, and shows the entry's value there. A raw slot reader sits below.
 - **Known addresses are named everywhere.** Anvil accounts, your signer and each deployment show by name.
 
 ## Debugger

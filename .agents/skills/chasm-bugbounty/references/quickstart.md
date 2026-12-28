@@ -75,7 +75,7 @@ Only `actionId` and `params` are listed; each line is one command.
 **Read state**
 
 - `contracts.storage.variables {}`, then `variables` in `contracts.view`.
-- `contracts.storage.mapping {"variable": "balanceOf", "key": "0x..."}` for one mapping entry.
+- `contracts.storage.mapping {"variable": "balanceOf", "key": "0x..."}` for one mapping entry, then `mappingEntry` in `contracts.view`. A mapping of mappings needs every key: `"key": "0xowner, 0xspender"`.
 - Account balance: `chasm_analyze {"op": "chain", "context": <context>, "request": {"op": "account", "address": "0x...", "block": "latest"}}`.
 
 **Prepare the chain**
