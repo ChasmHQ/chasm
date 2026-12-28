@@ -36,8 +36,8 @@ foreach ($asset in $assets) {
 foreach ($file in $skill) {
     Require-PackageInput (Join-Path $skillDir $file) 'The AI skill must be present in .agents/skills/chasm-bugbounty.'
 }
-foreach ($file in @('install.ps1', 'uninstall.ps1', 'README.md')) {
-    Require-PackageInput (Join-Path $root $file) 'The package includes the installer, uninstaller and README from this checkout.'
+foreach ($file in @('install.ps1', 'uninstall.ps1', 'README.md', 'LICENSE', 'native-debugger\LICENSE')) {
+    Require-PackageInput (Join-Path $root $file) 'The package includes the installer, uninstaller, README and licenses from this checkout.'
 }
 
 # The programs link the Visual C++ runtime dynamically and a fresh Windows does
@@ -102,7 +102,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $packageDir 'skills\chasm-b
 foreach ($file in $skill) {
     Copy-Item -LiteralPath (Join-Path $skillDir $file) -Destination (Join-Path $packageDir "skills\chasm-bugbounty\$file")
 }
-foreach ($file in @('install.ps1', 'uninstall.ps1', 'README.md')) {
+foreach ($file in @('install.ps1', 'uninstall.ps1', 'README.md', 'LICENSE', 'native-debugger\LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination (Join-Path $packageDir $file)
 }
 

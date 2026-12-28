@@ -42,8 +42,8 @@ done
 for file in "${skill[@]}"; do
     require_input "$skill_dir/$file" 'The AI skill must be present in .agents/skills/chasm-bugbounty.'
 done
-for file in install.sh uninstall.sh README.md; do
-    require_input "$root/$file" 'The package includes the installer, uninstaller and README from this checkout.'
+for file in install.sh uninstall.sh README.md LICENSE native-debugger/LICENSE; do
+    require_input "$root/$file" 'The package includes the installer, uninstaller, README and licenses from this checkout.'
 done
 
 if [[ -z $version ]]; then
@@ -90,9 +90,10 @@ mkdir -p "$package_dir/share/chasm/skills/chasm-bugbounty/references"
 for file in "${skill[@]}"; do
     cp "$skill_dir/$file" "$package_dir/share/chasm/skills/chasm-bugbounty/$file"
 done
-for file in install.sh uninstall.sh README.md; do
+for file in install.sh uninstall.sh README.md LICENSE; do
     cp "$root/$file" "$package_dir/$file"
 done
+cp "$root/native-debugger/LICENSE" "$package_dir/share/chasm/native-debugger/LICENSE"
 chmod 755 "$package_dir/install.sh" "$package_dir/uninstall.sh"
 printf '%s\n' chasm-install-package-v1 "platform=$platform" "revision=$version" > "$package_dir/chasm-package.txt"
 

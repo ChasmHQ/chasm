@@ -102,5 +102,13 @@ There is also a terminal debugger: `chasm cli run tests/Token.t.sol`.
 - [Development](docs/DEVELOPMENT.md): build, test, package and release
 - [CHANGELOG.md](CHANGELOG.md): what changed
 
+## License
+
+Chasm is released under the [MIT License](LICENSE). Its debugger engine in `debugger/` and `native-debugger/` is MIT too, with its own copyright notice.
+
+The interface uses [Slint](https://slint.dev) under the Slint Royalty-free License. Other dependencies keep their own licenses.
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
+
 ---
 Built for the Ethereum development and security community.
