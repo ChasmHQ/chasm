@@ -59,6 +59,7 @@ jobs:
           mkdir upload
           cp "dist/chasm-$VERSION-${{ matrix.platform }}.${{ matrix.archive }}" "upload/chasm-${{ matrix.platform }}.${{ matrix.archive }}"
           cp "dist/chasm-$VERSION-${{ matrix.platform }}.${{ matrix.archive }}.sha256" "upload/chasm-${{ matrix.platform }}.${{ matrix.archive }}.sha256"
+      # Foundry is not installed here, so the installer asks; answer yes.
       - name: Install the package and run it
         run: |
           cd "dist/chasm-$VERSION-${{ matrix.platform }}"
@@ -66,10 +67,10 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             export LOCALAPPDATA="$(cygpath -w "$RUNNER_TEMP")\\installed"
             mkdir -p "$RUNNER_TEMP/installed"
-            powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -NoPath
+            echo y | powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -NoPath
             app="$RUNNER_TEMP/installed/Chasm/chasm.exe"
           else
-            bash install.sh --prefix "$RUNNER_TEMP/installed"
+            echo y | bash install.sh --prefix "$RUNNER_TEMP/installed"
             app="$RUNNER_TEMP/installed/bin/chasm"
           fi
           "$app" cli --help | grep "usage: chasm"

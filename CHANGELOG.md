@@ -12,7 +12,7 @@ build are gone. Technical detail for each area is in the
 ### Installation
 - One package per system holds the app, the debugger and the installer. No Python is needed, and on Windows no separate C++ runtime.
 - The install scripts download the latest release package and check its SHA-256 before installing. They used to fetch a single old executable.
-- The installer names missing Foundry or Git tools. `uninstall.sh` finds the installation by itself.
+- The installer names missing Foundry or Git tools, and stops with a message when nobody answers whether to continue. On Windows it used to continue. `uninstall.sh` finds the installation by itself.
 - On macOS and Linux, data and compilers are kept in each system's usual folders.
 
 ### Contracts

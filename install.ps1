@@ -166,8 +166,9 @@ function Test-Prerequisites {
     if ($missing.Count -gt 0) {
         if ($DryRun) {
             Write-Host ("Dry run: a real install would ask to continue without: {0}" -f ($missing -join ', '))
-        } elseif ((Read-Host ("Missing prerequisites: {0}. Continue installation anyway? (y/N)" -f ($missing -join ', '))) -notmatch '^[Yy]$') {
-            throw 'Installation cancelled.'
+        # Without a console Read-Host returns nothing, which must not count as yes.
+        } elseif ([string](Read-Host ("Missing prerequisites: {0}. Continue installation anyway? (y/N)" -f ($missing -join ', '))) -notmatch '^[Yy]$') {
+            throw 'Installation cancelled. Install what is missing, or answer y to continue without it.'
         }
     }
 }

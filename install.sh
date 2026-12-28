@@ -167,8 +167,8 @@ check_prerequisites() {
         if $dry_run; then
             printf 'Dry run: a real install would ask to continue without: %s\n' "$missing"
         else
-            read -r -p "Missing prerequisites: $missing. Continue installation anyway? (y/N) " answer || exit 1
-            [[ $answer == [yY] ]] || exit 1
+            read -r -p "Missing prerequisites: $missing. Continue installation anyway? (y/N) " answer || true
+            [[ ${answer:-} == [yY] ]] || die 'Installation cancelled. Install what is missing, or answer y to continue without it.'
         fi
     fi
 }

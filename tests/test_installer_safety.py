@@ -130,7 +130,7 @@ class PackageRoundTripTests(unittest.TestCase):
                 shutil.copy(ROOT / (name + (".ps1" if windows else ".sh")), package)
             env = dict(os.environ, HOME=str(home), LOCALAPPDATA=str(home), PATH=str(tools) + os.pathsep + os.environ["PATH"])
 
-            def run(name, *options):
+            def run(name, *options, env=env):
                 if windows:
                     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
                     command = [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(package / f"{name}.ps1"), *options]
@@ -139,6 +139,12 @@ class PackageRoundTripTests(unittest.TestCase):
                 result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT, check=False)
                 return result.returncode, result.stdout.decode(errors="replace")
 
+            # Foundry is missing and nobody can answer the question: stop, and say so.
+            bare = dict(env, PATH=str(Path(os.environ["SystemRoot"]) / "System32") if windows else "/usr/bin:/bin")
+            code, output = run("install", *(["-NoPath"] if windows else []), env=bare)
+            self.assertNotEqual(code, 0, "installed without an answer")
+            self.assertIn("Installation cancelled", output)
+            self.assertEqual([path for path in home.rglob("*") if path.is_file()], [], output)
             code, output = run("install", *(["-NoPath"] if windows else []))
             self.assertEqual(code, 0, output)
             installed = home / "Chasm" / ("" if windows else "share/chasm")
@@ -195,7 +201,8 @@ class InstallerSafetyTests(unittest.TestCase):
                 uninstall = ["bash", str(ROOT / "uninstall.sh"), "--worker-only", "--prefix", str(link)]
                 expected = b"symbolic link"
             for command in (install, uninstall):
-                result = subprocess.run(command, env=env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, check=False)
+                # The installer may first ask about missing tools.
+                result = subprocess.run(command, env=env, cwd=ROOT, input=b"y\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected, result.stdout + result.stderr)
                 self.assertEqual(sentinel.read_text(encoding="ascii"), "keep")
