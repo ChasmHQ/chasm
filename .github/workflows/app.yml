@@ -24,6 +24,8 @@ env:
   SLINT_EMIT_DEBUG_INFO: "1"
   RUST_MIN_STACK: "67108864"
 
+# Rust and Foundry are pinned: new releases broke these checks without a change
+# here. Raise the versions in all workflows in a commit of their own.
 jobs:
   test:
     strategy:
@@ -37,8 +39,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
       - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.11.0
       - uses: astral-sh/setup-uv@v10.2.0
         with:
           python-version: "3.12"
@@ -54,7 +58,7 @@ jobs:
       # Some gateway tests still compare against the legacy Python worker.
       - run: uv sync --project debugger --locked
       - name: Test the native debugger
-        run: cargo test --locked --manifest-path native-debugger/Cargo.toml -p chasm-revm-debugger
+        run: cargo test --locked --manifest-path native-debugger/Cargo.toml --workspace --exclude chasm-revm-python
       # Tests that compile offline skip themselves without these versions.
       - name: Install the solc versions the tests use
         run: |

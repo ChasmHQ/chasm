@@ -3,13 +3,20 @@ name: Build release packages
 # A version tag builds every package and attaches them to a draft release.
 # install.sh and install.ps1 download from the latest published release, so
 # nothing reaches users until a maintainer publishes the draft.
+# A change to the packaging builds and installs the packages too, without a release.
 on:
   push:
     tags: ['v*']
+    branches: [main, native-ui]
+    paths: ['package.*', 'install.*', 'uninstall.*', 'LICENSE', '.github/workflows/release.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   package:
@@ -31,7 +38,7 @@ jobs:
       VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
       - name: Install Linux build libraries
         if: runner.os == 'Linux'
         run: |
@@ -52,6 +59,20 @@ jobs:
           mkdir upload
           cp "dist/chasm-$VERSION-${{ matrix.platform }}.${{ matrix.archive }}" "upload/chasm-${{ matrix.platform }}.${{ matrix.archive }}"
           cp "dist/chasm-$VERSION-${{ matrix.platform }}.${{ matrix.archive }}.sha256" "upload/chasm-${{ matrix.platform }}.${{ matrix.archive }}.sha256"
+      - name: Install the package and run it
+        run: |
+          cd "dist/chasm-$VERSION-${{ matrix.platform }}"
+          test -f LICENSE
+          if [ "$RUNNER_OS" = Windows ]; then
+            export LOCALAPPDATA="$(cygpath -w "$RUNNER_TEMP")\\installed"
+            mkdir -p "$RUNNER_TEMP/installed"
+            powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -NoPath
+            app="$RUNNER_TEMP/installed/Chasm/chasm.exe"
+          else
+            bash install.sh --prefix "$RUNNER_TEMP/installed"
+            app="$RUNNER_TEMP/installed/bin/chasm"
+          fi
+          "$app" cli --help | grep "usage: chasm"
       - uses: actions/upload-artifact@v7
         with:
           name: chasm-${{ matrix.platform }}

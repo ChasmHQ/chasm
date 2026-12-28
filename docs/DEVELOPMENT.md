@@ -174,6 +174,14 @@ the installer. Keep a currently used staging target and its generated test fixtu
 you have finished verification. Native UI Automation and Narrator require a dedicated
 interactive test session; a staging build does not verify either.
 
+## Checks on GitHub
+
+- **Test the desktop app** runs the unit tests on Windows, macOS and Linux, and the UI flows on Windows. Changes to documents alone do not start it.
+- **Verify offline debugger** checks the Python debugger when `debugger/` changes.
+- **Build release packages** runs for a version tag, and also when a packaging script changes. It builds, installs and starts each package.
+
+Rust and Foundry are pinned in the workflows, so a new release of either cannot break a check by itself. Raise the versions in a commit of their own.
+
 ## Release
 
 1. Update [RELEASE_NOTES.md](RELEASE_NOTES.md), which becomes the text of the release, and
