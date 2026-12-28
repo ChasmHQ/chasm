@@ -1011,8 +1011,9 @@ pub fn migrate_legacy_notes(
     Ok(migrated)
 }
 
+/// What a field takes.
 #[derive(Clone, Copy)]
-enum Expected {
+pub enum Expected {
     Address,
     Calldata,
     Quantity,
@@ -1169,9 +1170,8 @@ impl MacroDefinition {
         }
     }
 
-    pub fn validate(&self) -> Result<PreflightSummary, Vec<ValidationError>> {
-        self.validate_storage()?;
-        let mut validator = Validator {
+    fn validator(&self) -> Validator<'_> {
+        Validator {
             definition: self,
             previous: HashMap::new(),
             active_snapshots: HashSet::new(),
@@ -1201,7 +1201,35 @@ impl MacroDefinition {
                 },
                 local_only: true,
             },
-        };
+        }
+    }
+
+    /// Outputs of earlier steps that validation accepts in a field of the step
+    /// at `index`, as (step, output), nearest step first.
+    pub fn usable_outputs(&self, index: usize, expected: Expected) -> Vec<(&str, &'static str)> {
+        let mut validator = self.validator();
+        let earlier = &self.steps[..index.min(self.steps.len())];
+        for (at, step) in earlier.iter().enumerate().filter(|(_, step)| step.enabled) {
+            validator.step(at, step);
+            validator.previous.insert(step.id.as_str(), &step.kind);
+        }
+        let mut usable = Vec::new();
+        for step in earlier.iter().rev() {
+            let snapshot = matches!(step.kind, StepKind::Snapshot { .. }).then_some("snapshotId");
+            for output in output_fields(&step.kind).iter().copied().chain(snapshot) {
+                validator.errors.clear();
+                let reference = format!("${{step.{}.{output}}}", step.id.as_str());
+                if validator.reference(&reference, "", expected).is_some() && validator.errors.is_empty() {
+                    usable.push((step.id.as_str(), output));
+                }
+            }
+        }
+        usable
+    }
+
+    pub fn validate(&self) -> Result<PreflightSummary, Vec<ValidationError>> {
+        self.validate_storage()?;
+        let mut validator = self.validator();
         if !self.legacy_notes.is_empty() {
             push(
                 &mut validator.errors,

@@ -1351,7 +1351,7 @@ fn show_sidebar(state: &mut DesktopState, shown: bool) {
 
 /// View > Show sidebar. A sidebar in its own window comes back to its place.
 pub fn toggle_sidebar(state: &mut DesktopState) {
-    if !state.workspace_ready || !sidebar_available(state) {
+    if !state.workspace_ready {
         return;
     }
     let shown = sidebar_shown(state);
@@ -1360,11 +1360,6 @@ pub fn toggle_sidebar(state: &mut DesktopState) {
         let _ = state.layout.close_float(&sidebar);
     }
     show_sidebar(state, !shown);
-}
-
-/// The macro builder has its own library list, so it takes the full width.
-pub fn sidebar_available(state: &DesktopState) -> bool {
-    !(state.activity == 3 && state.current_doc_kind() == 6)
 }
 
 pub fn sidebar_shown(state: &DesktopState) -> bool {
@@ -1383,7 +1378,6 @@ fn menu_rows(state: &DesktopState) -> Vec<PanelMenuRow> {
         .into_iter()
         .map(|kind| {
             let reason = match kind {
-                PaneKind::Navigation if !sidebar_available(state) => "not on this page",
                 PaneKind::Document | PaneKind::CallResult | PaneKind::Storage if state.activity == 4 => "not in the debugger",
                 PaneKind::CallResult if contract.is_none_or(|doc| doc.contract_view.target.is_none()) => "open a deployed contract",
                 PaneKind::Storage if contract.is_none() => "open a contract",
@@ -1510,7 +1504,7 @@ fn displayed(state: &DesktopState, id: &PaneId) -> bool {
         return false;
     }
     if id.kind == PaneKind::Navigation {
-        return !state.sidebar_collapsed && sidebar_available(state);
+        return !state.sidebar_collapsed;
     }
     // Investigation lives in the Explorer tab once a project is open.
     if id.kind == PaneKind::Investigation && state.workspace_ready {

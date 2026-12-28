@@ -125,6 +125,8 @@ struct Library {
     status: String,
     /// `status` describes the latest run rather than the draft.
     run_status: bool,
+    /// The validated macro was first made on another network.
+    network_note: String,
 }
 
 impl Default for Library {
@@ -142,6 +144,7 @@ impl Default for Library {
             error: String::new(),
             status: String::new(),
             run_status: false,
+            network_note: String::new(),
         }
     }
 }
@@ -164,6 +167,7 @@ impl Library {
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.validation = None;
+        self.network_note.clear();
     }
 
     fn set_error(&mut self, text: &str) {
@@ -196,7 +200,7 @@ impl Library {
         self.selected = Some(id);
         self.selected_run = None;
         self.invalidate();
-        self.set_status("Selection changed. Validate the current JSON before running.");
+        self.set_status("");
     }
 
     fn edit(&mut self, text: String) {
@@ -209,7 +213,7 @@ impl Library {
             return;
         }
         self.records[index].draft = text;
-        self.set_status("Draft changed. Validate to save it to the library.");
+        self.set_status("Draft changed.");
     }
 
     fn validation_current(&self) -> Option<&ValidationSnapshot> {
@@ -546,6 +550,8 @@ struct Registry {
 
 thread_local! {
     static REGISTRIES: RefCell<Vec<Registry>> = const { RefCell::new(Vec::new()) };
+    /// Writes edits once typing pauses, for the controller it was set for.
+    static SAVE: RefCell<Option<(slint::Timer, Arc<Controller>)>> = const { RefCell::new(None) };
     /// Macro id and step index whose form fields are on screen.
     static FORM_STEP: RefCell<(String, i32)> = const { RefCell::new((String::new(), -1)) };
 }
@@ -593,7 +599,7 @@ fn refresh_all(controller: &Arc<Controller>) {
             .map(|host| host.weak.clone())
             .collect::<Vec<_>>()
     });
-    let (workspace_current, node_available, block) = {
+    let (workspace_current, node_available, block, contracts) = {
         let state = controller.state.lock().unwrap();
         (
             state.workspace_ready
@@ -601,6 +607,7 @@ fn refresh_all(controller: &Arc<Controller>) {
                 && state.workspace_epoch == controller.workspace_epoch,
             controller.node_available(&state),
             state.block_number,
+            known_contracts(&state),
         )
     };
     let backend = controller.executor.lock().unwrap().is_some();
@@ -616,6 +623,7 @@ fn refresh_all(controller: &Arc<Controller>) {
                 node_available,
                 backend,
                 platform,
+                &contracts,
             );
         }
     }
@@ -689,6 +697,15 @@ pub fn detach_host(ui: &MainWindow) {
 
 /// Cancel in-flight work and release this session's controller during shutdown.
 pub fn shutdown(state: &State) {
+    if let Some(controller) = controller_for(state) {
+        save_edits(&controller);
+        SAVE.with(|save| {
+            let mut save = save.borrow_mut();
+            if save.as_ref().is_some_and(|(_, held)| Arc::ptr_eq(held, &controller)) {
+                *save = None;
+            }
+        });
+    }
     REGISTRIES.with(|registries| {
         registries.borrow_mut().retain(|registry| {
             if !Arc::ptr_eq(&registry.controller.state, state) {
@@ -779,8 +796,29 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
             controller.node_available(state),
             backend,
             platform,
+            &known_contracts(state),
         );
     }
+}
+
+fn known_contracts(state: &DesktopState) -> super::macro_form::Contracts {
+    use ethers::abi::FunctionExt;
+    let labels = super::address_book::labels(state);
+    state
+        .deployments
+        .iter()
+        .map(|deployment| {
+            let address = deployment.address.to_ascii_lowercase();
+            // Two contracts with one name: which ABI is meant is not known.
+            let mut named = state.contracts.iter().filter(|contract| contract.name == deployment.name);
+            let functions = match (named.next(), named.next()) {
+                (Some(contract), None) => contract.abi.functions().map(|function| (format!("0x{}", ethers::utils::hex::encode(function.selector())), function.abi_signature())).collect(),
+                _ => Default::default(),
+            };
+            let label = labels.get(&address).cloned().unwrap_or_else(|| deployment.name.clone());
+            (address, super::macro_form::KnownContract { label, functions })
+        })
+        .collect()
 }
 
 fn commit_records(controller: &Controller, library: &mut Library, records: Vec<Record>) -> bool {
@@ -798,6 +836,66 @@ fn commit_records(controller: &Controller, library: &mut Library, records: Vec<R
             false
         }
     }
+}
+
+/// Keep edits without a separate save: they are written once typing pauses.
+fn save_soon(controller: &Arc<Controller>) {
+    let other = SAVE.with(|save| save.borrow().as_ref().map(|(_, held)| held.clone()).filter(|held| !Arc::ptr_eq(held, controller)));
+    if let Some(other) = other {
+        save_edits(&other);
+    }
+    let timer = slint::Timer::default();
+    let held = controller.clone();
+    timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(600), move || {
+        if save_edits(&held) {
+            refresh_all(&held);
+        }
+    });
+    SAVE.with(|save| save.replace(Some((timer, controller.clone()))));
+}
+
+/// Write every draft that is a complete definition; true when there is
+/// something to tell. A draft that is not stays in the editor.
+fn save_edits(controller: &Arc<Controller>) -> bool {
+    let mut library = controller.library.lock().unwrap();
+    if !library.writable {
+        return false;
+    }
+    let mut changed = false;
+    let mut records = library.records.clone();
+    for record in &mut records {
+        let Ok(definition) = macro_model::decode_macro(record.draft.as_bytes()) else { continue };
+        if definition.id == record.definition.id && definition != record.definition {
+            record.definition = definition;
+            changed = true;
+        }
+    }
+    if changed {
+        if commit_records(controller, &mut library, records) && !library.run_status {
+            library.set_status("Saved.");
+        }
+        return true;
+    }
+    let unsaved = library.validation_current().is_none()
+        && library.selected_record().is_some_and(|record| macro_model::decode_macro(record.draft.as_bytes()).is_err());
+    if unsaved && !library.failed {
+        library.set_status("Not saved yet: this macro is not complete.");
+    }
+    unsaved
+}
+
+/// The UI's Run: check the draft first. When something is wrong, return the
+/// step to open (or none) and run nothing.
+fn check_and_run(controller: &Arc<Controller>, dry_run: bool) -> Result<(), Option<usize>> {
+    validate(controller);
+    {
+        let library = controller.library.lock().unwrap();
+        if let Some(errors) = library.validation_current().and_then(|validation| validation.result.as_ref().err()) {
+            return Err(errors.iter().find_map(|error| super::macro_form::problem_place(&error.path)).map(|(step, _)| step));
+        }
+    }
+    start_run(controller, dry_run);
+    Ok(())
 }
 
 fn begin_new(controller: &Arc<Controller>) -> bool {
@@ -844,7 +942,7 @@ fn begin_new(controller: &Arc<Controller>) -> bool {
     }
     library.selected = Some(id);
     library.selected_run = None;
-    library.set_status("Created a local macro. Add steps and validate its JSON.");
+    library.set_status("Created a macro. Add its first step.");
     true
 }
 
@@ -987,7 +1085,7 @@ fn validate(controller: &Arc<Controller>) {
             let mut definition = definition;
             let network_warning = match (&definition.network, &current_key) {
                 (Some(tagged), Some(current)) if tagged != current => {
-                    Some(format!(" Note: this macro was first validated on {tagged}; the current network is {current}. Steps that read or write it may behave differently. Set \"network\": null in the JSON to re-tag it."))
+                    Some(format!("This macro was first validated on {tagged}; the current network is {current}. Steps that read or write it may behave differently. Set \"network\": null in the JSON to re-tag it."))
                 }
                 _ => None,
             };
@@ -1017,10 +1115,10 @@ fn validate(controller: &Arc<Controller>) {
     };
     if library.install_validation(snapshot) {
         if success {
-            let note = network_warning.unwrap_or_default();
-            library.set_status(&format!("Definition saved and validated. Review preflight before running.{note}"));
+            library.network_note = network_warning.unwrap_or_default();
+            library.set_status("Checked and saved. Ready to run.");
         } else if !library.failed {
-            library.set_status("Validation found issues. Review the details below.");
+            library.set_status("Validation found issues.");
         }
     }
 }
@@ -1254,6 +1352,7 @@ fn wire_callbacks(ui: &MainWindow, key: usize, generation: u64, controller: Arc<
             }
             library.edit(text.to_string());
         }
+        save_soon(&held);
         refresh_all(&held);
     });
     let held = controller.clone();
@@ -1307,6 +1406,22 @@ fn wire_callbacks(ui: &MainWindow, key: usize, generation: u64, controller: Arc<
         if host_current(&held, key, generation) {
             start_run(&held, false);
         }
+    });
+    let held = controller.clone();
+    let weak = ui.as_weak();
+    ui.global::<MacroLogic>().on_check_and_run(move |dry_run| {
+        if !host_current(&held, key, generation) || !held.available() {
+            return;
+        }
+        if let (Err(step), Some(ui)) = (check_and_run(&held, dry_run), weak.upgrade()) {
+            let data = ui.global::<MacroData>();
+            let readable = held.library.lock().unwrap().selected_record().is_some_and(|record| macro_model::decode_macro(record.draft.as_bytes()).is_ok());
+            data.set_json_mode(step.is_none() && !readable);
+            if let Some(step) = step {
+                data.set_selected_step(step as i32);
+            }
+        }
+        refresh_all(&held);
     });
     let held = controller.clone();
     ui.global::<MacroLogic>().on_cancel(move || {
@@ -1473,7 +1588,7 @@ fn start_run(controller: &Arc<Controller>, dry_run: bool) {
             return;
         }
         let Some(snapshot) = library.validation_current().cloned() else {
-            library.set_error("Validate the exact selected draft before running.");
+            library.set_error("Validate the selected draft before running.");
             drop(library);
             refresh_all(controller);
             return;
@@ -1781,6 +1896,67 @@ fn step_status(status: StepStatus) -> &'static str {
     }
 }
 
+/// The word beside a step after a run, and its tone: 1 good, 2 bad, 0 neither.
+/// A revert nobody checked is neither.
+fn step_mark(status: StepStatus) -> (&'static str, i32) {
+    match status {
+        StepStatus::Pending => ("", 0),
+        StepStatus::Running => ("Running", 0),
+        StepStatus::Succeeded => ("Done", 1),
+        StepStatus::RevertAcknowledgedUnverified => ("Not verified", 0),
+        StepStatus::Failed | StepStatus::RollbackFailed => ("Failed", 2),
+        StepStatus::Unknown => ("Unknown", 2),
+        StepStatus::Cancelled => ("Cancelled", 0),
+        StepStatus::Skipped => ("Skipped", 0),
+    }
+}
+
+/// What happened in a step, in one or two sentences.
+fn step_outcome(step: &macro_runner::StepReport) -> String {
+    use macro_runner::{FailureCode, SkipReason, StepKind as Kind};
+    let sent = step.output.submission.is_some();
+    match step.status {
+        StepStatus::Pending => "Not started.".into(),
+        StepStatus::Running => "Running…".into(),
+        StepStatus::Succeeded => match step.kind {
+            Kind::Deploy => "The contract was deployed.".into(),
+            Kind::RawSend => "The transaction was confirmed.".into(),
+            Kind::AbiCall if sent => "The transaction was confirmed.".into(),
+            Kind::AbiCall | Kind::RawCall => "The contract returned a value.".into(),
+            Kind::Storage => "The slot was read.".into(),
+            Kind::Snapshot => "The snapshot was taken.".into(),
+            Kind::Revert => format!("The chain went back to the snapshot. Checked {} storage slot(s).", step.output.verified_probes.unwrap_or(0)),
+            Kind::Assert => "The check passed.".into(),
+            Kind::Delay => "The wait is over.".into(),
+            Kind::GasSweep | Kind::ProbeGasSweep => match step.output.selected_gas {
+                Some(gas) => format!("Found a gas limit that works: {gas}."),
+                None => "The gas sweep finished.".into(),
+            },
+        },
+        StepStatus::RevertAcknowledgedUnverified => "The node says it went back to the snapshot. Not verified: the snapshot has no storage slot to check.".into(),
+        StepStatus::Failed => match step.failure {
+            Some(FailureCode::AssertionFailed) => "The check did not pass, so the macro stopped here.".into(),
+            Some(FailureCode::Reverted) if sent => "The transaction was mined, but the contract reverted it.".into(),
+            Some(FailureCode::Reverted) => "The contract reverted.".into(),
+            Some(FailureCode::NoMatch) => "No gas limit in the range matched.".into(),
+            Some(FailureCode::Transport | FailureCode::Unavailable) => "The local node did not answer.".into(),
+            Some(FailureCode::Rpc) => "The local node refused the request.".into(),
+            Some(FailureCode::Unauthorized) => "The chosen sender cannot be used now.".into(),
+            Some(FailureCode::StaleContext | FailureCode::SourceChanged) => "The chain or the project changed while the macro ran.".into(),
+            Some(FailureCode::RevertRejected) => "The node refused to go back to the snapshot.".into(),
+            _ => "The step failed. The details name the reason.".into(),
+        },
+        StepStatus::Unknown => "The result is unknown. The step may still have changed the chain; check it before running again.".into(),
+        StepStatus::Cancelled => "Cancelled.".into(),
+        StepStatus::Skipped => match step.skipped {
+            Some(SkipReason::DryRunMutation) => "Skipped: this step changes the chain, and nothing was sent.".into(),
+            Some(SkipReason::DryRunDependency) => "Skipped: it needs the result of a step that was not sent.".into(),
+            _ => "Not reached: the macro stopped before this step.".into(),
+        },
+        StepStatus::RollbackFailed => "Going back to the snapshot failed or could not be confirmed. Check the chain before running again.".into(),
+    }
+}
+
 fn run_status(status: macro_runner::RunStatus) -> &'static str {
     match status {
         macro_runner::RunStatus::Completed => "Completed",
@@ -1853,6 +2029,7 @@ fn project(
     node_available: bool,
     backend: bool,
     platform: bool,
+    contracts: &super::macro_form::Contracts,
 ) {
     let data = ui.global::<MacroData>();
     let selected = library.selected_index();
@@ -1872,7 +2049,7 @@ fn project(
                 && definition.steps.iter().any(|step| step.enabled)
         });
 
-    data.set_macros(super::model(
+    let macros = super::model(
         library
             .records
             .iter()
@@ -1882,7 +2059,8 @@ fn project(
                 detail: format!("{} step(s)", record.definition.steps.len()).into(),
             })
             .collect(),
-    ));
+    );
+    data.set_macros(super::keep_rows(data.get_macros(), macros, |old, new| old.id == new.id));
     data.set_selected(selected.map(|index| index as i32).unwrap_or(-1));
     data.set_selected_id(
         record
@@ -2122,6 +2300,76 @@ fn project(
             .unwrap_or_default()
             .into(),
     );
+    let place = |path: &str| {
+        super::macro_form::problem_place(path).map(|(step, key)| {
+            let label = super::macro_form::fields(draft, step).into_iter().find(|field| field.key == key).map(|field| field.label);
+            (step, key, label)
+        })
+    };
+    let errors = validation.and_then(|value| value.result.as_ref().err()).map(Vec::as_slice).unwrap_or_default();
+    data.set_problem(
+        errors
+            .first()
+            .map(|error| {
+                let place = match place(&error.path) {
+                    Some((step, _, Some(label))) => format!("Step {}, {label}: ", step + 1),
+                    Some((step, _, None)) => format!("Step {}: ", step + 1),
+                    None => String::new(),
+                };
+                let more = if errors.len() > 1 { format!(" {} more to fix after it.", errors.len() - 1) } else { String::new() };
+                format!("Nothing was run. {place}{}{more}", error.message)
+            })
+            .unwrap_or_default()
+            .into(),
+    );
+    let here = errors.iter().find_map(|error| place(&error.path).filter(|(step, ..)| Some(*step) == index).map(|(_, key, label)| (key, label.is_some(), &error.message)));
+    data.set_problem_field(here.as_ref().filter(|(_, shown, _)| *shown).map(|(key, ..)| key.as_str()).unwrap_or("").into());
+    data.set_form_error(here.map(|(_, _, message)| message.as_str()).unwrap_or("").into());
+    data.set_network_note(library.network_note.clone().into());
+    data.set_can_start(workspace_current && node_available && backend && !busy && !draft_steps.is_empty());
+    data.set_start_note(if draft_steps.is_empty() || busy || !workspace_current {
+        ""
+    } else if !node_available {
+        "To run it, start this project's local node."
+    } else if !backend {
+        "Macros cannot run in this window."
+    } else {
+        ""
+    }.into());
+    let mut suggestions = index.map(|index| super::macro_form::suggestions(draft, index)).unwrap_or_default();
+    data.set_more_suggestions(suggestions.len().saturating_sub(super::macro_form::MAX_SUGGESTIONS) as i32);
+    suggestions.truncate(super::macro_form::MAX_SUGGESTIONS);
+    let suggestions = super::model(suggestions.into_iter().map(|(label, value)| super::MacroChoice { label: label.into(), detail: value.into() }).collect());
+    data.set_suggestions(super::keep_rows(data.get_suggestions(), suggestions, |old, new| old.detail == new.detail));
+    let report = |id: &str| {
+        let run = current_result?;
+        let position = run.step_ids.iter().position(|step| step.as_str() == id)?;
+        run.report.steps.get(position)
+    };
+    let lines = draft_steps
+        .iter()
+        .map(|step| {
+            let id = step["id"].as_str().unwrap_or_default();
+            let enabled = step["enabled"].as_bool().unwrap_or(true);
+            let (status, tone) = match report(id) {
+                _ if !enabled => ("Off", 0),
+                Some(step) => step_mark(step.status),
+                None => ("", 0),
+            };
+            super::MacroStepLine {
+                id: id.into(),
+                title: super::macro_form::title(step).into(),
+                detail: super::macro_form::describe(step, contracts).into(),
+                enabled,
+                status: status.into(),
+                tone,
+            }
+        })
+        .collect();
+    data.set_step_lines(super::keep_rows(data.get_step_lines(), super::model(lines), |old, new| old.id == new.id));
+    let outcome = index.and_then(|index| report(draft_steps.get(index)?["id"].as_str()?)).map(|step| (step_outcome(step), step_mark(step.status).1));
+    data.set_step_tone(outcome.as_ref().map(|(_, tone)| *tone).unwrap_or(0));
+    data.set_step_outcome(outcome.map(|(text, _)| text).unwrap_or_default().into());
     let selected_id = library.selected.as_ref();
     let runs: Vec<_> = library
         .runs
@@ -2198,7 +2446,7 @@ fn project(
 
 #[cfg(test)]
 #[path = "native_macro_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// Apply a form edit to the selected draft. The edit returns the new draft
 /// and an index (the new or moved step); errors show in the form.
@@ -2214,7 +2462,9 @@ fn form_edit(controller: &Arc<Controller>, edit: impl FnOnce(&str) -> Result<(St
     match edit(&draft) {
         Ok((next, index)) => {
             library.edit(next);
-            library.set_status("Step changed. Validate before running.");
+            library.set_status("Step changed.");
+            drop(library);
+            save_soon(controller);
             Some(index)
         }
         Err(error) => {

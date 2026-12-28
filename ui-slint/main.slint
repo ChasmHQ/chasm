@@ -9,8 +9,8 @@ export { AutomationData, AutomationLogic, AutomationClient } from "automation.sl
 import { InvestigationData, InvestigationLogic, InvestigationPanel } from "investigation.slint";
 export { InvestigationData, InvestigationLogic, InvestigationRow } from "investigation.slint";
 import { Confirmation } from "confirmation.slint";
-import { MacroWorkspace } from "macro.slint";
-export { MacroData, MacroLogic, MacroRow, MacroStep, MacroResult, MacroFormField, MacroChoice } from "macro.slint";
+import { MacroData, MacroLogic, MacroWorkspace } from "macro.slint";
+export { MacroData, MacroLogic, MacroRow, MacroStep, MacroStepLine, MacroResult, MacroFormField, MacroChoice } from "macro.slint";
 import { FoundryWorkspace } from "foundry.slint";
 export { FoundryData, FoundryLogic, FoundryArtifactRow } from "foundry.slint";
 import { DebugData, DebugLogic, DebugLaunchForm, DebugToolbar, DebugCodePane, DebugInspectorPane, DebugInspectionPane, DebugSessionPane } from "debugger.slint";
@@ -78,8 +78,6 @@ export global AppData {
     in property <int> activity: 0;
     in property <float> sidebar-width: 250;
     in property <bool> sidebar-shown: true;
-    // The macro builder has no sidebar.
-    in property <bool> sidebar-available: true;
     in property <string> call-status;
     in property <string> storage-status;
     in property <string> explorer-status;
@@ -586,8 +584,18 @@ component NavigationView inherits Rectangle {
                 SideRow { icon: @image-url("icons/converter.svg"); label: "Selector"; clicked => { Logic.set-converter-tool(3); } }
             }
             if AppData.activity == 3: VerticalLayout {
-                SideHeader { title: "Macros"; }
-                SideRow { icon: @image-url("icons/plus.svg"); label: "New macro"; clicked => { Logic.new-macro(); } }
+                SideHeader { title: "Macros"; trailing: MacroData.macros.length > 0 ? "\{MacroData.macros.length}" : ""; }
+                if MacroData.macros.length == 0: SideNote { text: "No macros yet. A macro runs saved steps in order, for example deposit, read, then check."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+                for item[index] in MacroData.macros: SideRow {
+                    icon: @image-url("icons/macros.svg");
+                    label: item.name == "" ? "Unnamed macro" : item.name;
+                    trailing: item.detail;
+                    selected: index == MacroData.selected;
+                    enabled: !MacroData.run-busy;
+                    clicked => { MacroLogic.select(index); }
+                }
+                SideRow { icon: @image-url("icons/plus.svg"); label: "New macro"; checkable: false; enabled: !MacroData.run-busy; clicked => { Logic.new-macro(); } }
+                SideRow { icon: @image-url("icons/import.svg"); label: "Import JSON"; checkable: false; enabled: !MacroData.run-busy; clicked => { MacroLogic.import-macro(); } }
             }
             if AppData.activity == 4: VerticalLayout {
                 SideHeader { title: "Step debugger"; }
@@ -1436,7 +1444,7 @@ export component MainWindow inherits Window {
                             MenuRow { label: "Compiler and libraries…"; clicked => { Logic.open-toolchain(); Logic.close-menu(); } }
                         }
                         if AppData.menu-open == 3: VerticalLayout {
-                            MenuRow { label: "Show sidebar"; checked: AppData.sidebar-shown; shortcut: AppData.sidebar-available ? "Ctrl+\\" : "not on this page"; enabled: AppData.sidebar-available; clicked => { Logic.toggle-sidebar(); Logic.close-menu(); } }
+                            MenuRow { label: "Show sidebar"; checked: AppData.sidebar-shown; shortcut: "Ctrl+\\"; clicked => { Logic.toggle-sidebar(); Logic.close-menu(); } }
                             MenuCaption { text: "Zoom"; }
                             MenuRow { label: "100%"; checked: AppData.zoom-percent == 100; clicked => { Logic.select-zoom(0); } }
                             MenuRow { label: "110%"; checked: AppData.zoom-percent == 110; clicked => { Logic.select-zoom(1); } }

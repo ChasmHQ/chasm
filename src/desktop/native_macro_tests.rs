@@ -352,7 +352,7 @@ fn preflight_blocks_automatic_controls_before_either_run() {
     let validation = snapshot(&mut library);
     assert!(validation.result.is_ok());
     assert!(library.install_validation(validation));
-    project(&ui, &library, true, true, true, false);
+    project(&ui, &library, true, true, true, false, &Default::default());
     let data = ui.global::<MacroData>();
     assert!(data.get_preflight_status().as_str().contains("unsupported"));
     assert!(!data.get_can_run());
@@ -372,7 +372,7 @@ fn preflight_blocks_read_only_bundle_but_allows_normal_run() {
         let validation = snapshot(&mut library);
         assert!(validation.result.is_ok());
         assert!(library.install_validation(validation));
-        project(&ui, &library, true, true, true, false);
+        project(&ui, &library, true, true, true, false, &Default::default());
         let data = ui.global::<MacroData>();
         assert_eq!(data.get_can_run(), !bundle);
         assert_eq!(data.get_can_dry_run(), !bundle);
@@ -455,4 +455,135 @@ fn multiple_hosts_share_drafts_validation_and_legacy_new_action() {
     assert_eq!((names().len(), selected().as_str()), (0, ""));
     assert!(load_library(dir.path()).unwrap().is_empty());
     shutdown(&state);
+}
+
+fn raw(id: &str, kind: StepKind) -> macro_model::MacroStep {
+    macro_model::MacroStep { id: macro_model::StepId(id.into()), enabled: true, kind }
+}
+
+#[test]
+fn run_checks_first_and_opens_the_step_that_is_wrong() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let state = Arc::new(Mutex::new(DesktopState::new(dir.path().to_path_buf(), 1.0)));
+    let ui = MainWindow::new().unwrap();
+    wire(&ui, &state, runtime.handle().clone());
+    let (data, logic) = (ui.global::<MacroData>(), ui.global::<MacroLogic>());
+    logic.invoke_new_macro();
+    logic.invoke_add_step("snapshot".into());
+    logic.invoke_add_step("call".into());
+    logic.invoke_select_step(0);
+    logic.invoke_check_and_run(false);
+    assert_eq!(data.get_selected_step(), 1, "the wrong step is opened");
+    assert_eq!(data.get_problem_field(), "target");
+    assert!(!data.get_form_error().is_empty());
+    assert!(data.get_problem().starts_with("Nothing was run. Step 2, Contract address: "), "{}", data.get_problem());
+    assert!(!data.get_run_busy() && data.get_results().row_count() == 0);
+    // Another step does not show the message, and an edit removes it.
+    logic.invoke_select_step(0);
+    assert_eq!((data.get_form_error().as_str(), data.get_problem_field().as_str()), ("", ""));
+    logic.invoke_set_field(1, "target".into(), "0x5fbdb2315678afecb367f032d93f642f64180aa3".into());
+    assert_eq!(data.get_problem(), "");
+    // Text that is not a macro opens the JSON editor instead.
+    logic.invoke_edited("{".into());
+    logic.invoke_check_and_run(true);
+    assert!(data.get_json_mode());
+    shutdown(&state);
+}
+
+#[test]
+fn edits_are_saved_without_validating_and_incomplete_ones_are_kept_out() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let state = Arc::new(Mutex::new(DesktopState::new(dir.path().to_path_buf(), 1.0)));
+    let ui = MainWindow::new().unwrap();
+    wire(&ui, &state, runtime.handle().clone());
+    let controller = controller_for(&state).unwrap();
+    let logic = ui.global::<MacroLogic>();
+    logic.invoke_new_macro();
+    logic.invoke_add_step("snapshot".into());
+    assert!(load_library(dir.path()).unwrap()[0].steps.is_empty(), "written after a pause, not on every key");
+    assert!(save_edits(&controller));
+    assert_eq!(load_library(dir.path()).unwrap()[0].steps.len(), 1);
+    assert!(!save_edits(&controller), "nothing new to write");
+    logic.invoke_edited("{".into());
+    assert!(save_edits(&controller));
+    assert!(controller.library.lock().unwrap().status.starts_with("Not saved yet"));
+    assert_eq!(load_library(dir.path()).unwrap()[0].steps.len(), 1, "the last complete version stays");
+    let id = ui.global::<MacroData>().get_selected_id();
+    logic.invoke_edited(format!(r#"{{"schemaVersion":1,"id":"{id}","name":"Renamed","description":"","steps":[]}}"#).into());
+    // Closing right after an edit does not lose it.
+    shutdown(&state);
+    assert_eq!(load_library(dir.path()).unwrap()[0].name, "Renamed");
+}
+
+#[test]
+fn a_revert_nobody_checked_is_never_marked_good() {
+    let mut step = macro_runner::StepReport {
+        id: macro_runner::StepId(1),
+        kind: macro_runner::StepKind::Revert,
+        status: StepStatus::RevertAcknowledgedUnverified,
+        failure: None,
+        unknown: None,
+        skipped: None,
+        output: macro_runner::OutputSummary::default(),
+    };
+    assert_eq!(step_mark(step.status), ("Not verified", 0));
+    assert!(step_outcome(&step).contains("Not verified"));
+    step.kind = macro_runner::StepKind::RawSend;
+    step.status = StepStatus::Skipped;
+    step.skipped = Some(macro_runner::SkipReason::DryRunMutation);
+    assert!(step_outcome(&step).contains("nothing was sent"));
+    step.status = StepStatus::Unknown;
+    assert_eq!(step_mark(step.status).1, 2);
+    assert!(step_outcome(&step).contains("may still have changed the chain"));
+    step.status = StepStatus::Succeeded;
+    assert_eq!(step_mark(step.status), ("Done", 1));
+}
+
+/// A finished macro for the view captures.
+pub(crate) fn show_finished_macro(state: &State, bank: &str) {
+    let controller = controller_for(state).unwrap();
+    let call = |data: &str| (bank.to_string(), data.to_string(), Signer::AnvilAccount0, "0".to_string(), "300000".to_string());
+    let mut item = definition("Deposit check");
+    item.steps = vec![
+        raw("before", StepKind::Snapshot { probes: Vec::new() }),
+        { let (target, data, signer, value, gas_limit) = call("0xa9059cbb"); raw("transfer", StepKind::RawSend { target, data, signer, value, gas_limit }) },
+        { let (target, data, signer, value, gas_limit) = call("0x70a08231"); raw("balance", StepKind::RawCall { target, data, signer, value, gas_limit }) },
+        raw("check", StepKind::Assert { left: "${step.balance.returnData}".into(), comparator: macro_model::AssertComparator::Nonzero, right: None }),
+        raw("restore", StepKind::Revert { snapshot: "${step.before.snapshotId}".into() }),
+    ];
+    let kinds = [macro_runner::StepKind::Snapshot, macro_runner::StepKind::RawSend, macro_runner::StepKind::RawCall, macro_runner::StepKind::Assert, macro_runner::StepKind::Revert];
+    let steps = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| macro_runner::StepReport {
+            id: macro_runner::StepId(index as u64 + 1),
+            kind,
+            status: if kind == macro_runner::StepKind::Revert { StepStatus::RevertAcknowledgedUnverified } else { StepStatus::Succeeded },
+            failure: None,
+            unknown: None,
+            skipped: None,
+            output: macro_runner::OutputSummary::default(),
+        })
+        .collect();
+    let report = RunReport {
+        id: macro_runner::RunId(1),
+        token: ExecutionToken { workspace_epoch: 0, network_epoch: 0, rpc_token: 0 },
+        dry_run: false,
+        status: macro_runner::RunStatus::RevertAcknowledgedUnverified,
+        failure: None,
+        steps,
+        bundle: None,
+    };
+    let mut library = controller.library.lock().unwrap();
+    let step_ids = item.steps.iter().map(|step| step.id.clone()).collect();
+    let saved = record(item);
+    let run = StoredRun { id: RunId::new(), macro_id: saved.definition.id.clone(), json: saved.draft.clone(), report, step_ids, elapsed_ms: 12, evidence_saved: false };
+    library.selected = Some(run.macro_id.clone());
+    library.selected_run = Some(run.id.clone());
+    library.records = vec![saved, record(definition("Withdraw twice"))];
+    library.runs.push_front(run);
 }

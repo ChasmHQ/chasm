@@ -41,7 +41,6 @@ pub(super) fn render(ui: &MainWindow, state: &DesktopState) {
     data.set_pending_keystore_path(state.pending_keystore_delete.as_ref().map(|pending| pending.path().display().to_string().trim_start_matches(r"\\?\").to_string()).unwrap_or_default().into());
     data.set_sidebar_width(state.sidebar_width);
     data.set_sidebar_shown(panels::sidebar_shown(state));
-    data.set_sidebar_available(panels::sidebar_available(state));
     data.set_call_status(state.operation_status(Operation::Call).into());
     data.set_storage_status(state.operation_status(Operation::Storage).into());
     data.set_explorer_status(state.operation_status(Operation::Explorer).into());

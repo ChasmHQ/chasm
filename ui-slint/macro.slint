@@ -1,5 +1,5 @@
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
-import { ActionControl, DockTab, IconButton, SideHeader, SideRow, Theme } from "theme.slint";
+import { ActionControl, DockTab, IconButton, SideHeader, Theme } from "theme.slint";
 import { LineEdit } from "line-edit.slint";
 import { BoundLineEdit } from "bound-input.slint";
 import { SelectableText } from "selectable-text.slint";
@@ -15,6 +15,8 @@ export struct MacroStep {
     public-result: string,
     action-hint: string,
 }
+// A step as the list shows it. Tone: 1 good, 2 bad, 0 neither.
+export struct MacroStepLine { id: string, title: string, detail: string, enabled: bool, status: string, tone: int }
 export struct MacroResult { id: string, title: string, status: string, duration: string }
 export struct MacroFormField { key: string, label: string, value: string, hint: string, kind: string }
 export struct MacroChoice { label: string, detail: string }
@@ -62,7 +64,19 @@ export global MacroData {
     in property <[string]> step-summaries;
     in property <[MacroFormField]> form-fields;
     in property <[string]> references;
+    in property <[MacroStepLine]> step-lines;
+    // Earlier outputs the step's reference fields accept: a readable name and the `${...}` text.
+    in property <[MacroChoice]> suggestions;
+    in property <int> more-suggestions;
+    // What stops a run, and the field of the shown step it is about ("" when that field has no input).
+    in property <string> problem;
+    in property <string> problem-field;
     in property <string> form-error;
+    in property <string> network-note;
+    in property <bool> can-start;
+    in property <string> start-note;
+    in property <string> step-outcome;
+    in property <int> step-tone;
     in property <string> step-result;
     in property <string> step-kind;
     in property <[MacroChoice]> contracts;
@@ -84,6 +98,8 @@ export global MacroLogic {
     callback validate();
     callback dry-run();
     callback run();
+    // Checks the draft first; on a problem it opens that step and runs nothing.
+    callback check-and-run(/* dry-run */ bool);
     callback cancel();
     callback import-macro();
     callback export-macro();
@@ -101,21 +117,20 @@ export global MacroLogic {
 }
 
 component Pill inherits ActionControl {
-    in property <string> text;
     height: 1.75rem;
     min-width: pill-text.preferred-width + 1rem;
     horizontal-stretch: 0;
+    checkable: true;
     border-radius: Theme.radius;
     border-width: 1px;
-    border-color: Theme.edge;
-    label: root.text;
-    pill-text := Text { x: 0.5rem; text: root.text; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.6875rem; vertical-alignment: center; height: parent.height; }
+    border-color: root.has-focus ? Theme.accent : Theme.edge;
+    pill-text := Text { x: 0.5rem; text: root.label; color: root.selected ? Theme.text : Theme.muted; font-size: 0.75rem; vertical-alignment: center; height: parent.height; accessible-role: none; }
 }
 
 component BuilderField inherits VerticalLayout {
     in property <MacroFormField> field;
     in property <int> step;
-    in property <[string]> references;
+    in property <bool> enabled;
     spacing: 0.25rem;
     Text { text: root.field.label; color: Theme.text; font-size: 0.8125rem; }
     if root.field.kind == "signer": HorizontalLayout {
@@ -123,139 +138,184 @@ component BuilderField inherits VerticalLayout {
         for name[i] in ["anvil_account0", "anvil_account1", "anvil_account2", "unlocked_wallet_ref"]: DockTab {
             label: i < 3 ? "Anvil #\{i}" : "Unlocked wallet";
             selected: root.field.value == name;
+            enabled: root.enabled;
             clicked => { MacroLogic.set-field(root.step, root.field.key, name); }
         }
     }
-    if root.field.kind == "comparator": HorizontalLayout {
-        spacing: 0.25rem; alignment: start;
-        for name in ["eq", "not_eq", "zero", "nonzero", "true", "false"]: DockTab {
-            label: name;
-            selected: root.field.value == name;
-            clicked => { MacroLogic.set-field(root.step, root.field.key, name); }
+    if root.field.kind == "comparator": FlexboxLayout {
+        spacing: 0.25rem;
+        for choice in [
+            { id: "eq", label: "equals" }, { id: "not_eq", label: "is not" }, { id: "zero", label: "is zero" },
+            { id: "nonzero", label: "is not zero" }, { id: "true", label: "is true" }, { id: "false", label: "is false" },
+        ]: DockTab {
+            label: choice.label;
+            selected: root.field.value == choice.id;
+            enabled: root.enabled;
+            clicked => { MacroLogic.set-field(root.step, root.field.key, choice.id); }
         }
     }
     if root.field.kind == "text" || root.field.kind == "reference": BoundLineEdit {
         label: root.field.label;
         value: root.field.value;
+        enabled: root.enabled;
         edited => { MacroLogic.set-field(root.step, root.field.key, self.text); }
     }
-    if root.field.kind == "reference" && root.references.length > 0: FlexboxLayout {
+    if MacroData.form-error != "" && MacroData.problem-field == root.field.key: Text { text: MacroData.form-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+    if root.field.kind == "reference" && MacroData.suggestions.length > 0: VerticalLayout {
         spacing: 0.25rem;
-        for reference in root.references: Pill { text: reference; clicked => { MacroLogic.set-field(root.step, root.field.key, reference); } }
+        Text { text: "Use a value from an earlier step"; color: Theme.muted; font-size: 0.75rem; }
+        FlexboxLayout {
+            spacing: 0.25rem;
+            for choice in MacroData.suggestions: Pill {
+                label: choice.label;
+                selected: root.field.value == choice.detail;
+                enabled: root.enabled;
+                clicked => { MacroLogic.set-field(root.step, root.field.key, choice.detail); }
+            }
+        }
+        if MacroData.more-suggestions > 0: Text { text: "\{MacroData.more-suggestions} more from earlier steps can be typed."; color: Theme.faint; font-size: 0.75rem; }
     }
     if root.field.hint != "": Text { text: root.field.hint; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
 }
 
+// A menu row with one line that says what it does.
+component MenuChoice inherits ActionControl {
+    in property <string> hint;
+    in property <bool> checked;
+    in property <bool> danger;
+    checkable: root.checked;
+    accessible-description: root.hint;
+    height: root.hint == "" ? Theme.row-height : 2.75rem;
+    min-width: 0px;
+    HorizontalLayout {
+        padding-left: 0.75rem; padding-right: 0.75rem; spacing: 0.5rem;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1;
+            Text { text: root.label; color: !root.enabled ? Theme.faint : root.danger ? Theme.danger : Theme.text; font-size: 0.8125rem; overflow: elide; min-width: 0px; accessible-role: none; }
+            if root.hint != "": Text { text: root.hint; color: root.enabled ? Theme.muted : Theme.faint; font-size: 0.75rem; overflow: elide; min-width: 0px; accessible-role: none; }
+        }
+        if root.checked: Text { text: "✓"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; accessible-role: none; }
+    }
+}
+
+// Covers the page while it is open: a click outside or Escape closes it.
+component MenuBox inherits Rectangle {
+    in property <length> at-x;
+    in property <length> at-y;
+    in property <length> menu-width: 17rem;
+    callback closed();
+    TouchArea { clicked => { root.closed(); } scroll-event(event) => { return accept; } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.closed(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            x: max(0px, min(root.at-x, root.width - self.width - 0.25rem));
+            y: max(0px, min(root.at-y, root.height - self.height - 0.25rem));
+            width: min(root.menu-width, root.width);
+            height: rows.preferred-height;
+            background: Theme.panel;
+            border-width: 1px; border-color: Theme.edge; border-radius: Theme.radius;
+            drop-shadow-blur: 0.75rem; drop-shadow-color: #00000088;
+            TouchArea { }
+            rows := VerticalLayout { padding: 0.25rem; @children }
+        }
+    }
+}
+
 export component MacroWorkspace inherits Rectangle {
     private property <bool> has-selection: MacroData.selected >= 0 && MacroData.selected < MacroData.macros.length;
-    private property <bool> validation-current: MacroData.validation-ready
-        && MacroData.selected-id != ""
-        && MacroData.validated-id == MacroData.selected-id
-        && MacroData.validated-json == MacroData.definition-json;
-    private property <bool> adding: false;
+    private property <int> steps: MacroData.step-lines.length;
+    private property <bool> has-step: root.has-selection && MacroData.selected-step >= 0 && MacroData.selected-step < root.steps;
+    private property <bool> can-edit: root.has-selection && !MacroData.run-busy;
+    // The open menu: add, macro, run, step or none.
+    private property <string> menu;
+    private property <bool> details: false;
     // ID of the macro that the open question is about.
     private property <string> deleting;
+    private property <string> note: MacroData.error != "" ? MacroData.error : MacroData.problem != "" ? MacroData.problem : MacroData.status;
     min-width: 0px; min-height: 0px;
     background: Theme.canvas;
     VerticalLayout {
-        // Toolbar: everything a macro needs, without the Contracts activity.
         Rectangle {
             height: Theme.control-height + 0.5rem;
             background: Theme.bar;
-            ScrollView {
-                vertical-scrollbar-policy: always-off;
-                content-width: max(self.visible-width, macro-tools.preferred-width);
-                content-height: self.visible-height;
-                macro-tools := HorizontalLayout {
-                    padding-left: 0.375rem; padding-right: Theme.pad; padding-top: 0.25rem; padding-bottom: 0.25rem; spacing: 0.25rem;
-                    IconButton { icon: @image-url("icons/plus.svg"); label: "New macro"; enabled: !MacroData.loading && !MacroData.run-busy; clicked => { MacroLogic.new-macro(); } }
-                    add-button := IconButton { icon: @image-url("icons/plus.svg"); label: "Add step"; enabled: root.has-selection && !MacroData.run-busy; clicked => { root.adding = !root.adding; } }
-                    IconButton { icon: @image-url("icons/import.svg"); label: "Import JSON"; enabled: !MacroData.loading && !MacroData.run-busy; clicked => { MacroLogic.import-macro(); } }
-                    IconButton { icon: @image-url("icons/deploy.svg"); label: "Export JSON"; enabled: root.has-selection; clicked => { MacroLogic.export-macro(); } }
-                    delete-button := IconButton { icon: @image-url("icons/trash.svg"); label: "Delete"; enabled: root.has-selection && !MacroData.loading && !MacroData.run-busy; clicked => { root.deleting = MacroData.selected-id; } }
-                    Rectangle { width: 1px; background: Theme.line; }
-                    IconButton { icon: @image-url("icons/check.svg"); label: "Validate"; enabled: root.has-selection && !MacroData.run-busy; clicked => { MacroData.validation-ready = false; MacroLogic.validate(); } }
-                    IconButton { icon: @image-url("icons/eye.svg"); label: "Dry run"; enabled: root.validation-current && MacroData.can-dry-run && !MacroData.run-busy; clicked => { MacroLogic.dry-run(); } }
-                    IconButton { icon: @image-url("icons/block.svg"); label: MacroData.bundle ? "Bundle on: grouped sends" : "Bundle off"; checkable: true; selected: MacroData.bundle; enabled: root.has-selection && !MacroData.run-busy; clicked => { MacroLogic.set-bundle(!MacroData.bundle); } }
-                    IconButton { icon: @image-url("icons/play.svg"); label: MacroData.run-busy ? "Running…" : "Run"; primary: true; enabled: root.validation-current && MacroData.can-run && !MacroData.run-busy; clicked => { MacroLogic.run(); } }
-                    if MacroData.run-busy: IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel"; clicked => { MacroLogic.cancel(); } }
-                    Rectangle { horizontal-stretch: 1; }
-                    DockTab { label: "Form"; selected: !MacroData.json-mode; clicked => { MacroData.json-mode = false; } }
-                    DockTab { label: "JSON"; selected: MacroData.json-mode; clicked => { MacroData.json-mode = true; } }
-                }
+            HorizontalLayout {
+                padding-left: Theme.pad; padding-right: Theme.pad; padding-top: 0.25rem; padding-bottom: 0.25rem; spacing: 0.25rem;
+                Text { text: !root.has-selection ? "Macros" : MacroData.selected-name == "" ? "Unnamed macro" : MacroData.selected-name; color: Theme.text; font-size: 0.9375rem; font-weight: 600; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                if MacroData.json-mode && root.has-selection: IconButton { icon: @image-url("icons/close.svg"); label: "Close JSON"; clicked => { MacroData.json-mode = false; } }
+                // Grouping changes what Run does, so it shows without opening the menu.
+                if MacroData.bundle && root.has-selection: IconButton { icon: @image-url("icons/block.svg"); label: "Sends grouped"; enabled: !MacroData.run-busy; clicked => { root.menu = "run"; } }
+                if root.has-selection: more-button := IconButton { icon: @image-url("icons/more.svg"); icon-only: true; label: "Macro actions"; show-tooltip: true; enabled: !MacroData.run-busy; clicked => { macro-anchor.at = self.absolute-position.x + self.width - root.absolute-position.x; root.menu = "macro"; } }
+                if MacroData.run-busy: IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel"; clicked => { MacroLogic.cancel(); } }
+                run-button := IconButton { icon: @image-url("icons/play.svg"); label: MacroData.run-busy ? "Running…" : "Run"; primary: true; enabled: MacroData.can-start; clicked => { MacroLogic.check-and-run(false); } }
+                run-more := IconButton { icon: @image-url("icons/chevron-down.svg"); icon-only: true; label: "Run options"; show-tooltip: true; enabled: root.can-edit && root.steps > 0; clicked => { root.menu = "run"; } }
             }
         }
-        if MacroData.status != "" || MacroData.error != "" || MacroData.validation != "": Rectangle {
-            height: status-text.preferred-height + 0.5rem;
+        if root.note != "" || MacroData.start-note != "" || MacroData.network-note != "": Rectangle {
+            height: notes.preferred-height;
             background: Theme.panel;
-            status-text := Text {
-                x: Theme.pad; width: parent.width - 2 * Theme.pad;
-                text: MacroData.error != "" ? MacroData.error : root.validation-current && !MacroData.run-status ? MacroData.validation : MacroData.status;
-                color: MacroData.error != "" || (!MacroData.run-status && root.validation-current && MacroData.validation-failed) ? Theme.danger : Theme.muted;
-                font-size: 0.75rem; wrap: word-wrap; vertical-alignment: center;
+            notes := VerticalLayout {
+                padding-left: Theme.pad; padding-right: Theme.pad; padding-top: 0.25rem; padding-bottom: 0.25rem; spacing: 0.125rem;
+                if root.note != "": Text { text: root.note; color: MacroData.error != "" || MacroData.problem != "" ? Theme.danger : Theme.muted; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+                if MacroData.start-note != "": Text { text: MacroData.start-note; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+                if MacroData.network-note != "": Text { text: MacroData.network-note; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
             }
         }
         HorizontalLayout {
             vertical-stretch: 1;
             spacing: 1px;
-            // Left: macro library and the step list.
-            Rectangle {
-                width: 17rem; horizontal-stretch: 0;
+            // Left: the steps, with Add step right below them.
+            step-pane := Rectangle {
+                width: root.width < 44rem ? 13rem : 17rem; horizontal-stretch: 0;
                 background: Theme.panel;
-                VerticalLayout {
-                    SideHeader { title: "Macros"; trailing: MacroData.macros.length > 0 ? "\{MacroData.macros.length}" : ""; }
-                    if MacroData.macros.length == 0: Text { x: Theme.pad; text: "No macros yet. Use New macro."; color: Theme.faint; font-size: 0.75rem; }
+                if root.has-selection: VerticalLayout {
+                    alignment: start;
+                    SideHeader { title: "Steps"; trailing: root.steps > 0 ? "\{root.steps}" : ""; }
                     ListView {
-                        height: min(MacroData.macros.length * Theme.row-height, 7rem);
-                        for item[index] in MacroData.macros: SideRow {
-                            icon: @image-url("icons/macros.svg");
-                            label: item.name == "" ? "Unnamed macro" : item.name;
-                            trailing: item.detail;
-                            selected: index == MacroData.selected;
-                            enabled: !MacroData.run-busy;
-                            clicked => { MacroLogic.select(index); }
-                        }
-                    }
-                    SideHeader { title: "Steps"; trailing: MacroData.step-summaries.length > 0 ? "\{MacroData.step-summaries.length}" : ""; }
-                    if root.has-selection && MacroData.step-summaries.length == 0: Text { x: Theme.pad; text: "No steps. Use Add step."; color: Theme.faint; font-size: 0.75rem; }
-                    ListView {
-                        vertical-stretch: 1;
-                        for summary[index] in MacroData.step-summaries: ActionControl {
-                            label: summary;
+                        height: max(0px, min(root.steps * 2.75rem, step-pane.height - 1.75rem - Theme.control-height - 1rem));
+                        for line[index] in MacroData.step-lines: ActionControl {
+                            label: "\{index + 1}. \{line.title}";
+                            accessible-description: line.status == "" ? line.detail : "\{line.detail}, \{line.status}";
                             checkable: true;
                             selected: MacroData.selected-step == index;
-                            height: 2.5rem;
+                            height: 2.75rem;
                             clicked => { MacroLogic.select-step(index); }
                             HorizontalLayout {
-                                padding-left: 0.5rem; padding-right: 0.5rem; spacing: 0.5rem;
-                                Text { text: "\{index + 1}"; width: 1.5rem; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.75rem; vertical-alignment: center; }
+                                padding-left: 0.5rem; padding-right: 0.5rem; spacing: 0.375rem;
+                                Text { text: "\{index + 1}"; width: 1.25rem; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.75rem; vertical-alignment: center; accessible-role: none; }
                                 VerticalLayout {
                                     alignment: center; horizontal-stretch: 1;
-                                    Text { text: index < MacroData.steps.length ? MacroData.steps[index].name : ""; color: Theme.text; font-size: 0.8125rem; overflow: elide; min-width: 0px; }
-                                    Text { text: summary; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.6875rem; overflow: elide; min-width: 0px; }
+                                    Text { text: line.title; color: line.enabled ? Theme.text : Theme.faint; font-size: 0.8125rem; overflow: elide; min-width: 0px; accessible-role: none; }
+                                    Text { text: line.detail == "" ? line.id : line.detail; color: line.enabled ? Theme.muted : Theme.faint; font-size: 0.75rem; overflow: elide; min-width: 0px; accessible-role: none; }
                                 }
-                                Text {
-                                    width: 4.5rem; horizontal-alignment: right; overflow: elide;
-                                    text: index < MacroData.steps.length ? (!MacroData.steps[index].enabled ? "Off" : MacroData.steps[index].status == "Not run" ? "" : MacroData.steps[index].status == "Revert acknowledged, not verified" ? "Reverted" : MacroData.steps[index].status) : "";
-                                    color: index < MacroData.steps.length && MacroData.steps[index].status == "Succeeded" ? Theme.ok : index < MacroData.steps.length && MacroData.steps[index].status == "Failed" ? Theme.danger : Theme.faint;
-                                    font-size: 0.6875rem; vertical-alignment: center; horizontal-stretch: 0;
-                                }
+                                if line.status != "": Text { text: line.status; color: line.tone == 1 ? Theme.ok : line.tone == 2 ? Theme.danger : Theme.muted; font-size: 0.6875rem; vertical-alignment: center; horizontal-stretch: 0; accessible-role: none; }
                             }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 0.5rem;
+                        add-button := IconButton {
+                            icon: @image-url("icons/plus.svg"); label: "Add step"; horizontal-stretch: 1; border-width: 1px; border-color: self.has-focus ? Theme.accent : Theme.edge;
+                            enabled: root.can-edit && root.steps < 128;
+                            clicked => { add-anchor.y-at = self.absolute-position.y + self.height + 2px - root.absolute-position.y; root.menu = "add"; }
                         }
                     }
                 }
             }
-            // Middle: the selected step's form, or the JSON editor.
+            // Right: the selected step, or the JSON editor.
             Rectangle {
                 horizontal-stretch: 1; min-width: 0px;
                 background: Theme.canvas;
                 if MacroData.json-mode: VerticalLayout {
                     padding: Theme.pad; spacing: 0.375rem;
-                    Text { text: "Definition JSON. Changes here show up in the form after Validate or a step edit."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                    Text { text: "The whole macro as JSON. The steps on the left follow it while it is valid."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
                     TextEdit {
                         vertical-stretch: 1;
                         text <=> MacroData.definition-json;
-                        enabled: root.has-selection && !MacroData.run-busy;
+                        enabled: root.can-edit;
                         font-family: "Cascadia Mono"; font-size: 0.75rem; wrap: no-wrap;
                         edited => { MacroData.validation-ready = false; MacroLogic.edited(self.text); }
                     }
@@ -265,19 +325,31 @@ export component MacroWorkspace inherits Rectangle {
                     horizontal-scrollbar-policy: always-off;
                     VerticalLayout {
                         padding: Theme.pad; spacing: 0.625rem; alignment: start;
-                        if !root.has-selection: Text { text: "Create or choose a macro on the left."; color: Theme.muted; font-size: 0.875rem; }
-                        if root.has-selection && MacroData.selected-step < 0: Text { text: "Choose a step, or use Add step to build the macro."; color: Theme.muted; font-size: 0.875rem; wrap: word-wrap; }
-                        if MacroData.selected-step >= 0: Text { text: MacroData.step-kind; color: Theme.text; font-size: 1rem; font-weight: 600; wrap: word-wrap; }
-                        // Wraps at high zoom instead of pushing buttons out of the pane.
-                        if MacroData.selected-step >= 0: FlexboxLayout {
-                            spacing: 0.25rem;
-                            IconButton { icon: @image-url("icons/arrow-up.svg"); label: "Move up"; clicked => { MacroLogic.move-step(MacroData.selected-step, -1); } }
-                            IconButton { icon: @image-url("icons/arrow-down.svg"); label: "Move down"; clicked => { MacroLogic.move-step(MacroData.selected-step, 1); } }
-                            IconButton { icon: @image-url("icons/power.svg"); label: MacroData.selected-step < MacroData.steps.length && MacroData.steps[MacroData.selected-step].enabled ? "Disable" : "Enable"; clicked => { MacroLogic.toggle-step(MacroData.selected-step); } }
-                            IconButton { icon: @image-url("icons/trash.svg"); label: "Remove"; clicked => { MacroLogic.remove-step(MacroData.selected-step); } }
+                        if !root.has-selection: Text { text: "Choose a macro in the sidebar, or create one with New macro."; color: Theme.muted; font-size: 0.875rem; wrap: word-wrap; min-width: 0px; }
+                        if root.has-selection && !root.has-step: Text { text: root.steps == 0 ? "Add the first step. A macro runs its steps from top to bottom." : "Choose a step on the left."; color: Theme.muted; font-size: 0.875rem; wrap: word-wrap; min-width: 0px; }
+                        if root.has-step: HorizontalLayout {
+                            spacing: 0.5rem;
+                            Text { text: "\{MacroData.selected-step + 1}. \{MacroData.step-lines[MacroData.selected-step].title}\{MacroData.step-lines[MacroData.selected-step].enabled ? "" : " (off)"}"; color: Theme.text; font-size: 1rem; font-weight: 600; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                            IconButton { icon: @image-url("icons/more.svg"); icon-only: true; label: "Step actions"; show-tooltip: true; enabled: root.can-edit; clicked => { step-anchor.x-at = self.absolute-position.x + self.width - root.absolute-position.x; step-anchor.y-at = self.absolute-position.y + self.height + 2px - root.absolute-position.y; root.menu = "step"; } }
                         }
-                        if MacroData.form-error != "": Text { text: MacroData.form-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; }
-                        for field in MacroData.form-fields: BuilderField { field: field; step: MacroData.selected-step; references: MacroData.references; }
+                        // The result comes first: after a run it is what you look for.
+                        if root.has-step && MacroData.step-outcome != "": Rectangle {
+                            background: Theme.panel; border-radius: Theme.radius; border-width: 1px; border-color: Theme.line;
+                            VerticalLayout {
+                                padding: 0.625rem; spacing: 0.375rem;
+                                HorizontalLayout {
+                                    spacing: 0.5rem;
+                                    VerticalLayout {
+                                        alignment: center; horizontal-stretch: 1;
+                                        SelectableText { text: MacroData.step-outcome; color: MacroData.step-tone == 1 ? Theme.ok : MacroData.step-tone == 2 ? Theme.danger : Theme.text; font-size: 0.8125rem; wrap: word-wrap; min-width: 0px; }
+                                    }
+                                    VerticalLayout { alignment: center; horizontal-stretch: 0; DockTab { label: root.details ? "Hide details" : "Show details"; selected: root.details; clicked => { root.details = !root.details; } } }
+                                }
+                                if root.details: TextEdit { height: 14rem; read-only: true; text: MacroData.step-result; font-family: "Cascadia Mono"; font-size: 0.6875rem; wrap: word-wrap; }
+                            }
+                        }
+                        if root.has-step && MacroData.form-error != "" && MacroData.problem-field == "": Text { text: MacroData.form-error; color: Theme.danger; font-size: 0.75rem; wrap: word-wrap; min-width: 0px; }
+                        for field in MacroData.form-fields: BuilderField { field: field; step: MacroData.selected-step; enabled: root.can-edit; }
                         // Build calldata from a workspace contract function.
                         if MacroData.selected-step >= 0 && (MacroData.step-kind == "Send calldata" || MacroData.step-kind == "Read with calldata"): VerticalLayout {
                             spacing: 0.375rem;
@@ -322,57 +394,51 @@ export component MacroWorkspace inherits Rectangle {
                     }
                 }
             }
-            // Right: result of the selected step in the last run.
-            Rectangle {
-                width: 22rem; horizontal-stretch: 0;
-                background: Theme.panel;
-                VerticalLayout {
-                    SideHeader { title: "Step result"; }
-                    if MacroData.step-result == "": Text { x: Theme.pad; text: MacroData.run-busy ? "Running…" : "Not run yet. Validate, then Run."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; width: parent.width - 2 * Theme.pad; }
-                    if MacroData.step-result != "": TextEdit {
-                        vertical-stretch: 1;
-                        read-only: true;
-                        text: MacroData.step-result;
-                        font-family: "Cascadia Mono"; font-size: 0.6875rem; wrap: word-wrap;
-                    }
-                }
-            }
         }
+    }
+    macro-anchor := Rectangle { width: 0px; height: 0px; property <length> at; }
+    add-anchor := Rectangle { width: 0px; height: 0px; property <length> y-at; }
+    step-anchor := Rectangle { width: 0px; height: 0px; property <length> x-at; property <length> y-at; }
+    if root.menu == "macro": MenuBox {
+        at-x: macro-anchor.at - self.menu-width; at-y: Theme.control-height + 0.5rem;
+        closed => { root.menu = ""; run-more.focus(); }
+        MenuChoice { label: "Export JSON"; hint: "Save a copy of this macro as a file"; clicked => { root.menu = ""; MacroLogic.export-macro(); } }
+        MenuChoice { label: MacroData.json-mode ? "Back to the form" : "Edit as JSON"; hint: "For step kinds the form does not have"; clicked => { root.menu = ""; MacroData.json-mode = !MacroData.json-mode; } }
+        MenuChoice { label: "Delete"; hint: "Asks first"; danger: true; clicked => { root.menu = ""; root.deleting = MacroData.selected-id; } }
+    }
+    if root.menu == "run": MenuBox {
+        at-x: root.width; at-y: Theme.control-height + 0.5rem; menu-width: 20rem;
+        closed => { root.menu = ""; run-more.focus(); }
+        MenuChoice { label: "Try without sending"; hint: "Reads only; steps that change the chain are skipped"; enabled: MacroData.can-start; clicked => { root.menu = ""; run-more.focus(); MacroLogic.check-and-run(true); } }
+        MenuChoice { label: "Group sends in one block"; hint: MacroData.bundle ? "On. Sends in a row are mined together" : "Off. Every send gets its own block"; checked: MacroData.bundle; enabled: root.can-edit; clicked => { root.menu = ""; run-more.focus(); MacroLogic.set-bundle(!MacroData.bundle); } }
+    }
+    if root.menu == "step": MenuBox {
+        at-x: step-anchor.x-at - self.menu-width; at-y: step-anchor.y-at; menu-width: 12rem;
+        closed => { root.menu = ""; }
+        MenuChoice { label: "Move up"; enabled: MacroData.selected-step > 0; clicked => { root.menu = ""; MacroLogic.move-step(MacroData.selected-step, -1); } }
+        MenuChoice { label: "Move down"; enabled: MacroData.selected-step < root.steps - 1; clicked => { root.menu = ""; MacroLogic.move-step(MacroData.selected-step, 1); } }
+        MenuChoice { label: root.has-step && MacroData.step-lines[MacroData.selected-step].enabled ? "Turn off" : "Turn on"; clicked => { root.menu = ""; MacroLogic.toggle-step(MacroData.selected-step); } }
+        MenuChoice { label: "Remove step"; danger: true; clicked => { root.menu = ""; MacroLogic.remove-step(MacroData.selected-step); } }
+    }
+    if root.menu == "add": MenuBox {
+        at-x: 0.5rem; at-y: add-anchor.y-at; menu-width: 18rem;
+        closed => { root.menu = ""; }
+        for choice in [
+            { id: "call", label: "Send transaction", hint: "Changes the local chain" },
+            { id: "raw_call", label: "Read contract", hint: "Changes nothing" },
+            { id: "storage_read", label: "Read storage slot", hint: "Changes nothing" },
+            { id: "assert", label: "Check value", hint: "Stops the macro when it does not match" },
+            { id: "snapshot", label: "Take snapshot", hint: "Remembers the chain as it is now" },
+            { id: "revert", label: "Go back to snapshot", hint: "Undoes everything after that snapshot" },
+        ]: MenuChoice { label: choice.label; hint: choice.hint; clicked => { root.menu = ""; MacroLogic.add-step(choice.id); } }
     }
     // Another selection or a run answers the question with no.
     if root.deleting != "" && root.deleting == MacroData.selected-id && !MacroData.run-busy: Confirmation {
         heading: "Delete macro?";
-        detail: "\{MacroData.selected-name == "" ? "Unnamed macro" : MacroData.selected-name}  ·  \{MacroData.step-summaries.length} step(s)";
+        detail: "\{MacroData.selected-name == "" ? "Unnamed macro" : MacroData.selected-name}  ·  \{root.steps} step(s)";
         warning: "This deletes the macro from this project, with its results from this session. It cannot be undone. To keep a copy, cancel and use Export JSON.";
         action-label: "Delete macro";
-        cancelled => { root.deleting = ""; delete-button.focus(); }
-        confirmed => { let id = root.deleting; root.deleting = ""; delete-button.focus(); MacroLogic.delete-macro(id); }
-    }
-    // Add step menu.
-    if root.adding: TouchArea { clicked => { root.adding = false; } }
-    if root.adding: Rectangle {
-        x: add-button.absolute-position.x - root.absolute-position.x;
-        y: add-button.absolute-position.y - root.absolute-position.y + add-button.height + 2px;
-        width: 15rem;
-        height: add-menu.preferred-height;
-        background: Theme.panel;
-        border-width: 1px; border-color: Theme.edge; border-radius: Theme.radius;
-        drop-shadow-blur: 0.75rem; drop-shadow-color: #00000088;
-        add-menu := VerticalLayout {
-            padding: 0.25rem;
-            for choice in [
-                { id: "call", label: "Call a contract function" },
-                { id: "raw_call", label: "Read with raw calldata" },
-                { id: "storage_read", label: "Read a storage slot" },
-                { id: "snapshot", label: "Take a snapshot" },
-                { id: "revert", label: "Revert to a snapshot" },
-                { id: "assert", label: "Check a value" },
-            ]: ActionControl {
-                label: choice.label;
-                height: Theme.row-height;
-                clicked => { root.adding = false; MacroLogic.add-step(choice.id); }
-                Text { x: 0.75rem; text: choice.label; color: Theme.text; font-size: 0.8125rem; vertical-alignment: center; height: parent.height; }
-            }
-        }
+        cancelled => { root.deleting = ""; run-more.focus(); }
+        confirmed => { let id = root.deleting; root.deleting = ""; run-more.focus(); MacroLogic.delete-macro(id); }
     }
 }

@@ -50,6 +50,11 @@ build are gone. Technical detail for each area is in the
 - **Live Wallet** sends a native-asset transfer on an external network after a local review.
 
 ### Macros and AI control
+- The macro list is in the sidebar, with *New macro* and *Import JSON*. The page shows one macro: its steps, *Add step* below them, and the selected step with its result.
+- **Run checks the macro first.** When something is wrong it opens that step, says what to fix and runs nothing. *Try without sending* and *Group sends in one block* are under the arrow beside Run.
+- Steps read as `Bank.deposit()` when the contract is known, and a result is one sentence with the JSON under *Show details*. A revert that was not checked says *Not verified*.
+- A field offers only values from earlier steps that it accepts, by readable name.
+- Changes to a macro are saved when you stop typing. Before, they were saved only by Validate.
 - **Delete** removes a saved macro after a question. A new macro never repeats the name of one that is still there.
 - Build macros from a form or from saved calls. Results say what was confirmed and what stayed applied.
 - The AI skill has a quickstart: how to connect a client, and the commands to deploy, call, debug, read state and fork. It installs with Chasm.

@@ -131,6 +131,8 @@ fn bank_state(root: &std::path::Path) -> DesktopState {
     state
 }
 
+const BANK: &str = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+
 /// The step debugger where a recorded deposit() leaves the function.
 fn open_deposit(state: &mut DesktopState) {
     let mut session = trace_debug::deposit_fixture();
@@ -163,6 +165,7 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
     if let Some(directory) = &directory {
         assert!(directory.is_absolute() && directory.is_dir(), "Capture directory must already exist and be absolute");
     }
+    native_macro::tests::show_finished_macro(&state, BANK);
     // `CHASM_VIEW_ONLY=debugger,wallet` limits a capture run to those views.
     let only = std::env::var("CHASM_VIEW_ONLY").ok();
     // (name, preparation) applied to a fresh layout for each capture.
@@ -172,7 +175,12 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
         ("wallet", |state| state.open_wallet_doc()),
         ("explorer", |state| state.open_activity(1)),
         ("converter", |state| state.open_activity(2)),
-        ("macros", |state| state.open_activity(3)),
+        ("macros", |state| {
+            if state.deployments.is_empty() {
+                state.deployments.push(session::Deployment { name: "Bank".into(), address: BANK.into() });
+            }
+            state.open_activity(3);
+        }),
         ("foundry", |state| state.open_foundry_build()),
         ("debugger", |state| state.open_debugger(1)),
         ("trace", open_deposit),
@@ -206,6 +214,9 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
                 }
                 panels::focus_current();
                 panels::refresh_all();
+                if name == "macros" {
+                    ui.global::<MacroLogic>().invoke_select_step(3);
+                }
                 let pixels = ui.window().take_snapshot().unwrap();
                 assert_eq!((pixels.width(), pixels.height()), (width as u32, height as u32));
                 if let Some(directory) = &directory {
