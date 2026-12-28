@@ -221,9 +221,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                 Err(error) => state.trace_status = error,
             }
         }
-        if let Some(ui) = weak.upgrade() {
-            ui.global::<super::AppData>().set_debugger_mode(0);
-        }
+        held.lock().unwrap().debugger_mode = 0;
         super::paint(&weak, &held);
     });
     for reveal in [true, false] {
@@ -689,7 +687,7 @@ pub fn load_scenario(weak: Weak<MainWindow>, held: State, hashes: Vec<String>) {
                         }
                     }
                     state.trace = Some(session);
-                    state.open_activity(4);
+                    state.open_debugger(0);
                 }
                 Err(error) => state.trace_status = error,
             }
@@ -823,7 +821,7 @@ fn start(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle, t
                         }
                     }
                     state.trace = Some(session);
-                    state.open_activity(4);
+                    state.open_debugger(0);
                 }
                 Err(error) => {
                     state.trace_status = error.clone();
@@ -1503,6 +1501,7 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
     }
     super::set_choices(state.trace_choices.items(trace_cursor(state)), &data.get_choices(), |choices| data.set_choices(choices));
     data.set_choice(state.trace_choices.selected as i32);
+    data.set_choice_note(state.trace_choices.note().into());
     data.set_targets(super::model(recent_targets(state)));
     data.set_saved(super::model(
         saved_traces(&state.workspace)

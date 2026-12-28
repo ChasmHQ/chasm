@@ -72,6 +72,7 @@ export global TraceData {
     // Suggestions for the prompt; empty while the list is closed.
     in property <[ChoiceRow]> choices;
     in property <int> choice;
+    in property <string> choice-note;
 }
 
 export global TraceLogic {
@@ -404,6 +405,7 @@ export component TraceConsolePane inherits Rectangle {
         available: parent.height - Theme.control-height;
         choices: TraceData.choices;
         selected: TraceData.choice;
+        note: TraceData.choice-note;
         picked(index) => { TraceLogic.console-pick(index); console-prompt.focus(); console-prompt.caret-to-end(); }
     }
 }
@@ -517,10 +519,10 @@ export component TraceDebugger inherits Rectangle {
                         ToolButton { text: "Step instruction"; key: "F7"; short-text: "Instr"; dense: root.narrow; tip: "Exactly one EVM instruction forward (sevm stepi)."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op"); } }
                         Rectangle { width: 1px; background: Theme.line; }
                         Text { text: "Reverse"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-                        ToolButton { text: "Into"; key: "Ctrl+F11"; dense: root.narrow; tip: "Reverse step into: the previous source line, wherever it ran."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step-back"); } }
-                        ToolButton { text: "Over"; key: "Ctrl+F10"; dense: root.narrow; tip: "Reverse step over: the previous line in this function, skipping calls."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("prev-next"); } }
-                        ToolButton { text: "Out"; key: "Ctrl+Shift+F11"; dense: root.narrow; tip: "Reverse step out: back to the step that called this function."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish-back"); } }
-                        ToolButton { text: "Instruction"; key: "F8"; short-text: "Instr"; dense: root.narrow; tip: "Exactly one EVM instruction back."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op-back"); } }
+                        ToolButton { text: "← Into"; key: "Ctrl+F11"; dense: root.narrow; tip: "Reverse step into: the previous source line, wherever it ran."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step-back"); } }
+                        ToolButton { text: "← Over"; key: "Ctrl+F10"; dense: root.narrow; tip: "Reverse step over: the previous line in this function, skipping calls."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("prev-next"); } }
+                        ToolButton { text: "← Out"; key: "Ctrl+Shift+F11"; dense: root.narrow; tip: "Reverse step out: back to the step that called this function."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish-back"); } }
+                        ToolButton { text: "← Instruction"; key: "F8"; short-text: "← Instr"; dense: root.narrow; tip: "Exactly one EVM instruction back."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op-back"); } }
                     }
                     }
                 }

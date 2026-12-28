@@ -17,6 +17,8 @@ use crate::driver::{DebugDriver, DriverError, StartOptions};
 
 const MODES: [&str; 4] = ["fork", "foundry", "offline", "replay"];
 const MAX_LAUNCH_BREAKPOINTS: usize = 32;
+/// Function names sent for completion.
+const MAX_FUNCTIONS: usize = 1000;
 const OUTPUT_LINES: usize = 200;
 const OUTPUT_LINE: usize = 2048;
 const STATE_CHEATS: [&str; 17] = [
@@ -434,7 +436,8 @@ impl WebService {
         }
         let fork = status.get("fork").cloned().unwrap_or(Json::Null);
         let breakpoints = self.driver.list_breakpoints(true).map_err(failed)?;
-        Ok(Json::obj([("status", status), ("capabilities", capabilities), ("panes", panes), ("breakpoints", breakpoints), ("fork", fork)]))
+        let functions = Json::from(self.driver.breakpoint_functions(MAX_FUNCTIONS).unwrap_or_default());
+        Ok(Json::obj([("status", status), ("capabilities", capabilities), ("panes", panes), ("breakpoints", breakpoints), ("functions", functions), ("fork", fork)]))
     }
 
     /// Compiler notices, launch breakpoints and how the run ended, bounded and redacted.

@@ -109,9 +109,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
         let entry = with_entry(&weak, &held, index, |_, entry| Ok(entry.clone()));
         match entry {
             Ok(entry) if !entry.tx.is_empty() => {
-                if let Some(ui) = weak.upgrade() {
-                    ui.global::<super::AppData>().set_debugger_mode(0);
-                }
+                held.lock().unwrap().debugger_mode = 0;
                 super::native_trace::load(weak.clone(), held.clone(), rt.clone(), entry.tx);
             }
             Ok(entry) => {
@@ -127,9 +125,7 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
                                 view.reverted_call = Some(call);
                             }
                         }
-                        if let Some(ui) = weak.upgrade() {
-                            ui.global::<super::AppData>().set_debugger_mode(0);
-                        }
+                        held.lock().unwrap().debugger_mode = 0;
                         super::native_trace::load(weak.clone(), held.clone(), rt.clone(), String::new());
                     }
                     Err(error) => report(&weak, &held, Err(error)),

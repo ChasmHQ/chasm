@@ -66,7 +66,7 @@ pub fn complete(snapshot: Option<&super::debug_session::Snapshot>, line: &str) -
     if matches!(head, "info" | "i") && before.is_empty() {
         return Choices::matching(line, word, INFO.map(|topic| Choice::new(topic, "")));
     }
-    let Some(snapshot) = snapshot else { return Choices::default() };
+    let Some(snapshot) = snapshot else { return Choices::none("Start a test first; Tab completes from where it stops.") };
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let panes = &snapshot.panes;
@@ -87,6 +87,10 @@ pub fn complete(snapshot: Option<&super::debug_session::Snapshot>, line: &str) -
                 .map(|row| Choice::new(format!("{file}:{}", row["line"]), complete::short(&text(&row["text"]))))
                 .collect();
             items.extend(snapshot.status["pc"].as_u64().map(|pc| Choice::new(format!("*{pc}"), "this pc")));
+            // The other commands take a line or a pc only.
+            if matches!(head, "b" | "br" | "break") {
+                items.extend(snapshot.functions.iter().map(|name| complete::function(name)));
+            }
             items
         }
         ("breakop", []) => {
@@ -274,7 +278,7 @@ fn info(args: &str) -> Result<ConsoleAction, String> {
             "registers" => LocalQuery::Pane("registers"),
             "status" => LocalQuery::Status,
             "storage" => LocalQuery::Pane("storage"),
-            "breakpoints" => LocalQuery::Pane("breakpoints"),
+            "b" | "break" | "breakpoints" => LocalQuery::Pane("breakpoints"),
             _ => return Err(
                 "Choose info locals, args, gas, logs, registers, status, storage, or breakpoints."
                     .into(),
@@ -775,6 +779,7 @@ mod tests {
         let snapshot: super::super::debug_session::Snapshot = serde_json::from_value(json!({
             "status": {"pc": 42}, "capabilities": {"source": true, "locals": true, "solidity": true, "restart": true},
             "breakpoints": {"breakpoints": [{"id": 3, "description": "Vault.sol:7"}]},
+            "functions": ["Vault.deposit", "Vault._check"],
             "panes": {
                 "source": {"file": "src/Vault.sol", "items": [{"line": 6, "text": "{"}, {"line": 7, "text": "  total += amount;", "current": true}, {"line": 8, "text": ""}]},
                 "disassembly": {"rows": [{"pc": 42, "text": "SSTORE"}, {"pc": 43, "text": "PUSH1 0x20"}]},
@@ -787,9 +792,14 @@ mod tests {
         assert_eq!(texts("br"), ["break ", "breakop "]);
         assert_eq!(texts("info l"), ["locals", "logs"]);
         assert_eq!(texts("p "), ["amount", "total"]);
-        assert_eq!(complete(Some(&snapshot), "p total + am"), Choices { start: 10, items: vec![Choice::new("amount", "local uint256 = 5")] });
+        assert_eq!(complete(Some(&snapshot), "p total + am"), Choices { start: 10, items: vec![Choice::new("amount", "local uint256 = 5")], ..Default::default() });
         assert!(texts("p msg.").is_empty());
-        assert_eq!(texts("b "), ["Vault.sol:7", "Vault.sol:6", "*42"]);
+        assert_eq!(texts("b "), ["Vault.sol:7", "Vault.sol:6", "*42", "Vault.deposit", "Vault._check"]);
+        assert_eq!(texts("b depo"), ["Vault.deposit"], "a function's own name finds it");
+        assert_eq!(texts("b Vault.d"), ["Vault.deposit"]);
+        assert_eq!(texts("until "), ["Vault.sol:7", "Vault.sol:6", "*42"]);
+        assert!(complete(None, "b ").note.starts_with("Start a test first"));
+        assert_eq!(parse("info b"), parse("info breakpoints"));
         assert_eq!(texts("b Vault.sol:7 "), ["if "]);
         assert_eq!(texts("b Vault.sol:7 if to"), ["total"]);
         assert_eq!(texts("breakop s"), ["SSTORE", "SELFDESTRUCT", "SLOAD", "STATICCALL"]);

@@ -336,3 +336,63 @@ fn tracing_preset_docks_trace_panes_like_the_sevm_tui() {
     assert_eq!(Layout::from_json(&json).unwrap(), layout);
     assert_eq!(default_zone(PaneKind::TraceConsole), Zone::Bottom);
 }
+
+fn paused(state: &mut DesktopState) {
+    let start = state.debug.begin_start().unwrap();
+    let envelope = serde_json::json!({"id":"panes","generation":1,"revision":1,"sequence":1,"state":"paused","busy":false,"error":null,"result":null,
+        "snapshot":{"status":{"stopped":true,"pc":1},"capabilities":{},"panes":{}}});
+    state.debug.accept(&start, &envelope).unwrap();
+}
+
+#[test]
+fn each_debugger_shows_only_its_own_panes() {
+    let mut state = fixture();
+    let center = |state: &DesktopState| zone_projection(state, Zone::Center);
+    state.activity = 4;
+    state.debugger_mode = 1;
+    // The user had hidden Code, which left the last page's document in the middle.
+    state.layout = Layout::preset(Preset::Debugging);
+    state.layout.hide(&PaneId::new(PaneKind::DebugCode, None)).unwrap();
+    show_test_panes(&mut state.layout);
+    assert!(center(&state).rows.is_empty(), "before a run only the form shows");
+    paused(&mut state);
+    assert_eq!(center(&state).kind, kind_index(PaneKind::DebugCode));
+    assert_eq!(center(&state).rows.len(), 1, "no document of another page");
+    state.debugger_mode = 0;
+    assert!(center(&state).rows.is_empty());
+    assert!(!displayed(&state, &PaneId::new(PaneKind::Console, None)));
+    state.activity = 0;
+    assert_eq!(center(&state).kind, kind_index(PaneKind::Document));
+}
+
+#[test]
+fn test_panes_are_added_once_and_stay_hidden_when_hidden() {
+    let mut layout = Layout::preset(Preset::Contracts);
+    show_test_panes(&mut layout);
+    let variables = PaneId::new(PaneKind::DebugInspector, None);
+    assert_eq!(layout.placement(&variables), Some(&Placement::Docked { zone: Zone::Right }));
+    assert_eq!(layout.active.get(&Zone::Right), Some(&variables.stable_key()));
+    assert_eq!(layout.placement(&PaneId::new(PaneKind::Console, None)), Some(&Placement::Docked { zone: Zone::Bottom }));
+    layout.hide(&variables).unwrap();
+    show_test_panes(&mut layout);
+    assert!(matches!(layout.placement(&variables), Some(Placement::Hidden { .. })));
+    layout.validate().unwrap();
+}
+
+#[test]
+fn the_panels_menu_says_what_cannot_be_shown() {
+    let mut state = fixture();
+    state.activity = 0;
+    let reason = |state: &DesktopState, id: &str| menu_rows(state).into_iter().find(|row| row.id == id).unwrap().reason.to_string();
+    assert_eq!(reason(&state, "storage"), "");
+    assert_eq!(reason(&state, "call_result"), "open a deployed contract");
+    state.active_document = -1;
+    assert_eq!(reason(&state, "storage"), "open a contract");
+    state.activity = 4;
+    assert_eq!(reason(&state, "document"), "not in the debugger");
+    assert!(!menu_rows(&state).iter().any(|row| row.id == "debug_code"), "only while a test runs");
+    state.sidebar_collapsed = true;
+    assert!(!sidebar_shown(&state));
+    state.sidebar_collapsed = false;
+    assert!(sidebar_shown(&state));
+}

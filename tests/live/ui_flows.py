@@ -498,6 +498,224 @@ def debugger(options):
     session(options, "debugger", body)
 
 
+def debugger_views(options):
+    """One click always opens the same debugger, whatever was hidden, arranged or saved before."""
+    def workshop(root):
+        return shutil.copytree(REPO / "examples" / "debugger", root / "sources")
+
+    def test_view(u, when):
+        """The test debugger is on screen, and nothing of another page is."""
+        labels = u.labels()
+        check(f"the test debugger shows {when}", "Debug a Foundry test" in labels and "Macro library" not in labels and "No tab open" not in labels, labels)
+
+    def first(u):
+        u.wait("Deploy WorkshopVault", 120)
+        u.click("Macros")
+        u.click("Debugger")
+        u.click("Foundry test or capture")
+        time.sleep(0.6)
+        u.shot("after-macros")
+        test_view(u, "after Macros")
+        u.menu("Panels", "Reset layout")
+        time.sleep(0.8)
+        test_view(u, "after Reset layout")
+        for page in ("Contracts", "Explorer", "Converter", "Macros"):
+            u.click(page)
+            u.click("Debugger")
+            time.sleep(0.4)
+            test_view(u, f"coming from {page}")
+        for entry, title in (("Step debugger layout", "Nothing loaded"), ("Test debugger layout", "Debug a Foundry test")):
+            u.click("Contracts")
+            u.menu("Panels", entry)
+            time.sleep(0.8)
+            check(f"{entry} opens its debugger", u.has(title), u.labels())
+        check("the sidebar stays", bool(u.find("Choose a transaction")))
+        u.click("Contracts")
+        time.sleep(0.5)
+        u.shot("contracts")
+        check("the contract list stays", bool(u.find("Deploy WorkshopVault")))
+        u.menu("View", "Show sidebar")
+        time.sleep(0.5)
+        check("Show sidebar hides it", not u.find("Deploy WorkshopVault"))
+        u.menu("View", "Show sidebar")
+        time.sleep(0.5)
+        check("and shows it again", bool(u.find("Deploy WorkshopVault")))
+        u.click("Hide panel")
+        time.sleep(0.5)
+        check("its own button hides it", not u.find("Deploy WorkshopVault"))
+        u.menu("View", "Show sidebar")
+        time.sleep(0.5)
+        check("Show sidebar undoes that too", bool(u.find("Deploy WorkshopVault")))
+        u.click("Debugger")
+        u.click("Foundry test or capture")
+
+    def second(u):
+        u.wait("3 contracts", 120)
+        time.sleep(3)
+        settings = json.loads((u.workspace / ".chasm" / "desktop-settings.json").read_text(encoding="utf-8"))
+        check("the layout was saved", "layout" in settings, settings)
+        u.click("Contracts")
+        time.sleep(0.5)
+        check("a sidebar an older version hid is back", bool(u.find("Deploy WorkshopVault")))
+        u.click("Macros")
+        u.click("Debugger")
+        u.click("Foundry test or capture")
+        time.sleep(0.6)
+        test_view(u, "with a layout an older version saved")
+
+    root = session(options, "debugger-views", first, sources=workshop)
+    # What `Test debugger layout` and Hide saved before: no sidebar and no Code.
+    path = root / "workspace" / ".chasm" / "desktop-settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    for pane in settings["layout"]["panes"]:
+        if pane["id"]["kind"] in ("navigation", "debug_code"):
+            pane["placement"] = {"mode": "hidden", "return_zone": "left" if pane["id"]["kind"] == "navigation" else "center"}
+            settings["layout"]["active"] = {zone: key for zone, key in settings["layout"]["active"].items() if key != pane["id"]["kind"]}
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    session(options, "debugger-views-reopen", second, root=root)
+
+
+def test_debugger(options):
+    """Choose a test, run it, stop in a function, close it: without the Panels menu."""
+    def workshop(root):
+        return shutil.copytree(REPO / "examples" / "debugger", root / "sources")
+
+    def button(u, label):
+        return u.find(label, role="Button")
+
+    def body(u):
+        u.wait("Deploy WorkshopVault", 120)
+        u.click("Debugger")
+        u.click("Foundry test or capture")
+        time.sleep(0.5)
+        u.shot("1-form")
+        check("the project's test file is offered", bool(button(u, "test/WorkshopVault.t.sol")))
+        check("Start waits for a file and says so", button(u, "Start test")["enabled"] is False and u.has("Choose a test file first."))
+        u.click("test/WorkshopVault.t.sol")
+        check("its tests are offered", bool(button(u, "testWithdraw")) and not button(u, "setUp"), u.labels())
+        check("then it waits for trust", button(u, "Start test")["enabled"] is False and u.has("Tick the box above to start."))
+        u.click("testWithdraw")
+        u.click("I trust this project. The test runs code on this computer.")
+        u.shot("2-ready")
+        check("now it can start", button(u, "Start test")["enabled"] is not False)
+        u.click("Start test")
+        u.wait("Paused at", 90)
+        for _ in range(6):  # Only a rendered frame counts headlessly.
+            u.shot("3-paused")
+            time.sleep(0.1)
+        here = [item for item in u.shown() if item["label"] == ">"]
+        prompt = u.find("Debugger console command", role="TextInput")
+        check("the stopped line is marked and in view", len(here) == 1 and 100 < here[0]["y"] < prompt["y"] - 60, here)
+        check("the toolbar says where it stopped", u.has("Paused at WorkshopVault.t.sol:21"))
+        check("the form is gone", not button(u, "Start test"))
+        for width in (1360, 1180, 1100, 900):
+            u.send("resize", w=width, h=820)
+            time.sleep(0.6)
+            u.shot(f"3-paused-{width}")
+            stop = button(u, "Stop and close")
+            check(f"Stop and close is in view at {width} px", stop and stop["x"] + stop["w"] <= width + 1, stop)
+            tabs = {name: button(u, name) for name in ("Variables", "State", "Session")}
+            check(f"the pane tabs are whole at {width} px", all(tab and tab["w"] >= 45 for tab in tabs.values()), tabs)
+        u.send("resize", w=1360, h=820)
+
+        u.fill("Debugger console command", "b withd")
+        u.key("tab")
+        check("Tab finds a function by its own name", u.value("Debugger console command") == "b WorkshopVault.withdraw", u.value("Debugger console command"))
+        u.key("enter")
+        time.sleep(1.5)
+        u.key("f5")
+        u.wait("Paused at WorkshopVault.sol", 30)
+        u.shot("4-in-function")
+        check("Continue (F5) stops in that function", u.has("Paused at WorkshopVault.sol:"))
+        before = u.labels()
+        u.key("f10")
+        time.sleep(1.5)
+        check("F10 steps over", u.labels() != before and u.has("Paused at WorkshopVault.sol:"))
+        u.fill("Debugger console command", "info b")
+        u.key("enter")
+        time.sleep(0.6)
+        check("info b lists it", "function WorkshopVault.withdraw" in (u.value("Debugger console transcript") or ""), u.value("Debugger console transcript"))
+        for _ in range(3):
+            u.shot("4-console")
+            time.sleep(0.1)
+        u.fill("Debugger console command", "b nothere")
+        u.key("tab")
+        check("Tab says when nothing matches", u.has("Nothing starts with nothere."), u.labels())
+        u.shot("5-no-match")
+        u.key("esc")
+
+        u.click("Contracts")
+        time.sleep(0.4)
+        check("another page shows none of the run", not u.find("Debugger console command") and not button(u, "Stop and close"))
+        u.click("Debugger")
+        time.sleep(0.4)
+        check("coming back shows the run", u.has("Paused at WorkshopVault.sol:"))
+        u.click("Stop and close")
+        u.until(lambda labels: "Debug a Foundry test" in labels, 30, "the form")
+        time.sleep(1)
+        u.shot("6-closed")
+        check("Stop and close leaves only the form", not button(u, "Continue") and not u.find("Debugger console command") and not u.has("WorkshopVault.withdraw"), u.labels())
+        check("what was chosen is kept", button(u, "Start test")["enabled"] is not False, button(u, "Start test"))
+
+        broken = u.workspace / "test" / "WorkshopVault.t.sol"
+        good = broken.read_text(encoding="utf-8")
+        broken.write_text(good.replace("vault.withdraw(1000);", "vault.missing(1000);"), encoding="utf-8")
+        u.click("Start test")
+        u.until(lambda labels: any("Why the last run" in label for label in labels), 90, "the reason")
+        time.sleep(0.5)
+        u.shot("7-compile-error")
+        check("a compile error is shown in the form", "missing" in (u.value("Why the last run did not start") or ""), u.value("Why the last run did not start"))
+        broken.write_text(good, encoding="utf-8")
+        u.click("Start test")
+        u.wait("Paused at", 90)
+        check("Start works again after it", u.has("Paused at WorkshopVault.t.sol:21"))
+        u.click("Stop and close")
+        u.until(lambda labels: "Debug a Foundry test" in labels, 30, "the form")
+
+    session(options, "test-debugger", body, sources=workshop)
+
+
+def menus(options):
+    """Every row of the Panels and View menus that can be clicked changes the page."""
+    def body(u):
+        def state():
+            return sorted((item["label"], round(item["x"]), round(item["y"])) for item in u.shown())
+
+        def rows(menu):
+            closed = {(item["label"], round(item["y"])) for item in u.shown() if item["role"] == "Button"}
+            u.click(menu)
+            time.sleep(0.2)
+            found = [item for item in u.shown() if item["role"] == "Button" and (item["label"], round(item["y"])) not in closed]
+            u.shot(f"{menu.lower()}-{page.lower()}")
+            u.key("esc")
+            time.sleep(0.2)
+            return found
+
+        u.wait("Deploy SimpleVault", 120)
+        u.deploy()
+        for page in ("Contracts", "Explorer", "Converter", "Macros", "Debugger"):
+            u.click(page)
+            time.sleep(0.6)
+            for menu in ("Panels", "View"):
+                for row in rows(menu):
+                    if row["enabled"] is False or row["label"].endswith("%") or "layout" in row["label"].lower():
+                        continue
+
+                    def choose():
+                        # By position: the page can have a button of the same name.
+                        u.click(menu)
+                        u.send("click", x=row["x"] + row["w"] / 2, y=row["y"] + row["h"] / 2)
+                        time.sleep(0.6)
+
+                    before = state()
+                    choose()
+                    check(f"{page}: {menu} > {row['label']} does something", state() != before, u.labels()[-12:])
+                    choose()
+                    check(f"{page}: and undoes it", state() == before, sorted(set(state()) ^ set(before))[:8])
+
+    session(options, "menus", body)
+
+
 def complete(options):
     """Tab in both debugger consoles: commands, variables, mapping keys, breakpoints."""
     def tools(u, prompt):
@@ -537,6 +755,18 @@ def complete(options):
         check("an account's name finds its address", line == "p balanceOf[0x70997970C51812dc3A010C7d01b50e0d17dc79C8]" and not found, (line, found))
         line, found = tab("find ss")
         check("only opcodes ahead are offered", line == "find SSTORE" and not found, (line, found))
+        line, found = tab("b withd")
+        check("a function's name finds it", line == "b SimpleVault.withdraw", (line, found))
+        line, found = tab("b depo")
+        u.key("enter")
+        time.sleep(0.5)
+        check("a function takes a breakpoint", u.has("Break in SimpleVault.deposit, entered 1×."), u.labels())
+        for command in ("goto 1", "c"):
+            u.fill(prompt, command)
+            u.key("enter")
+            time.sleep(0.5)
+        check("Continue stops where it is entered", any("function deposit" in item["label"] and item["y"] > 0 for item in u.shown()), u.labels())
+        u.shot("function")
         tab("b ")
         u.key("down")
         u.key("enter")
@@ -545,24 +775,19 @@ def complete(options):
         u.key("esc")
         check("Escape closes the list", found and not rows() and u.value(prompt) == "s", (found, u.value(prompt)))
         u.key("up")
-        check("the arrows still recall commands", u.value(prompt).startswith("p balanceOf[0xf39F"), u.value(prompt))
+        check("the arrows still recall commands", u.value(prompt) == "c", u.value(prompt))
 
     def test(u):
         rows, tab = tools(u, "Debugger console command")
         u.wait("Deploy WorkshopVault", 120)
         u.click("Debugger")
         u.click("Foundry test or capture")
-        u.menu("Panels", "Test debugger layout")
-        time.sleep(0.6)
-        u.click("Session")
-        u.click("Foundry test")
-        time.sleep(0.4)
-        # The first match of each name is its caption.
-        u.fill("Target .sol", "test/WorkshopVault.t.sol", nth=1)
-        u.fill("Test match (optional)", "testWithdraw", nth=1)
-        u.click("Confirm local code trust")
-        u.click("Start Foundry test")
-        u.wait("Debugger paused", 60)
+        time.sleep(0.5)
+        u.click("test/WorkshopVault.t.sol")
+        u.click("testWithdraw")
+        u.click("I trust this project. The test runs code on this computer.")
+        u.click("Start test")
+        u.wait("Paused at", 60)
         line, found = tab("p v")
         check("the test debugger offers state variables", line == "p vault" and not found, (line, found))
         line, found = tab("b ")
@@ -922,7 +1147,7 @@ def demo(options):
     session(options, "demo", body, sources=sources)
 
 
-FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, complete, macros, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, debugger_views, test_debugger, menus, complete, macros, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():

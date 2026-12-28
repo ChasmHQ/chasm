@@ -60,7 +60,7 @@ impl PaneKind {
             // Short and distinct: these sit side by side in narrow pane headers.
             Self::DebugCode => "Code",
             Self::DebugInspector => "Variables",
-            Self::DebugInspection => "Stack and memory",
+            Self::DebugInspection => "State",
             Self::DebugSession => "Session",
             Self::Console => "Console",
             Self::Logs => "Logs",
@@ -215,6 +215,7 @@ impl Layout {
                 (PaneKind::DebugInspector, Zone::Right),
                 (PaneKind::DebugInspection, Zone::Right),
                 (PaneKind::DebugSession, Zone::Right),
+                (PaneKind::CallResult, Zone::Right),
                 (PaneKind::Console, Zone::Bottom),
                 (PaneKind::Logs, Zone::Bottom),
                 (PaneKind::Jobs, Zone::Bottom),
@@ -224,6 +225,7 @@ impl Layout {
                 (PaneKind::TraceOps, Zone::Left),
                 (PaneKind::Document, Zone::Center),
                 (PaneKind::TraceState, Zone::Right),
+                (PaneKind::CallResult, Zone::Right),
                 (PaneKind::TraceConsole, Zone::Bottom),
                 (PaneKind::Logs, Zone::Bottom),
                 (PaneKind::Jobs, Zone::Bottom),
@@ -232,6 +234,7 @@ impl Layout {
                 (PaneKind::Navigation, Zone::Left),
                 (PaneKind::Investigation, Zone::Center),
                 (PaneKind::Document, Zone::Center),
+                (PaneKind::CallResult, Zone::Right),
                 (PaneKind::Console, Zone::Bottom),
                 (PaneKind::Logs, Zone::Bottom),
                 (PaneKind::Jobs, Zone::Bottom),
@@ -249,6 +252,12 @@ impl Layout {
             }
             let _ = layout.select(Zone::Left, &PaneId::new(PaneKind::TraceOps, None));
             let _ = layout.select(Zone::Bottom, &PaneId::new(PaneKind::TraceConsole, None));
+        }
+        if preset == Preset::Debugging {
+            layout.bottom_height = 170.0;
+            for kind in [PaneKind::Logs, PaneKind::Jobs] {
+                let _ = layout.hide(&PaneId::new(kind, None));
+            }
         }
         if preset == Preset::Contracts {
             for kind in [PaneKind::Console, PaneKind::Logs, PaneKind::Jobs] {

@@ -1,6 +1,9 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Notice after a run was closed as asked.
+pub const CLOSED: &str = "Session closed.";
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -84,6 +87,9 @@ pub struct Snapshot {
     pub fork: Value,
     #[serde(default)]
     pub breakpoints: Value,
+    /// `Contract.function` names that take a breakpoint. Older workers send none.
+    #[serde(default)]
+    pub functions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -145,6 +151,15 @@ pub enum Acceptance {
 }
 
 impl DebugSession {
+    /// Whether there is a run to show. Before it, and after it is closed, the form is shown.
+    pub fn on_screen(&self) -> bool {
+        match self.phase {
+            Phase::Running | Phase::Paused | Phase::Finished => true,
+            // A restart prepares the same session again.
+            Phase::Preparing => self.envelope.as_ref().is_some_and(|envelope| envelope.generation > 1),
+            _ => false,
+        }
+    }
     pub fn can_start(&self) -> bool {
         !self.pending
             && matches!(self.phase, Phase::Idle | Phase::Cancelled)
@@ -428,11 +443,7 @@ impl DebugSession {
             Ok(()) => {
                 self.recovery_request = None;
                 self.phase = Phase::Cancelled;
-                self.notice = if self.snapshot.is_some() {
-                    "Worker cancelled. Last snapshot retained for inspection."
-                } else {
-                    "Worker cancelled. No snapshot is available."
-                }.into();
+                self.notice = CLOSED.into();
             }
             Err(error) => {
                 self.phase = Phase::Cancelling;
@@ -454,7 +465,7 @@ impl DebugSession {
         self.inspector_tab = tab.clamp(0, 2);
     }
     pub fn select_inspection(&mut self, tab: i32) {
-        self.inspect_tab = tab.clamp(0, 6);
+        self.inspect_tab = tab.clamp(0, 7);
     }
 }
 
@@ -617,7 +628,7 @@ mod tests {
             assert_eq!(session.phase, Phase::Cancelled);
             assert!(session.snapshot.is_none());
             assert!(!session.current_snapshot);
-            assert!(session.notice.contains("No snapshot"));
+            assert!(session.notice == CLOSED && session.snapshot.is_none());
             assert_eq!(session.accept(&command, &envelope("a", 4, "paused")).unwrap(), Acceptance::Ignored);
             assert!(session.snapshot.is_none());
             assert!(session.can_start());

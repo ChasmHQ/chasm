@@ -26,6 +26,7 @@ pub(super) fn render(ui: &MainWindow, state: &DesktopState) {
     let data = ui.global::<AppData>();
     data.set_zoom_percent((state.zoom * 100.0).round() as i32);
     data.set_activity(state.activity);
+    data.set_debugger_mode(state.debugger_mode);
     data.set_workspace_path(state.workspace.display().to_string().trim_start_matches("\\\\?\\").into());
     data.set_workspace_ready(state.workspace_ready);
     data.set_startup_screen(state.startup_screen);
@@ -39,7 +40,8 @@ pub(super) fn render(ui: &MainWindow, state: &DesktopState) {
     data.set_pending_keystore_delete(state.pending_keystore_delete.as_ref().map(|pending| pending.name().to_string()).unwrap_or_default().into());
     data.set_pending_keystore_path(state.pending_keystore_delete.as_ref().map(|pending| pending.path().display().to_string().trim_start_matches(r"\\?\").to_string()).unwrap_or_default().into());
     data.set_sidebar_width(state.sidebar_width);
-    data.set_sidebar_collapsed(state.sidebar_collapsed);
+    data.set_sidebar_shown(panels::sidebar_shown(state));
+    data.set_sidebar_available(panels::sidebar_available(state));
     data.set_call_status(state.operation_status(Operation::Call).into());
     data.set_storage_status(state.operation_status(Operation::Storage).into());
     data.set_explorer_status(state.operation_status(Operation::Explorer).into());

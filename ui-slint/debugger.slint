@@ -1,13 +1,23 @@
 import { LineEdit } from "line-edit.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
-import { DockTab, IconButton, Theme } from "theme.slint";
+import { ActionControl, DockTab, IconButton, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
 
 export struct CodeRow { position: string, text: string, current: bool }
 export struct ExecStat { label: string, value: string }
 
 export global DebugData {
-    in-out property <int> launch-mode: 0;
+    in-out property <int> launch-mode: 1;
+    // The form shows instead of the panes: nothing has been started yet, or it was closed.
+    in property <bool> launch-form: true;
+    in property <bool> can-launch;
+    // What the form still needs before Start; empty when nothing is missing.
+    in property <string> start-block;
+    in property <string> launch-error;
+    // Where the run stands, for example "Paused at Vault.sol:42".
+    in property <string> headline;
+    in property <[string]> test-files;
+    in property <[string]> tests;
     in-out property <string> foundry-target;
     in-out property <string> foundry-match;
     in-out property <bool> foundry-trusted: false;
@@ -35,6 +45,11 @@ export global DebugData {
     in property <string> frames-text;
     in property <string> locals-text;
     in property <string> arguments-text;
+    // What the panes show; the `-text` ones above and below are the API's.
+    in property <string> locals-view;
+    in property <string> arguments-view;
+    in property <string> calls-view;
+    in property <string> stack-view;
     in property <string> inspect-text;
     in property <string> stack-text;
     in property <string> memory-text;
@@ -57,8 +72,7 @@ export global DebugData {
     in property <int> code-mode;
     in property <int> inspector-tab;
     in property <int> inspect-tab;
-    in-out property <int> workspace-tab: 0;
-    in-out property <bool> show-dock: false;
+    in-out property <int> session-tab: 0;
     in property <[CodeRow]> code-rows;
     in property <[ExecStat]> execution;
     // `File.sol:LINE` of the paused source line; empty when paused on bytecode only.
@@ -150,14 +164,17 @@ component DebugOutput inherits TextEdit {
 
 export component DebugCodePane inherits Rectangle {
     private property <int> code-revision: DebugData.code-revision;
-    changed code-revision => { self.follow-pc(); }
+    private property <int> settled;
+    changed code-revision => { self.settled = 0; self.follow-pc(); }
     changed height => { self.follow-pc(); }
     function follow-pc() {
         if DebugData.current-code-index >= 0 {
-            code-list.content-y = -max(0px, DebugData.current-code-index * 1.5rem - code-list.visible-height / 2);
+            let rows = code-list.visible-height / 1.5rem;
+            code-list.content-y = -1.5rem * max(0, min(ceil(DebugData.code-rows.length - rows), round(DebugData.current-code-index - rows / 2)));
         }
     }
-    Timer { interval: 30ms; running: true; triggered => { root.follow-pc(); self.running = false; } }
+    // The list gets its height and rows over the first frames; follow the line until they settle.
+    Timer { interval: 30ms; running: root.settled < 10; triggered => { root.settled += 1; root.follow-pc(); } }
     min-width: 0px;
     min-height: 0px;
     background: Theme.panel;
@@ -183,8 +200,8 @@ export component DebugCodePane inherits Rectangle {
             height: Theme.control-height;
             spacing: 0.25rem;
             padding-left: 0.25rem;
-            if DebugData.code-mode == 0: DebugField { draft-id: "source-start"; label: "Source start"; enabled: DebugData.can-command; text <=> DebugData.source-start; }
-            if DebugData.code-mode == 1: DebugField { draft-id: "around-pc"; label: "Around PC"; enabled: DebugData.can-command; text <=> DebugData.around-pc; }
+            if DebugData.code-mode == 0: DebugField { draft-id: "source-start"; label: "Go to line"; enabled: DebugData.can-command; text <=> DebugData.source-start; }
+            if DebugData.code-mode == 1: DebugField { draft-id: "around-pc"; label: "Go to PC"; enabled: DebugData.can-command; text <=> DebugData.around-pc; }
             IconButton { icon: @image-url("icons/search.svg"); label: "Read window"; short-label: "Read"; enabled: DebugData.has-snapshot && DebugData.can-command; clicked => { DebugLogic.read-window(); } }
             IconButton { icon: @image-url("icons/search.svg"); label: "Back to PC"; short-label: "PC"; enabled: DebugData.current-code-index >= 0; clicked => { root.follow-pc(); } }
         }
@@ -201,7 +218,7 @@ export component DebugCodePane inherits Rectangle {
                 x: 0.5rem;
                 y: 0.5rem;
                 width: max(0px, parent.width - 1rem);
-                text: DebugData.has-snapshot ? "No code window reported. Read a source line or PC window." : "No snapshot available. Check debugger status.";
+                text: DebugData.has-snapshot ? "No source here. Disassembly shows the instructions." : "Nothing to show yet.";
                 color: Theme.muted;
             }
             code-list := ListView {
@@ -262,16 +279,16 @@ export component DebugInspectorPane inherits Rectangle {
             vertical-scrollbar-policy: always-off;
             inspector-controls := HorizontalLayout {
                 alignment: start;
-                DockTab { label: "Frames"; selected: DebugData.inspector-tab == 0; clicked => { DebugLogic.inspector-tab(0); } }
-                DockTab { label: "Locals"; selected: DebugData.inspector-tab == 1; clicked => { DebugLogic.inspector-tab(1); } }
-                DockTab { label: "Arguments"; selected: DebugData.inspector-tab == 2; clicked => { DebugLogic.inspector-tab(2); } }
+                DockTab { label: "Locals"; selected: DebugData.inspector-tab == 0; clicked => { DebugLogic.inspector-tab(0); } }
+                DockTab { label: "Arguments"; selected: DebugData.inspector-tab == 1; clicked => { DebugLogic.inspector-tab(1); } }
+                DockTab { label: "Calls"; selected: DebugData.inspector-tab == 2; clicked => { DebugLogic.inspector-tab(2); } }
             }
         }
         Rectangle {
             min-width: 0px; min-height: 0px; vertical-stretch: 1;
-            DebugOutput { visible: DebugData.inspector-tab == 0; width: parent.width; height: parent.height; accessible-label: "Frames"; text: DebugData.frames-text; }
-            DebugOutput { visible: DebugData.inspector-tab == 1; width: parent.width; height: parent.height; accessible-label: "Locals"; text: DebugData.locals-text; }
-            DebugOutput { visible: DebugData.inspector-tab == 2; width: parent.width; height: parent.height; accessible-label: "Arguments"; text: DebugData.arguments-text; }
+            DebugOutput { visible: DebugData.inspector-tab == 2; width: parent.width; height: parent.height; accessible-label: "Calls"; text: DebugData.calls-view; }
+            DebugOutput { visible: DebugData.inspector-tab == 0; width: parent.width; height: parent.height; accessible-label: "Locals"; text: DebugData.locals-view; }
+            DebugOutput { visible: DebugData.inspector-tab == 1; width: parent.width; height: parent.height; accessible-label: "Arguments"; text: DebugData.arguments-view; }
         }
     }
 }
@@ -298,7 +315,7 @@ export component DebugInspectionPane inherits Rectangle {
                 DockTab { label: "Calldata"; selected: DebugData.inspect-tab == 3; clicked => { DebugLogic.inspect-tab(3); } }
                 DockTab { label: "Logs"; selected: DebugData.inspect-tab == 4; clicked => { DebugLogic.inspect-tab(4); } }
                 DockTab { label: "Gas"; selected: DebugData.inspect-tab == 5; clicked => { DebugLogic.inspect-tab(5); } }
-                DockTab { label: "Last-stop diff"; selected: DebugData.inspect-tab == 6; clicked => { DebugLogic.inspect-tab(6); } }
+                DockTab { label: "Changes"; selected: DebugData.inspect-tab == 6; clicked => { DebugLogic.inspect-tab(6); } }
                 DockTab { label: "Output"; selected: DebugData.inspect-tab == 7; clicked => { DebugLogic.inspect-tab(7); } }
             }
         }
@@ -312,7 +329,7 @@ export component DebugInspectionPane inherits Rectangle {
         }
         Rectangle {
             min-width: 0px; min-height: 0px; vertical-stretch: 1;
-            DebugOutput { visible: DebugData.inspect-tab == 0; width: parent.width; height: parent.height; accessible-label: "Debugger stack"; text: DebugData.stack-text; }
+            DebugOutput { visible: DebugData.inspect-tab == 0; width: parent.width; height: parent.height; accessible-label: "Debugger stack"; text: DebugData.stack-view; }
             DebugOutput { visible: DebugData.inspect-tab == 1; width: parent.width; height: parent.height; accessible-label: "Debugger memory"; text: DebugData.memory-text; }
             DebugOutput { visible: DebugData.inspect-tab == 2; width: parent.width; height: parent.height; accessible-label: "Debugger storage"; text: DebugData.storage-text; }
             DebugOutput { visible: DebugData.inspect-tab == 3; width: parent.width; height: parent.height; accessible-label: "Debugger calldata"; text: DebugData.calldata-text; }
@@ -324,13 +341,138 @@ export component DebugInspectionPane inherits Rectangle {
     }
 }
 
+// One choice of a short list in the form.
+component PickRow inherits ActionControl {
+    checkable: true;
+    height: Theme.row-height;
+    min-width: 0px;
+    border-radius: Theme.radius;
+    HorizontalLayout {
+        padding-left: 0.625rem; padding-right: 0.625rem; spacing: 0.5rem;
+        Text { width: 0.875rem; text: root.selected ? "✓" : ""; color: Theme.accent; font-size: 0.75rem; vertical-alignment: center; accessible-role: none; }
+        Text { text: root.label; color: root.enabled ? Theme.text : Theme.faint; font-size: 0.8125rem; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; accessible-role: none; }
+    }
+}
+
+component FormLabel inherits Text {
+    color: Theme.muted;
+    font-size: 0.75rem;
+}
+
+component TrustBox inherits ActionControl {
+    checkable: true;
+    height: Theme.control-height;
+    min-width: 0px;
+    transparent-background: true;
+    HorizontalLayout {
+        padding-left: 0.125rem; spacing: 0.5rem;
+        Rectangle {
+            width: 1rem;
+            Rectangle {
+                width: 1rem; height: 1rem; y: (parent.height - self.height) / 2;
+                border-width: 1px; border-radius: 2px;
+                border-color: root.selected ? Theme.accent : Theme.edge;
+                background: root.selected ? Theme.accent : Theme.inset;
+                if root.selected: Text { width: parent.width; height: parent.height; text: "✓"; color: Theme.accent-ink; font-size: 0.75rem; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+            }
+        }
+        Text { text: root.label; color: root.enabled ? Theme.text : Theme.faint; font-size: 0.8125rem; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; accessible-role: none; }
+    }
+}
+
+/// What the test debugger shows until a run starts and after it is closed.
+export component DebugLaunchForm inherits Rectangle {
+    private property <bool> more: false;
+    min-width: 0px; min-height: 0px;
+    background: Theme.canvas;
+    function choose-file(file: string) {
+        DebugData.foundry-target = file;
+        DebugData.foundry-match = "";
+        DebugLogic.launch-edited();
+    }
+    ScrollView {
+        width: parent.width; height: parent.height;
+        content-width: self.visible-width; horizontal-scrollbar-policy: always-off;
+        HorizontalLayout {
+            alignment: center;
+            padding: 1.5rem;
+            VerticalLayout {
+                width: min(36rem, max(0px, root.width - 3rem));
+                spacing: 0.75rem; alignment: start;
+                SelectableText { text: DebugData.launch-mode == 1 ? "Debug a Foundry test" : DebugData.launch-mode == 2 ? "Debug a saved capture" : "Debug the built-in example"; font-size: 1rem; font-weight: 600; }
+                HorizontalLayout {
+                    alignment: start; spacing: 0.25rem;
+                    DockTab { label: "Foundry test"; selected: DebugData.launch-mode == 1; enabled: DebugData.can-launch; clicked => { DebugData.launch-mode = 1; DebugLogic.launch-edited(); } }
+                    DockTab { label: "Saved capture"; selected: DebugData.launch-mode == 2; enabled: DebugData.can-launch; clicked => { DebugData.launch-mode = 2; DebugLogic.launch-edited(); } }
+                    DockTab { label: "Built-in example"; selected: DebugData.launch-mode == 0; enabled: DebugData.can-launch; clicked => { DebugData.launch-mode = 0; DebugLogic.launch-edited(); } }
+                }
+                if DebugData.launch-mode == 1: VerticalLayout {
+                    spacing: 0.375rem;
+                    DebugLaunchField { label: "Test file"; enabled: DebugData.can-launch; text <=> DebugData.foundry-target; }
+                    if DebugData.test-files.length == 0: SelectableText { text: "No .t.sol file was found in this project. Type the path of a test file."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+                    if DebugData.test-files.length > 0: ListView {
+                        height: min(DebugData.test-files.length, 6) * Theme.row-height;
+                        for file in DebugData.test-files: PickRow { label: file; selected: DebugData.foundry-target == file; enabled: DebugData.can-launch; clicked => { root.choose-file(file); } }
+                    }
+                    if DebugData.tests.length > 0: FormLabel { text: "Test"; }
+                    if DebugData.tests.length > 0: PickRow { label: "All tests in this file"; selected: DebugData.foundry-match == ""; enabled: DebugData.can-launch; clicked => { DebugData.foundry-match = ""; DebugLogic.launch-edited(); } }
+                    if DebugData.tests.length > 0: ListView {
+                        height: min(DebugData.tests.length, 6) * Theme.row-height;
+                        for test in DebugData.tests: PickRow { label: test; selected: DebugData.foundry-match == test; enabled: DebugData.can-launch; clicked => { DebugData.foundry-match = test; DebugLogic.launch-edited(); } }
+                    }
+                    TrustBox { label: "I trust this project. The test runs code on this computer."; selected: DebugData.foundry-trusted; enabled: DebugData.can-launch; clicked => { DebugData.foundry-trusted = !DebugData.foundry-trusted; DebugLogic.launch-edited(); } }
+                    HorizontalLayout {
+                        alignment: start;
+                        DockTab { label: root.more ? "Fewer options" : "More options"; selected: root.more; clicked => { root.more = !root.more; } }
+                    }
+                    if root.more: VerticalLayout {
+                        spacing: 0.375rem;
+                        DebugLaunchField { label: "Test name contains"; enabled: DebugData.can-launch; text <=> DebugData.foundry-match; }
+                        DebugLaunchField { label: "Breakpoints"; enabled: DebugData.can-launch; text <=> DebugData.foundry-breakpoints; }
+                        SelectableText { text: "Separate them with commas: Vault.sol:42, Vault.deposit or *0x1a4."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+                        HorizontalLayout {
+                            alignment: start; spacing: 0.25rem;
+                            DockTab { label: "Pause at the test's first line"; selected: !DebugData.foundry-run-to-break; enabled: DebugData.can-launch; clicked => { DebugData.foundry-run-to-break = false; DebugLogic.launch-edited(); } }
+                            DockTab { label: "Run to the first breakpoint"; selected: DebugData.foundry-run-to-break; enabled: DebugData.can-launch; clicked => { DebugData.foundry-run-to-break = true; DebugLogic.launch-edited(); } }
+                        }
+                    }
+                }
+                if DebugData.launch-mode == 2: VerticalLayout {
+                    spacing: 0.375rem;
+                    if DebugData.saved-captures.length == 0: SelectableText { text: "No captures are saved in this project (.chasm/captures)."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
+                    for name in DebugData.saved-captures: HorizontalLayout {
+                        spacing: 0.375rem;
+                        Text { text: name; color: Theme.text; font-family: "Cascadia Mono"; font-size: 0.75rem; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+                        IconButton { icon: @image-url("icons/play.svg"); label: "Open"; enabled: DebugData.can-start; clicked => { DebugLogic.open-capture(name); } }
+                    }
+                    if DebugData.capture-status != "": SelectableText { text: DebugData.capture-status; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                    HorizontalLayout {
+                        alignment: start;
+                        DockTab { label: root.more ? "Fewer options" : "More options"; selected: root.more; clicked => { root.more = !root.more; } }
+                    }
+                    if root.more: DebugLaunchField { label: "Capture resource ID"; enabled: DebugData.can-launch; text <=> DebugData.capture-id; }
+                    if root.more: DebugLaunchField { label: "Build-info ID (optional)"; enabled: DebugData.can-launch; text <=> DebugData.build-info-id; }
+                }
+                if DebugData.launch-mode == 0: SelectableText { text: "A small vault that comes with Chasm. It does not use this project or its node."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                HorizontalLayout {
+                    alignment: start; spacing: 0.625rem;
+                    if DebugData.can-launch: IconButton { icon: @image-url("icons/play.svg"); label: DebugData.launch-mode == 0 ? "Start example" : DebugData.launch-mode == 1 ? "Start test" : "Start capture"; primary: self.enabled; enabled: DebugData.start-block == ""; clicked => { DebugLogic.start(); } }
+                    if !DebugData.can-launch: IconButton { icon: @image-url("icons/stop.svg"); label: "Cancel"; enabled: DebugData.can-cancel; clicked => { DebugLogic.cancel(); } }
+                    Text { text: DebugData.can-launch ? DebugData.start-block : DebugData.headline; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
+                }
+                if DebugData.launch-error != "": DebugOutput { height: 9rem; vertical-stretch: 0; wrap: word-wrap; accessible-label: "Why the last run did not start"; text: DebugData.launch-error; }
+            }
+        }
+    }
+}
+
+/// Commands of a run. The names and keys match the step debugger's.
 export component DebugToolbar inherits Rectangle {
-    // Measured in 16px text units so the tiers follow zoom: wide rows show
-    // full labels and key hints, narrower rows drop hints, then switch to
-    // short labels. Buttons never shrink below their text, so nothing overlaps.
+    // Measured in 16px text units so the tiers follow zoom: narrower rows drop
+    // the key hints, then shorten the labels.
     private property <length> text-unit: 16px * Theme.zoom;
-    private property <bool> hints: self.width >= 92 * self.text-unit;
-    private property <bool> full: self.width >= 66 * self.text-unit;
+    private property <bool> hints: self.width >= 82 * self.text-unit;
+    private property <bool> full: self.width >= 62 * self.text-unit;
     height: Theme.control-height;
     min-width: 0px;
     background: Theme.panel;
@@ -343,19 +485,18 @@ export component DebugToolbar inherits Rectangle {
             vertical-scrollbar-policy: always-off;
             commands := HorizontalLayout {
                 alignment: start; spacing: 0.25rem;
-                IconButton { icon: @image-url("icons/play.svg"); label: DebugData.launch-mode == 0 ? "Start example" : DebugData.launch-mode == 1 ? "Start Foundry test" : "Start capture"; short-label: root.full ? "" : "Start"; primary: DebugData.can-start; enabled: DebugData.can-start; clicked => { DebugLogic.start(); } }
                 IconButton { icon: @image-url("icons/play.svg"); label: "Continue"; short-label: root.full ? "" : "Go"; shortcut: root.hints ? "F5" : ""; enabled: DebugData.can-command; clicked => { DebugLogic.navigate("continue"); } }
-                IconButton { icon: @image-url("icons/call.svg"); label: "Step opcode"; short-label: root.full ? "" : "Op"; shortcut: root.hints ? "F10" : ""; enabled: DebugData.can-command; clicked => { DebugLogic.navigate("step_opcode"); } }
-                IconButton { icon: @image-url("icons/step-into.svg"); label: "Step line"; short-label: root.full ? "" : "Step"; shortcut: root.hints ? "F7" : ""; enabled: DebugData.can-command && DebugData.source-available; clicked => { DebugLogic.navigate("step_line"); } }
-                IconButton { icon: @image-url("icons/step-over.svg"); label: "Next line"; short-label: root.full ? "" : "Next"; shortcut: root.hints ? "F8" : ""; enabled: DebugData.can-command && DebugData.source-available; clicked => { DebugLogic.navigate("next_line"); } }
-                IconButton { icon: @image-url("icons/step-out.svg"); label: "Finish"; short-label: root.full ? "" : "Out"; shortcut: root.hints ? "F6" : ""; enabled: DebugData.can-command; clicked => { DebugLogic.navigate("finish"); } }
+                IconButton { icon: @image-url("icons/step-into.svg"); label: "Step into"; short-label: root.full ? "" : "Into"; shortcut: root.hints ? "F11" : ""; enabled: DebugData.can-command && DebugData.source-available; clicked => { DebugLogic.navigate("step_line"); } }
+                IconButton { icon: @image-url("icons/step-over.svg"); label: "Step over"; short-label: root.full ? "" : "Over"; shortcut: root.hints ? "F10" : ""; enabled: DebugData.can-command && DebugData.source-available; clicked => { DebugLogic.navigate("next_line"); } }
+                IconButton { icon: @image-url("icons/step-out.svg"); label: "Step out"; short-label: root.full ? "" : "Out"; shortcut: root.hints ? "Shift+F11" : ""; enabled: DebugData.can-command; clicked => { DebugLogic.navigate("finish"); } }
+                IconButton { icon: @image-url("icons/call.svg"); label: "Step instruction"; short-label: root.full ? "" : "Instr"; shortcut: root.hints ? "F7" : ""; enabled: DebugData.can-command; clicked => { DebugLogic.navigate("step_opcode"); } }
                 IconButton { icon: @image-url("icons/breakpoint.svg"); label: "Breakpoint here"; short-label: root.full ? "" : "Break"; shortcut: root.hints ? "F9" : ""; enabled: DebugData.can-command && DebugData.breakpoint-here != ""; clicked => { DebugLogic.breakpoint-here(); } }
                 IconButton { icon: @image-url("icons/restart.svg"); label: "Restart"; enabled: DebugData.restart-available; clicked => { DebugLogic.navigate("restart"); } }
-                IconButton { icon: @image-url("icons/refresh.svg"); label: "Refresh"; enabled: DebugData.can-refresh; clicked => { DebugLogic.refresh(); } }
             }
         }
+        Text { text: DebugData.headline; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; min-width: 0px; overflow: elide; }
         Rectangle { width: 1px; background: Theme.edge; horizontal-stretch: 0; }
-        IconButton { icon: @image-url("icons/stop.svg"); label: "Stop session"; short-label: "Stop"; enabled: DebugData.can-cancel; clicked => { DebugLogic.cancel(); } }
+        IconButton { icon: @image-url("icons/stop.svg"); label: "Stop and close"; enabled: DebugData.can-cancel; clicked => { DebugLogic.cancel(); } }
     }
 }
 
@@ -378,108 +519,39 @@ export component DebugEvaluationPane inherits Rectangle {
     }
 }
 
+/// Evaluation in the paused run, and what is known about the run itself.
 export component DebugSessionPane inherits Rectangle {
     min-width: 0px; min-height: 0px;
-    background: Theme.canvas;
+    background: Theme.panel;
     VerticalLayout {
         min-width: 0px; min-height: 0px;
-        SelectableText { text: "\{DebugData.phase}  \{DebugData.status}  \{DebugData.location}"; color: Theme.text; font-size: 0.75rem; wrap: word-wrap; }
-        if DebugData.notice != "" || DebugData.capability-reason != "": SelectableText { text: "\{DebugData.notice}  \{DebugData.capability-reason}"; color: Theme.accent; font-size: 0.75rem; wrap: word-wrap; }
+        if DebugData.notice != "": SelectableText { text: DebugData.notice; color: Theme.accent; font-size: 0.75rem; wrap: word-wrap; }
         HorizontalLayout {
             alignment: start;
-            DockTab { label: "Session"; selected: DebugData.workspace-tab != 3; clicked => { DebugData.workspace-tab = 4; } }
-            DockTab { label: "Evaluation"; selected: DebugData.workspace-tab == 3; clicked => { DebugData.workspace-tab = 3; } }
+            DockTab { label: "Evaluate"; selected: DebugData.session-tab == 0; clicked => { DebugData.session-tab = 0; } }
+            DockTab { label: "Details"; selected: DebugData.session-tab == 1; clicked => { DebugData.session-tab = 1; } }
         }
-        if DebugData.workspace-tab == 3: DebugEvaluationPane { vertical-stretch: 1; }
-        if DebugData.workspace-tab != 3: ScrollView {
+        if DebugData.session-tab == 0: DebugEvaluationPane { vertical-stretch: 1; }
+        if DebugData.session-tab == 1: ScrollView {
             min-width: 0px; min-height: 0px; vertical-stretch: 1;
             content-width: self.visible-width; horizontal-scrollbar-policy: always-off;
             VerticalLayout {
                 padding: Theme.pad; spacing: 0.75rem; alignment: start;
-                SelectableText { text: "What to run"; font-weight: 600; }
-                SelectableText { text: "Choose one, then press Start. A Foundry test runs local code with your user permissions."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
-                SelectableText { text: "Nothing here is saved to your project. The built-in example ships with the debugger. A Foundry run is debugged live and is gone when the session closes. Transactions and calls you debug from the Debug bar are saved to .chasm/traces and listed under Saved traces."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
-                HorizontalLayout {
-                    alignment: start; spacing: 0.25rem;
-                    DockTab { label: "Built-in example"; selected: DebugData.launch-mode == 0; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 0; DebugLogic.launch-edited(); } }
-                    DockTab { label: "Foundry test"; selected: DebugData.launch-mode == 1; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 1; DebugLogic.launch-edited(); } }
-                    DockTab { label: "Saved capture"; selected: DebugData.launch-mode == 2; enabled: DebugData.can-start; clicked => { DebugData.launch-mode = 2; DebugLogic.launch-edited(); } }
-                }
-                if DebugData.launch-mode == 0: SelectableText { text: "Built-in example: the bundled WorkshopVault fixture. Synthetic evidence only; it is not a replay of the selected project or a chain transaction."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
-                if DebugData.launch-mode == 1: VerticalLayout {
-                    spacing: 0.375rem;
-                    DebugLaunchField { label: "Target .sol"; enabled: DebugData.can-start; text <=> DebugData.foundry-target; }
-                    DebugLaunchField { label: "Test match (optional)"; enabled: DebugData.can-start; text <=> DebugData.foundry-match; }
-                    DebugLaunchField { label: "Breakpoints (optional)"; enabled: DebugData.can-start; text <=> DebugData.foundry-breakpoints; }
-                    SelectableText { text: "Comma separated: Vault.sol:42, *0x1a4 or a function name. They are set before the test's first step."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: start; spacing: 0.25rem;
-                        DockTab { label: "Pause at the test's first line"; selected: !DebugData.foundry-run-to-break; enabled: DebugData.can-start; clicked => { DebugData.foundry-run-to-break = false; DebugLogic.launch-edited(); } }
-                        DockTab { label: "Run to the first breakpoint"; selected: DebugData.foundry-run-to-break; enabled: DebugData.can-start; clicked => { DebugData.foundry-run-to-break = true; DebugLogic.launch-edited(); } }
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        IconButton { icon: @image-url("icons/check.svg"); label: DebugData.foundry-trusted ? "Trusted for this launch" : "Confirm local code trust"; checkable: true; selected: DebugData.foundry-trusted; enabled: DebugData.can-start; clicked => { DebugData.foundry-trusted = !DebugData.foundry-trusted; DebugLogic.launch-edited(); } }
-                    }
-                }
-                if DebugData.launch-mode == 2: VerticalLayout {
-                    spacing: 0.375rem;
-                    DebugLaunchField { label: "Capture resource ID"; enabled: DebugData.can-start; text <=> DebugData.capture-id; }
-                    DebugLaunchField { label: "Build-info ID (optional)"; enabled: DebugData.can-start; text <=> DebugData.build-info-id; }
-                    if DebugData.saved-captures.length > 0: SelectableText { text: "Saved in this project (.chasm/captures)"; color: Theme.muted; font-size: 0.75rem; }
-                    for name in DebugData.saved-captures: HorizontalLayout {
-                        spacing: 0.375rem;
-                        Text { text: name; color: Theme.text; font-family: "Cascadia Mono"; font-size: 0.75rem; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
-                        IconButton { icon: @image-url("icons/play.svg"); label: "Open"; enabled: DebugData.can-start; clicked => { DebugLogic.open-capture(name); } }
-                    }
-                }
+                if DebugData.launch-summary != "": SelectableText { text: DebugData.launch-summary; font-size: 0.75rem; wrap: word-wrap; }
+                if DebugData.capability-reason != "": SelectableText { text: DebugData.capability-reason; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                SelectableText { text: "Baseline: \{DebugData.baseline}"; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                SelectableText { text: DebugData.outcome; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                SelectableText { text: DebugData.completion; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                SelectableText { text: DebugData.divergence; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
+                SelectableText { text: "This debugger follows Ethereum mainnet rules only. For other networks use the step debugger."; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
                 HorizontalLayout {
                     alignment: start; spacing: 0.375rem;
-                    IconButton { icon: @image-url("icons/save.svg"); label: "Save capture"; enabled: DebugData.can-command; clicked => { DebugLogic.save-capture(); } }
+                    IconButton { icon: @image-url("icons/save.svg"); label: "Save capture"; enabled: DebugData.can-command && DebugData.launch-mode == 2; clicked => { DebugLogic.save-capture(); } }
+                    IconButton { icon: @image-url("icons/refresh.svg"); label: "Refresh"; enabled: DebugData.can-refresh; clicked => { DebugLogic.refresh(); } }
                 }
+                if DebugData.launch-mode != 2: SelectableText { text: "Only a replay of a chain transaction can be saved as a capture."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                 if DebugData.capture-status != "": SelectableText { text: DebugData.capture-status; color: Theme.muted; font-size: 0.75rem; wrap: word-wrap; }
-                if DebugData.launch-summary != "": SelectableText { text: DebugData.launch-summary; color: Theme.accent; font-size: 0.75rem; wrap: word-wrap; }
-                Rectangle { height: 1px; background: Theme.line; }
-                SelectableText { text: "Session identity and validation"; font-weight: 600; }
-                SelectableText { text: "Baseline: \{DebugData.baseline}"; wrap: word-wrap; }
-                SelectableText { text: DebugData.outcome; wrap: word-wrap; }
-                SelectableText { text: DebugData.completion; wrap: word-wrap; }
-                SelectableText { text: DebugData.divergence; wrap: word-wrap; }
-                SelectableText { text: "The test debugger follows Ethereum mainnet rules only. For other networks use the step debugger."; color: Theme.muted; wrap: word-wrap; }
-                SelectableText { text: "Offline WorkshopVault is synthetic. Receipt agreement is not consensus proof. Last-stop diff is bounded inspection, not a reverse-execution timeline. Historical replay remains Ethereum mainnet Cancun only; arbitrary Anvil reconstruction is unavailable."; color: Theme.muted; wrap: word-wrap; }
             }
-        }
-    }
-}
-
-export component DebuggerWorkspace inherits Rectangle {
-    min-width: 0px;
-    min-height: 0px;
-    background: Theme.canvas;
-    VerticalLayout {
-        spacing: 2 * Theme.unit;
-        DebugToolbar { }
-        SelectableText { text: "\{DebugData.phase}  \{DebugData.status}  \{DebugData.location}"; color: Theme.text; font-size: 0.75rem; wrap: no-wrap; overflow: elide; min-width: 0px; }
-        if DebugData.notice != "" || DebugData.capability-reason != "": SelectableText { text: "\{DebugData.notice}  \{DebugData.capability-reason}"; color: Theme.accent; font-size: 0.75rem; wrap: no-wrap; overflow: elide; min-width: 0px; }
-        HorizontalLayout {
-            alignment: start;
-            DockTab { label: "Code"; selected: DebugData.workspace-tab == 0; clicked => { DebugData.workspace-tab = 0; } }
-            DockTab { label: "Variables"; selected: DebugData.workspace-tab == 1; clicked => { DebugData.workspace-tab = 1; } }
-            DockTab { label: "Stack and memory"; selected: DebugData.workspace-tab == 2; clicked => { DebugData.workspace-tab = 2; } }
-            DockTab { label: "Evaluation"; selected: DebugData.workspace-tab == 3; clicked => { DebugData.workspace-tab = 3; } }
-            DockTab { label: "Session"; selected: DebugData.workspace-tab == 4; clicked => { DebugData.workspace-tab = 4; } }
-            Rectangle { horizontal-stretch: 1; }
-            DockTab { label: "Log dock"; selected: DebugData.show-dock; clicked => { DebugData.show-dock = !DebugData.show-dock; } }
-        }
-        Rectangle {
-            min-width: 0px;
-            min-height: 0px;
-            vertical-stretch: 1;
-            DebugCodePane { visible: DebugData.workspace-tab == 0; width: parent.width; height: parent.height; }
-            DebugInspectorPane { visible: DebugData.workspace-tab == 1; width: parent.width; height: parent.height; }
-            DebugInspectionPane { visible: DebugData.workspace-tab == 2; width: parent.width; height: parent.height; }
-            DebugSessionPane { visible: DebugData.workspace-tab == 4; width: parent.width; height: parent.height; }
-            DebugEvaluationPane { visible: DebugData.workspace-tab == 3; width: parent.width; height: parent.height; }
         }
     }
 }

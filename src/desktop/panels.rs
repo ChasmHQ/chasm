@@ -1,7 +1,7 @@
 use super::investigation::Investigation;
 use super::layout::{Geometry, Layout, PaneId, PaneKind, Placement, Preset, Zone};
 use super::session::{self, DesktopState, Document};
-use super::{AppData, ContractLogic, MainWindow, PanelData, PanelLogic, PanelRow};
+use super::{AppData, ContractLogic, MainWindow, PanelData, PanelLogic, PanelMenuRow, PanelRow};
 use slint::{ComponentHandle, Model, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,8 @@ struct Registry {
     windows: HashMap<String, Floating>,
     geometries: HashMap<String, Geometry>,
     workspace_epoch: u64,
-    last_focus: Option<(i32, Option<String>)>,
+    /// Page, debugger and document that were last brought to the front.
+    last_focus: Option<(i32, i32, Option<String>)>,
     autosave_timer: slint::Timer,
     autosave: LayoutAutosave,
 }
@@ -116,6 +117,11 @@ pub fn bind(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle, inv
                     let response = PaneId::new(PaneKind::CallResult, None);
                     if layout.placement(&response).is_none() {
                         let _ = layout.ensure(response, Zone::Right);
+                    }
+                    // Older versions hid the sidebar here; `sidebar_collapsed` decides now.
+                    let sidebar = PaneId::new(PaneKind::Navigation, None);
+                    if matches!(layout.placement(&sidebar), Some(Placement::Hidden { .. })) {
+                        let _ = layout.ensure(sidebar, Zone::Left);
                     }
                     state.layout = layout;
                 }
@@ -231,7 +237,7 @@ pub fn focus_current() {
         if blocked(&state) || !state.workspace_ready {
             return;
         }
-        (state.activity, state.current_document_id())
+        (state.activity, state.debugger_mode, state.current_document_id())
     };
     if registry.borrow().last_focus.as_ref() == Some(&focus) {
         return;
@@ -240,7 +246,7 @@ pub fn focus_current() {
     {
         let mut state = state.lock().unwrap();
         let kind = if focus.0 == 4 { PaneKind::DebugCode } else { PaneKind::Document };
-        let owned = focus.1.as_ref().map(|owner| PaneId::new(PaneKind::Document, Some(owner.clone())));
+        let owned = focus.2.as_ref().map(|owner| PaneId::new(PaneKind::Document, Some(owner.clone())));
         let id = if kind == PaneKind::Document {
             owned.filter(|id| state.layout.placement(id).is_some()).unwrap_or_else(|| PaneId::new(kind, None))
         } else {
@@ -821,7 +827,8 @@ fn return_to_bank(registry: &Hosts, kind: PaneKind, owner: &str) {
     if let Some(window) = window {
         dispose(window);
     }
-    registry.borrow_mut().last_focus = Some((0, Some(owner.to_owned())));
+    let mode = state.lock().unwrap().debugger_mode;
+    registry.borrow_mut().last_focus = Some((0, mode, Some(owner.to_owned())));
     refresh_all();
 }
 
@@ -1158,6 +1165,9 @@ fn dock_panel(registry: &Hosts, key: &str, zone: i32) {
         }
         (id, next)
     };
+    if id.kind == PaneKind::Navigation {
+        show_sidebar(&mut state.lock().unwrap(), true);
+    }
     let changes_host = registry.borrow().windows.contains_key(&id.stable_key())
         || state.lock().unwrap().layout.placement(&id) != next.placement(&id);
     if changes_host {
@@ -1182,11 +1192,22 @@ fn hide_panel(registry: &Hosts, key: &str) {
             return;
         }
         let mut next = state.layout.clone();
-        if next.hide(&id).is_err() || next.validate().is_err() {
+        // The sidebar keeps its place; whether it shows is one setting, shared with the View menu.
+        let hidden = if id.kind != PaneKind::Navigation {
+            next.hide(&id)
+        } else if matches!(next.placement(&id), Some(Placement::Floating { .. })) {
+            next.close_float(&id)
+        } else {
+            Ok(())
+        };
+        if hidden.is_err() || next.validate().is_err() {
             return;
         }
         (id, next)
     };
+    if id.kind == PaneKind::Navigation {
+        show_sidebar(&mut state.lock().unwrap(), false);
+    }
     clear_wallet_for_move(registry, &id);
     let window = take_window(registry, &id);
     state.lock().unwrap().layout = next;
@@ -1209,11 +1230,7 @@ fn reset(registry: &Hosts, preset: Preset) {
         if blocked(&state) {
             return;
         }
-        let mut next = Layout::preset(preset);
-        if preset == Preset::Debugging {
-            let _ = next.hide(&PaneId::new(PaneKind::Navigation, None));
-            next.bottom_height = 170.0;
-        }
+        let next = Layout::preset(preset);
         if next.validate().is_err() {
             return;
         }
@@ -1223,7 +1240,17 @@ fn reset(registry: &Hosts, preset: Preset) {
         clear_wallet_for_move(registry, id);
     }
     let windows = ids.iter().filter_map(|id| take_window(registry, id)).collect::<Vec<_>>();
-    state.lock().unwrap().layout = next;
+    {
+        let mut state = state.lock().unwrap();
+        state.layout = next;
+        show_sidebar(&mut state, true);
+        // A debugger's layout opens that debugger.
+        match preset {
+            Preset::Debugging => state.open_debugger(1),
+            Preset::Tracing => state.open_debugger(0),
+            _ => {}
+        }
+    }
     for window in windows {
         dispose(window);
     }
@@ -1293,6 +1320,87 @@ fn save_layout(registry: &Hosts) {
     }
 }
 
+/// What the test debugger needs on screen. Code always shows: without it the
+/// page would be empty. The other panes are added once and then stay as the
+/// user left them.
+fn show_test_panes(layout: &mut Layout) {
+    let code = PaneId::new(PaneKind::DebugCode, None);
+    if !matches!(layout.placement(&code), Some(Placement::Docked { .. } | Placement::Floating { .. })) {
+        let _ = layout.ensure(code, Zone::Center);
+    }
+    let variables = PaneId::new(PaneKind::DebugInspector, None);
+    if layout.placement(&variables).is_none() {
+        for kind in [PaneKind::DebugInspector, PaneKind::DebugInspection, PaneKind::DebugSession] {
+            let _ = layout.ensure(PaneId::new(kind, None), Zone::Right);
+        }
+        let _ = layout.select(Zone::Right, &variables);
+        let _ = layout.ensure(PaneId::new(PaneKind::Console, None), Zone::Bottom);
+        layout.bottom_height = layout.bottom_height.max(170.0);
+    }
+}
+
+/// Shows or hides the sidebar and remembers it for the project.
+fn show_sidebar(state: &mut DesktopState, shown: bool) {
+    if state.sidebar_collapsed == shown {
+        state.sidebar_collapsed = !shown;
+        if let Err(error) = session::save_sidebar(&state.workspace, state.sidebar_width, state.sidebar_collapsed) {
+            state.notice = error;
+        }
+    }
+}
+
+/// View > Show sidebar. A sidebar in its own window comes back to its place.
+pub fn toggle_sidebar(state: &mut DesktopState) {
+    if !state.workspace_ready || !sidebar_available(state) {
+        return;
+    }
+    let shown = sidebar_shown(state);
+    let sidebar = PaneId::new(PaneKind::Navigation, None);
+    if !shown && matches!(state.layout.placement(&sidebar), Some(Placement::Floating { .. })) {
+        let _ = state.layout.close_float(&sidebar);
+    }
+    show_sidebar(state, !shown);
+}
+
+/// The macro builder has its own library list, so it takes the full width.
+pub fn sidebar_available(state: &DesktopState) -> bool {
+    !(state.activity == 3 && state.current_doc_kind() == 6)
+}
+
+pub fn sidebar_shown(state: &DesktopState) -> bool {
+    let sidebar = PaneId::new(PaneKind::Navigation, None);
+    displayed(state, &sidebar) && matches!(state.layout.placement(&sidebar), Some(Placement::Docked { .. }))
+}
+
+/// The panes in the Panels menu: which are in view, and why one cannot be shown here.
+fn menu_rows(state: &DesktopState) -> Vec<PanelMenuRow> {
+    let contract = usize::try_from(state.active_document).ok().and_then(|index| state.documents.get(index)).filter(|doc| doc.kind == 0);
+    let mut kinds = vec![PaneKind::Navigation, PaneKind::Document, PaneKind::CallResult, PaneKind::Storage, PaneKind::Logs, PaneKind::Jobs];
+    if state.test_debugger() && state.debug.on_screen() {
+        kinds.extend([PaneKind::DebugCode, PaneKind::DebugInspector, PaneKind::DebugInspection, PaneKind::DebugSession, PaneKind::Console]);
+    }
+    kinds
+        .into_iter()
+        .map(|kind| {
+            let reason = match kind {
+                PaneKind::Navigation if !sidebar_available(state) => "not on this page",
+                PaneKind::Document | PaneKind::CallResult | PaneKind::Storage if state.activity == 4 => "not in the debugger",
+                PaneKind::CallResult if contract.is_none_or(|doc| doc.contract_view.target.is_none()) => "open a deployed contract",
+                PaneKind::Storage if contract.is_none() => "open a contract",
+                _ => "",
+            };
+            let key = PaneId::new(kind, None).stable_key();
+            let shown = reason.is_empty()
+                && resolve(state, &key).is_some_and(|id| match state.layout.placement(&id) {
+                    Some(Placement::Docked { zone }) => displayed(state, &id) && zone_projection(state, *zone).active == id.stable_key(),
+                    Some(Placement::Floating { .. }) => true,
+                    _ => false,
+                });
+            PanelMenuRow { id: key.into(), label: kind.title().into(), reason: reason.into(), shown }
+        })
+        .collect()
+}
+
 /// Called from the GUI thread after every state mutation.
 pub fn refresh_all() {
     let registry = HOSTS.with(|hosts| hosts.borrow().clone());
@@ -1312,6 +1420,9 @@ pub fn refresh_all() {
         if active {
             let mut layout = state.layout.clone();
             retain_live_owners(&mut layout, &state);
+            if state.workspace_ready && state.test_debugger() {
+                show_test_panes(&mut layout);
+            }
             state.layout = layout;
         }
         (
@@ -1390,30 +1501,27 @@ fn side_response(state: &DesktopState, doc: &Document) -> bool {
 }
 
 fn displayed(state: &DesktopState, id: &PaneId) -> bool {
-    // Debugger panes belong to the Debugger activity; elsewhere they would only
-    // add a second tab strip above the document.
-    if matches!(id.kind, PaneKind::DebugCode | PaneKind::DebugInspector | PaneKind::DebugInspection | PaneKind::DebugSession)
-        && state.activity != 4
-    {
+    // Each debugger shows its own panes and no other page's document. The test
+    // debugger has some only while there is a run; before it, its form is shown.
+    if matches!(id.kind, PaneKind::DebugCode | PaneKind::DebugInspector | PaneKind::DebugInspection | PaneKind::DebugSession | PaneKind::Console) {
+        return state.test_debugger() && state.debug.on_screen();
+    }
+    if matches!(id.kind, PaneKind::Document | PaneKind::CallResult | PaneKind::Storage) && state.activity == 4 {
         return false;
     }
-    // The macro builder has its own library list, so it takes the full width.
-    if id.kind == PaneKind::Navigation && state.activity == 3 && state.current_doc_kind() == 6 {
-        return false;
+    if id.kind == PaneKind::Navigation {
+        return !state.sidebar_collapsed && sidebar_available(state);
     }
     // Investigation lives in the Explorer tab once a project is open.
     if id.kind == PaneKind::Investigation && state.workspace_ready {
         return false;
     }
-    // Docked trace panes belong to the Debugger; elsewhere they would
+    // Docked trace panes belong to the step debugger; elsewhere they would
     // show an empty trace next to unrelated work.
-    if matches!(id.kind, PaneKind::TraceOps | PaneKind::TraceState | PaneKind::TraceConsole) && state.activity != 4 {
-        return false;
+    if matches!(id.kind, PaneKind::TraceOps | PaneKind::TraceState | PaneKind::TraceConsole) {
+        return state.activity == 4 && state.debugger_mode == 0;
     }
     if id.kind == PaneKind::CallResult && id.owner.is_none() {
-        if state.activity == 4 {
-            return false;
-        }
         return usize::try_from(state.active_document)
             .ok()
             .and_then(|index| state.documents.get(index))
@@ -1564,6 +1672,10 @@ fn render_host(ui: &MainWindow, state: &DesktopState, pane: Option<&PaneId>) {
     let data = ui.global::<PanelData>();
     update_viewport(ui, state.zoom);
     data.set_blocked(blocked(state));
+    let rows = menu_rows(state);
+    if !data.get_menu().iter().eq(rows.iter().cloned()) {
+        data.set_menu(super::model(rows));
+    }
     data.set_console_text(state.console.transcript_text().into());
     data.set_console_scroll_y(state.console.scroll_y);
     data.set_console_follow(state.console.follow);
@@ -1572,6 +1684,7 @@ fn render_host(ui: &MainWindow, state: &DesktopState, pane: Option<&PaneId>) {
     }
     super::set_choices(state.console_choices.items(debug_stop(state)), &data.get_choices(), |choices| data.set_choices(choices));
     data.set_choice(state.console_choices.selected as i32);
+    data.set_choice_note(state.console_choices.note().into());
     data.set_left_width(state.layout.left_width);
     data.set_right_width(state.layout.right_width);
     data.set_bottom_height(state.layout.bottom_height);

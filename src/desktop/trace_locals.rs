@@ -69,6 +69,8 @@ impl Decl {
 #[derive(Clone, Debug, Default)]
 pub struct Function {
     pub id: i64,
+    /// `Contract.function`; empty for a modifier or a function without a body.
+    pub name: String,
     pub start: usize,
     pub end: usize,
     params: Vec<usize>,
@@ -101,7 +103,7 @@ impl Index {
         let mut scopes = HashMap::new();
         collect_scopes(ast, &mut scopes);
         let mut index = Index::default();
-        index.walk(ast, None, &scopes, file.map(i64::from));
+        index.walk(ast, None, "", &scopes, file.map(i64::from));
         for function in &mut index.functions {
             for list in [&mut function.params, &mut function.returns, &mut function.body] {
                 list.sort_by_key(|decl| index.decls[*decl].start);
@@ -110,18 +112,22 @@ impl Index {
         index
     }
 
-    fn walk(&mut self, node: &Value, function: Option<&Value>, scopes: &HashMap<i64, (i64, usize, usize)>, file: Option<i64>) {
+    fn walk(&mut self, node: &Value, function: Option<&Value>, contract: &str, scopes: &HashMap<i64, (i64, usize, usize)>, file: Option<i64>) {
         match node {
-            Value::Array(items) => items.iter().for_each(|item| self.walk(item, function, scopes, file)),
+            Value::Array(items) => items.iter().for_each(|item| self.walk(item, function, contract, scopes, file)),
             Value::Object(map) => {
                 let kind = map.get("nodeType").and_then(Value::as_str).unwrap_or("");
                 let mut function = function;
+                let contract = if kind == "ContractDefinition" { node["name"].as_str().unwrap_or(contract) } else { contract };
                 if matches!(kind, "FunctionDefinition" | "ModifierDefinition") {
                     function = Some(node);
                     if let Some((start, length, node_file)) = src(node) {
                         if file.is_none_or(|file| file == node_file) {
                             let id = node["id"].as_i64().unwrap_or(-1);
-                            self.functions.push(Function { id, start, end: start + length, ..Default::default() });
+                            // A constructor, fallback or receive function has no name of its own.
+                            let own = node["name"].as_str().filter(|name| !name.is_empty()).or(node["kind"].as_str()).unwrap_or_default();
+                            let name = if kind == "ModifierDefinition" || own.is_empty() || node["implemented"] == false { String::new() } else { format!("{contract}.{own}") };
+                            self.functions.push(Function { id, name, start, end: start + length, ..Default::default() });
                             if kind == "ModifierDefinition" {
                                 self.modifiers.push(id);
                             }
@@ -134,7 +140,7 @@ impl Index {
                 }
                 for value in map.values() {
                     if value.is_object() || value.is_array() {
-                        self.walk(value, function, scopes, file);
+                        self.walk(value, function, contract, scopes, file);
                     }
                 }
             }

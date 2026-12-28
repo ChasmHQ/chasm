@@ -69,7 +69,11 @@ pub fn wire(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle) {
             return;
         }
         state.debug_launch_mode = data.get_launch_mode().clamp(0, 2);
-        state.debug_foundry_target = data.get_foundry_target().to_string();
+        let target = data.get_foundry_target().to_string();
+        if state.debug_foundry_target != target {
+            state.debug_tests = super::foundry_tests::names(&state.workspace, &target);
+            state.debug_foundry_target = target;
+        }
         state.debug_foundry_match = data.get_foundry_match().to_string();
         state.debug_foundry_trusted = data.get_foundry_trusted();
         state.debug_foundry_breakpoints = data.get_foundry_breakpoints().to_string();
@@ -429,6 +433,17 @@ fn update_summary(state: &mut DesktopState) {
 }
 
 fn start(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) {
+    // A failed run still holds its worker; close that one first.
+    let again = {
+        let mut state = held.lock().unwrap();
+        let again = state.debug.phase == Phase::Failed && state.debug.can_cancel();
+        state.debug_start_again = again;
+        again
+    };
+    if again {
+        cancel(weak, held, runtime);
+        return;
+    }
     let prepared = {
         let mut state = held.lock().unwrap();
         if state.transition_pending() || !state.workspace_ready {
@@ -451,6 +466,7 @@ fn start(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) {
             .console
             .cancel_all_pending("Debugger session changed.");
         state.activity = 4;
+        state.debugger_mode = 1;
         state.debug_prepared_launch = Some(request.clone());
         let synthetic = state.debug_launch_mode == 0;
         update_summary(&mut state);
@@ -609,7 +625,11 @@ impl ConsoleOperation {
             return Some(Err("Breakpoint completed without a result.".into()));
         }
         Some(Ok(output.map(|value| {
-            if self.method == "evaluate" { console_evaluation(value) } else { pretty(value) }
+            match self.method {
+                "evaluate" => console_evaluation(value),
+                "breakpoint" => breakpoints_view(&value["breakpoints"]),
+                _ => pretty(value),
+            }
         }).unwrap_or_else(|| format!("Debugger {}.", envelope.state.label()))))
     }
 }
@@ -1094,6 +1114,7 @@ fn cancel(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) 
         )
     };
     super::paint(&weak, &held);
+    let next = runtime.clone();
     runtime.spawn(async move {
         let (client, id, epoch, recovery) = prepared;
         let result = match (id, recovery) {
@@ -1116,8 +1137,12 @@ fn cancel(weak: Weak<MainWindow>, held: State, runtime: tokio::runtime::Handle) 
                 state.debug_prepared_launch = None;
             }
             update_summary(&mut state);
+            let again = std::mem::take(&mut state.debug_start_again) && state.debug.can_start();
             drop(state);
             super::paint(&weak, &held);
+            if again {
+                start(weak, held, next);
+            }
         });
     });
 }
@@ -1185,6 +1210,87 @@ fn allowed_command(debug: &DebugSession, method: &str, params: &Value) -> Result
     Ok(())
 }
 
+fn text_of(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+/// `name  type = value` per line, names and types aligned.
+fn values_view(rows: &Value, empty: &str) -> String {
+    let rows: Vec<&Value> = rows.as_array().into_iter().flatten().collect();
+    if rows.is_empty() {
+        return empty.into();
+    }
+    let width = |key: &str| rows.iter().map(|row| text_of(&row[key]).chars().count()).max().unwrap_or(0).min(28);
+    let (names, types) = (width("name").max(2), width("type"));
+    rows.iter()
+        .map(|row| {
+            let name = Some(text_of(&row["name"])).filter(|name| !name.is_empty()).unwrap_or("_");
+            let value = if row["available"] == false { format!("({})", text_of(&row["reason"])) } else { display(&row["value"]) };
+            format!("{name:names$}  {:types$} = {value}", text_of(&row["type"]))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn arguments_view(pane: &Value) -> String {
+    if pane["decoded"] == true {
+        return format!("{}\n\n{}", text_of(&pane["signature"]), values_view(&pane["args"], "No arguments."));
+    }
+    match pane["calldata_hex"].as_str() {
+        Some(data) => format!("Not decoded: the called contract's ABI is not known.\n\n{data}"),
+        None => pretty(pane),
+    }
+}
+
+/// One call per line, the current one first.
+fn calls_view(pane: &Value) -> String {
+    let Some(rows) = pane["frames"].as_array() else { return pretty(pane) };
+    rows.iter()
+        .map(|row| {
+            let file = text_of(&row["file"]).rsplit(['/', '\\']).next().unwrap_or_default();
+            let place = match row["line"].as_u64() {
+                Some(line) if !file.is_empty() => format!("{file}:{line}"),
+                _ => format!("pc {}", display(&row["pc"])),
+            };
+            format!("{}  {}  {place}", display(&row["index"]), text_of(&row["name"]))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One word per line, the top first.
+fn stack_view(pane: &Value) -> String {
+    let Some(rows) = pane["items"].as_array() else { return pretty(pane) };
+    if rows.is_empty() {
+        return "The stack is empty.".into();
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(at, row)| {
+            let word = row["hex"].as_str().or(row.as_str()).map_or_else(|| display(row), str::to_string);
+            format!("{:>3}  {word}", row["index"].as_u64().unwrap_or(at as u64))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `1  function Vault.deposit, hit 2 times` per breakpoint.
+fn breakpoints_view(pane: &Value) -> String {
+    let rows = pane["breakpoints"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return "No breakpoints.".into();
+    }
+    rows.iter()
+        .map(|row| {
+            let words: Vec<&str> = text_of(&row["description"]).split_whitespace().collect();
+            let condition = row["condition"].as_str().filter(|text| !text.is_empty()).map(|text| format!("  if {text}")).unwrap_or_default();
+            let words = if words.first().is_some_and(|word| **word == display(&row["id"])) { &words[1..] } else { &words[..] };
+            format!("{}  {}{condition}", display(&row["id"]), words.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn local_snapshot(debug: &DebugSession, pane: Option<&str>) -> String {
     let Some(snapshot) = &debug.snapshot else {
         return "No snapshot available.".into();
@@ -1210,7 +1316,14 @@ fn local_snapshot(debug: &DebugSession, pane: Option<&str>) -> String {
         let public = value.as_object().map(|object| object.iter().filter(|(key, _)| keys.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect::<serde_json::Map<_, _>>()).unwrap_or_default();
         return format!("{prefix}{}\n{}", debug.phase.label(), pretty(&Value::Object(public)));
     }
-    format!("{prefix}{}", pretty(value))
+    let text = match pane {
+        Some("locals") => values_view(&value["locals"], "No locals here."),
+        Some("arguments") => arguments_view(value),
+        Some("frames") => calls_view(value),
+        Some("breakpoints") => breakpoints_view(value),
+        _ => pretty(value),
+    };
+    format!("{prefix}{text}")
 }
 
 fn console_admitted(
@@ -1271,7 +1384,7 @@ pub fn console(
         Ok(ConsoleAction::Local(query)) => {
             let mut state = held.lock().unwrap();
             let output=match query {
-                LocalQuery::Help=>"Commands: c/continue; s/step [count]; si/stepi [count]; n/next [count]; finish; until File.sol:line or *PC; run/reset (capability); p/print EXPR (discard); ptype EXPR; bt; info locals/args/storage/gas/logs/registers/breakpoints; list [line]; disas [PC]; x/32xb OFFSET (bounded64word window); break LOCATION [if EXPR]; breakop OPCODE; watch EXPR; delete ID; history; clear; cancel. No shell, files, set, Keep, Yul/vm, frame selection, nexti or $N history.".into(),
+                LocalQuery::Help=>"Commands: c/continue; s/step [count]; si/stepi [count]; n/next [count]; finish; until File.sol:line or *PC; run/reset (capability); p/print EXPR (discard); ptype EXPR; bt; info locals/args/storage/gas/logs/registers/breakpoints; list [line]; disas [PC]; x/32xb OFFSET (bounded64word window); b/break File.sol:line, Contract.function or *PC [if EXPR]; breakop OPCODE; watch EXPR; delete ID; history; clear; cancel. No shell, files, set, Keep, Yul/vm, frame selection, nexti or $N history.".into(),
                 LocalQuery::History=>state.console.history().iter().enumerate().map(|(index,text)|format!("{} {text}",index+1)).collect::<Vec<_>>().join("\n"),
                 LocalQuery::Clear=>{state.console.clear();"Transcript cleared; running commands were retained.".into()},
                 LocalQuery::Status=>local_snapshot(&state.debug, None),
@@ -1320,6 +1433,11 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
     if data.get_foundry_trusted() != state.debug_foundry_trusted {
         data.set_foundry_trusted(state.debug_foundry_trusted);
     }
+    super::set_strings(&state.debug_test_files, &data.get_test_files(), |rows| data.set_test_files(rows));
+    super::set_strings(&state.debug_tests, &data.get_tests(), |rows| data.set_tests(rows));
+    data.set_start_block(start_block(state).into());
+    data.set_launch_form(!debug.on_screen());
+    data.set_headline(headline(debug).into());
     data.set_phase(debug.phase.label().into());
     data.set_status(
         if debug.pending() {
@@ -1339,6 +1457,8 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
             && debug.can_start(),
     );
     let commands_enabled = state.workspace_ready && !state.transition_pending();
+    data.set_can_launch(commands_enabled && (debug.can_start() || debug.phase == Phase::Failed));
+    data.set_launch_error(launch_error(debug).into());
     data.set_can_command(commands_enabled && debug.can_command());
     data.set_can_cancel(state.active && state.workspace_ready && debug.can_cancel());
     data.set_has_snapshot(debug.snapshot.is_some());
@@ -1438,6 +1558,18 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
             .into(),
         );
         data.set_arguments_text(pretty(&snapshot.panes.arguments).into());
+        macro_rules! pane_view {
+            ($text:expr, $get:ident, $set:ident) => {{
+                let text = $text;
+                if data.$get().as_str() != text {
+                    data.$set(text.into());
+                }
+            }};
+        }
+        pane_view!(values_view(&snapshot.panes.locals["locals"], "No locals here."), get_locals_view, set_locals_view);
+        pane_view!(arguments_view(&snapshot.panes.arguments), get_arguments_view, set_arguments_view);
+        pane_view!(calls_view(&snapshot.panes.frames), get_calls_view, set_calls_view);
+        pane_view!(stack_view(&snapshot.panes.stack), get_stack_view, set_stack_view);
         let (title, rows) = code_rows(snapshot, debug.code_mode);
         data.set_code_title(title.into());
         let previous = data.get_code_rows();
@@ -1507,13 +1639,17 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
         data.set_outcome("EVM outcome: not reported".into());
         data.set_completion("Worker completion: not started".into());
         data.set_divergence("Local offline only".into());
-        data.set_code_title("Source / Disassembly".into());
+        data.set_code_title("".into());
         if data.get_code_rows().row_count() > 0 {
             data.set_code_rows(super::model(Vec::<CodeRow>::new()));
         }
         data.set_current_code_index(-1);
         for setter in [
             DebugData::set_frames_text,
+            DebugData::set_locals_view,
+            DebugData::set_arguments_view,
+            DebugData::set_calls_view,
+            DebugData::set_stack_view,
             DebugData::set_locals_text,
             DebugData::set_arguments_text,
             DebugData::set_inspect_text,
@@ -1527,7 +1663,7 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
         ] {
             setter(
                 &data,
-                "No snapshot in this session. Start or wait for preparation.".into(),
+                "Nothing to show yet.".into(),
             );
         }
     }
@@ -1537,6 +1673,42 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
         });
     if data.get_result_text().as_str() != result {
         data.set_result_text(result.into());
+    }
+}
+
+/// What the form still needs before Start, or nothing.
+fn start_block(state: &DesktopState) -> &'static str {
+    match state.debug_launch_mode {
+        1 if state.debug_foundry_target.trim().is_empty() => "Choose a test file first.",
+        1 if !state.debug_foundry_trusted => "Tick the box above to start.",
+        2 if state.debug_capture_id.is_empty() => "Open a capture first.",
+        _ => "",
+    }
+}
+
+/// Why the last run did not start. Empty after a run that was simply closed.
+fn launch_error(debug: &DebugSession) -> String {
+    if debug.on_screen() || matches!(debug.phase, Phase::Preparing | Phase::Cancelling) {
+        return String::new();
+    }
+    let reported = debug.envelope.as_ref().and_then(|envelope| envelope.error.as_ref()).map(|error| error.message.clone());
+    reported.unwrap_or_else(|| if debug.notice == super::debug_session::CLOSED { String::new() } else { debug.notice.clone() })
+}
+
+/// Where the run stands, beside the step buttons.
+fn headline(debug: &DebugSession) -> String {
+    let location = debug.snapshot.as_ref().map(|snapshot| &snapshot.status["location"]);
+    let file = location.and_then(|location| location["file"].as_str()).and_then(|file| file.rsplit(['/', '\\']).next());
+    let line = location.and_then(|location| location["line"].as_u64());
+    match (debug.phase, file, line) {
+        (Phase::Paused, Some(file), Some(line)) => format!("Paused at {file}:{line}"),
+        (Phase::Paused, ..) => "Paused, no source here".into(),
+        (Phase::Running, ..) => "Running…".into(),
+        (Phase::Preparing, ..) => "Starting…".into(),
+        (Phase::Finished, ..) => "Finished".into(),
+        (Phase::Failed, ..) => "Could not start".into(),
+        (Phase::Cancelling, ..) => "Closing…".into(),
+        _ => String::new(),
     }
 }
 
@@ -1562,16 +1734,12 @@ fn code_rows(snapshot: &super::debug_session::Snapshot, mode: i32) -> (String, V
         .and_then(Value::as_array);
     let title = if mode == 0 {
         format!(
-            "{} · source window, {}",
+            "{}{}",
             display(&pane["file"]),
-            if pane["truncated"] == true {
-                "bounded / truncated"
-            } else {
-                "complete returned window"
-            }
+            if pane["truncated"] == true { " · part of the file" } else { "" }
         )
     } else {
-        "EVM disassembly · bounded around PC".into()
+        "Instructions around the current one".into()
     };
     let rows = rows
         .map(|values| {
@@ -1839,6 +2007,32 @@ mod tests {
     }
 
     #[test]
+    fn panes_and_breakpoints_read_as_text() {
+        let locals = json!([{"name":"fee","type":"uint256","value":"12","available":true}, {"name":"to","type":"address","value":"","available":false,"reason":"optimized out"}]);
+        assert_eq!(values_view(&locals, "None."), "fee  uint256 = 12\nto   address = (optimized out)");
+        assert_eq!(values_view(&json!([]), "None."), "None.");
+        assert_eq!(calls_view(&json!({"frames":[{"index":0,"name":"Vault.withdraw","file":"src/Vault.sol","line":25,"pc":381}, {"index":1,"name":"","file":"","line":null,"pc":7}]})), "0  Vault.withdraw  Vault.sol:25\n1    pc 7");
+        assert_eq!(stack_view(&json!({"items":[{"index":0,"hex":"0x3e8","decimal":"1000"}]})), "  0  0x3e8");
+        assert_eq!(breakpoints_view(&json!({"breakpoints":[{"id":2,"description":"2   function Vault.withdraw hits 1","condition":"amount > 5"}]})), "2  function Vault.withdraw hits 1  if amount > 5");
+        assert_eq!(breakpoints_view(&json!({})), "No breakpoints.");
+        assert!(arguments_view(&json!({"decoded":false,"calldata_hex":"0x01"})).ends_with("0x01"));
+    }
+
+    #[test]
+    fn the_form_says_what_is_missing() {
+        let mut state = DesktopState::welcome();
+        assert_eq!(start_block(&state), "Choose a test file first.");
+        state.debug_foundry_target = "test/Vault.t.sol".into();
+        assert_eq!(start_block(&state), "Tick the box above to start.");
+        state.debug_foundry_trusted = true;
+        assert_eq!(start_block(&state), "");
+        state.debug_launch_mode = 2;
+        assert_eq!(start_block(&state), "Open a capture first.");
+        state.debug_launch_mode = 0;
+        assert_eq!(start_block(&state), "");
+    }
+
+    #[test]
     fn rendering_reads_opcode_text_and_clears_previous_session_panes() {
         i_slint_backend_testing::init_no_event_loop();
         let root = tempfile::tempdir().unwrap();
@@ -1865,7 +2059,7 @@ mod tests {
         assert!(ui
             .global::<DebugData>()
             .get_frames_text()
-            .contains("No snapshot"));
+            .contains("Nothing to show yet"));
     }
 
     #[test]

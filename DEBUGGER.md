@@ -72,10 +72,10 @@ returns from it.
 | Command | Key | Reverse | Reverse key | What it does |
 |---|---|---|---|---|
 | Continue | F5 | Back | Shift+F5 | Run to the next breakpoint, or the end. |
-| Step into | F11 | Into | Ctrl+F11 | Next source line, entering any call or internal function the line makes. |
-| Step over | F10 | Over | Ctrl+F10 (or Shift+F10) | Next line in this frame. Calls and internal functions on the line run to completion. |
-| Step out | Shift+F11 | Out | Ctrl+Shift+F11 | Run until this frame returns, then stop in its caller. Reverse: back to the step that entered the frame. |
-| Step instruction | F7 | Instruction | F8 | Exactly one EVM instruction. |
+| Step into | F11 | ← Into | Ctrl+F11 | Next source line, entering any call or internal function the line makes. |
+| Step over | F10 | ← Over | Ctrl+F10 (or Shift+F10) | Next line in this frame. Calls and internal functions on the line run to completion. |
+| Step out | Shift+F11 | ← Out | Ctrl+Shift+F11 | Run until this frame returns, then stop in its caller. Reverse: back to the step that entered the frame. |
+| Step instruction | F7 | ← Instruction | F8 | Exactly one EVM instruction. |
 | First / last step | Home / End | | | Jump to the start or end of the trace. |
 
 ### Step into, over and out on an example
@@ -131,12 +131,12 @@ The console at the bottom takes sevm-style commands over the recorded steps. Up 
 | nothing | the commands |
 | `p`, `watch`, `b if` | state variables with their type and value, struct members and array indexes |
 | `p balanceOf[` | the keys this execution used, then named accounts; `p balanceOf[anvil #1` finds the address by its name |
-| `b` | the source lines that ran, this pc, `op`, `entry` and `if` |
+| `b` | the source lines that ran, the functions that were entered (`b depo` finds `Vault.deposit`), this pc, `op`, `entry` and `if` |
 | `b op`, `find`, `rfind` | the opcodes in the trace, ahead of or behind the cursor |
 | `d`, `unwatch` | what is set now |
 | `frame`, `tx`, `sload`, `compare` | call frames, transactions, written slots and saved traces |
 
-The test debugger's console does the same with the locals, arguments, state variables, source lines and breakpoints of the last stop. Ctrl+Space works like Tab, and Shift+Tab leaves the prompt. In `chasm cli`, Tab completes command names and `info` topics.
+When nothing matches, a line above the prompt says so. The test debugger's console does the same with the locals, arguments, state variables, source lines and breakpoints of the last stop, and with the project's functions. Ctrl+Space works like Tab, and Shift+Tab leaves the prompt. In `chasm cli`, Tab completes command names and `info` topics.
 
 | Command | Reverse | What it does |
 |---|---|---|
@@ -146,6 +146,7 @@ The test debugger's console does the same with the locals, arguments, state vari
 | `fin`, `finish` | `rfin` | Step out |
 | `c`, `continue` | `rc` | Run to a breakpoint |
 | `b <line>` / `d <line>` / `d` | | Set, delete, or delete all breakpoints |
+| `b <function>` / `d <function>` | | Stop each time the function is entered, in both directions: `b deposit` or `b Vault.deposit`. Needs the matched build's AST. When several contracts have that name, the console lists them. |
 | `info b` | | List breakpoints |
 | `goto <step>` | | Jump to a step number (1-based) |
 | `find <OP>` | `rfind <OP>` | Next step running an opcode |
@@ -160,7 +161,7 @@ The test debugger's console does the same with the locals, arguments, state vari
 | `gas`, `gas lines` | | Gas per call frame, or per source line |
 | `calls`, `frame <n>` | | The call tree; jump to a frame's first step |
 | `b *<pc>`, `b op <OP>`, `b entry` | `d …` | Break on a pc in any contract, on an opcode, or on entering any call. These need no source. |
-| `b <line\|*pc\|op OP> if <cond>` | | Stop there only where the condition holds |
+| `b <line\|function\|*pc\|op OP> if <cond>` | | Stop there only where the condition holds |
 | `b if <cond>` | `d if` | Stop where a condition becomes true |
 | `watch <variable>`, `watch slot <n>` | `unwatch …` | Stop where a write changes the value (in the account running at the cursor) |
 | `ni`, `nexti` | | One instruction, stepping over calls |
@@ -232,8 +233,31 @@ AI clients with the `debug` scope use the same commands:
 
 ## Test debugger
 
-*Foundry test or capture* in the Debugger sidebar opens the separate sevm
-engine. It replays capture files and runs trusted Foundry tests. By default the gateway
+*Foundry test or capture* in the Debugger sidebar always opens this debugger, whatever
+panes were hidden or arranged before.
+
+1. **Before a run** there is one form. Choose the test file and the test, tick *I trust this
+   project* and press **Start test**. While something is missing, the form says what. If the
+   run cannot start, the reason, such as a compile error, shows under the button. *Saved
+   capture* and *Built-in example* are the other two tabs of the form.
+2. **While it is paused** the code is in the middle, *Variables*, *State* and *Session* are on
+   the right and the console is below. The toolbar says where it stopped.
+3. **Stop and close** ends the run and returns to the form, with your choices kept. Saved
+   captures are not deleted.
+
+| Command | Key |
+|---|---|
+| Continue | F5 |
+| Step into | F11 |
+| Step over | F10 |
+| Step out | Shift+F11 |
+| Step instruction | F7 |
+| Breakpoint here | F9 |
+
+These are the step debugger's keys. The test debugger runs live code, so it has no reverse
+steps; **Restart** runs the test again.
+
+The test debugger is a separate sevm engine. It replays capture files and runs trusted Foundry tests. By default the gateway
 uses the bundled Rust worker through `chasm-web-debugger/1`; if it is missing or fails,
 Chasm reports that error and does not silently switch back to Python. `--debugger-native`
 remains an explicit spelling of the default. The capabilities
@@ -334,18 +358,18 @@ desktop shutdown has multiple stages and no single end-to-end deadline. The old 
 can be proven end-to-end. Synthetic tests and staged-bundle checks are not a real system
 installation or a full GUI-plus-Anvil lifecycle test.
 
-In the offline/Foundry view the stepping keys match the terminal TUI: `F5` continue,
-`F6` finish, `F7` step line, `F8` next line, `F9` breakpoint here and `F10` step
-opcode. These differ from the recorded-trace shortcuts described above; the active view
-receives its own shortcuts. The terminal TUI also has `F11` next opcode, which the GUI
-worker protocol does not currently expose.
+`chasm cli` keeps its own keys, which differ from the app: `F5` continue, `F6` finish,
+`F7` step line, `F8` next line, `F9` breakpoint here, `F10` step opcode and `F11` next
+opcode.
 
 ### Foundry tests
 
 *Foundry test* runs a test file inside the workspace (its folder needs a `foundry.toml` with a pinned, installed solc).
 
-- **Breakpoints (optional)**, comma separated: `Vault.sol:42`, `*0x1a4` or a function name. They are set before the test's first step.
+- **Test file** lists the `.t.sol` files of the workspace, without dependencies. A path can be typed too.
+- **Test** lists the test and invariant functions of that file that take no parameters. For others, use *More options* > *Test name contains*.
+- **More options** > **Breakpoints**, comma separated: `Vault.sol:42`, `Vault.deposit` or `*0x1a4`. They are set before the test's first step.
 - **Pause at the test's first line** (default) or **Run to the first breakpoint**.
-- The **Output** tab lists what the worker reported: the test being debugged, each breakpoint it set or could not set, how the run ended (passed, failed, or finished without reaching a breakpoint) and, when the start fails, the compile error. Endpoints are redacted; the worker's raw stdout and stderr are never shown.
+- **State** > **Output** lists what the worker reported: the test being debugged, each breakpoint it set or could not set, how the run ended (passed, failed, or finished without reaching a breakpoint) and, when the start fails, the compile error. Endpoints are redacted; the worker's raw stdout and stderr are never shown.
 
-API: `debugger.launch {mode: 1, foundry_target, foundry_match, trusted: true, breakpoints, run_to_breakpoint}`, then `debugger.start`; `debugger.state.output` holds the Output text.
+API: `debugger.launch {mode: 1, foundry_target, foundry_match, trusted: true, breakpoints, run_to_breakpoint}`, then `debugger.start`; `debugger.state.output` holds the Output text. Modes: 0 is the built-in example, 1 a Foundry test (the default) and 2 a saved capture.

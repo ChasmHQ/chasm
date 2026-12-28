@@ -1335,6 +1335,29 @@ impl DebugDriver {
         Ok(Json::obj([("contract", Json::from(artifact.name.clone())), ("functions", Json::Arr(functions))]))
     }
 
+    /// `Contract.function` names that `set_breakpoint` accepts, for completion.
+    /// Interfaces have no code to stop in and overloads share one name, so
+    /// neither is listed. Dependencies come last, and the list is bounded.
+    pub fn breakpoint_functions(&mut self, limit: usize) -> Result<Vec<String>, DriverError> {
+        let processor = self.require()?;
+        let session = &processor.session;
+        let project = session.project();
+        let mut found: std::collections::BTreeMap<String, (bool, usize)> = std::collections::BTreeMap::new();
+        for function in session.functions().functions() {
+            let Some(source) = project.source_by_id(function.file_id) else { continue };
+            let body = usize::try_from(function.start).ok().zip(usize::try_from(function.end()).ok()).and_then(|(start, end)| source.text.as_bytes().get(start..end));
+            if function.kind == "modifier" || !body.is_some_and(|body| body.ends_with(b"}")) {
+                continue;
+            }
+            let library = source.key.split(['/', '\\']).any(|part| part == "lib" || part == "node_modules");
+            found.entry(function.display_name()).or_insert((library, 0)).1 += 1;
+        }
+        let mut names: Vec<(bool, String)> = found.into_iter().filter(|(_, (_, count))| *count == 1).map(|(name, (library, _))| (library, name)).collect();
+        names.sort();
+        names.truncate(limit);
+        Ok(names.into_iter().map(|(_, name)| name).collect())
+    }
+
     pub fn set_provenance(&mut self, enabled: bool) -> DriverResult {
         let processor = self.require()?;
         processor.session.provenance.enabled = enabled;

@@ -157,7 +157,7 @@ pub fn run(ui: &MainWindow, weak: &Weak<MainWindow>, held: &State, runtime: &tok
             logic.invoke_select_contract(index);
         }
         Target::Transaction(hash) => {
-            app.set_debugger_mode(0);
+            held.lock().unwrap().debugger_mode = 0;
             ui.global::<super::TraceData>().set_input(hash.clone().into());
             super::native_trace::load(weak.clone(), held.clone(), runtime.clone(), hash);
         }

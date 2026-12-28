@@ -67,6 +67,7 @@ mod toolchain;
 mod templates;
 mod sourcify;
 mod foundry_import;
+mod foundry_tests;
 mod trace_condition;
 mod trace_compare;
 mod network;
@@ -141,6 +142,13 @@ fn set_choices(items: &[complete::Choice], shown: &ModelRc<ChoiceRow>, set: impl
     let rows: Vec<ChoiceRow> = items.iter().map(|item| ChoiceRow { text: item.text.as_str().into(), detail: item.detail.as_str().into() }).collect();
     if !shown.iter().eq(rows.iter().cloned()) {
         set(model(rows));
+    }
+}
+
+/// As `set_choices`, for a list of names.
+fn set_strings(items: &[String], shown: &ModelRc<slint::SharedString>, set: impl FnOnce(ModelRc<slint::SharedString>)) {
+    if !shown.iter().map(String::from).eq(items.iter().cloned()) {
+        set(model(items.iter().map(Into::into).collect()));
     }
 }
 

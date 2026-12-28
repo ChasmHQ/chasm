@@ -29,6 +29,8 @@ impl Choice {
 pub struct Choices {
     pub start: usize,
     pub items: Vec<Choice>,
+    /// Why there are none. Empty when the word is already complete.
+    pub note: String,
 }
 
 fn starts_with(text: &str, typed: &str) -> bool {
@@ -49,11 +51,21 @@ impl Choices {
                 }
             }
         }
+        let note = match found.is_empty() {
+            true if typed.trim().is_empty() => "Nothing to complete here.".into(),
+            true => format!("Nothing starts with {}.", short(typed)),
+            false => String::new(),
+        };
         // Nothing is left to complete.
         if found.len() == 1 && found[0].text == typed {
             found.clear();
         }
-        Self { start, items: found }
+        Self { start, items: found, note }
+    }
+
+    /// No choices, and why.
+    pub fn none(note: &str) -> Self {
+        Self { note: note.into(), ..Self::default() }
     }
 
     /// What every item starts with, when that extends the typed text.
@@ -78,6 +90,8 @@ pub struct List {
     moved: bool,
     /// Where the debugger stood when the list was made; the values shown belong there.
     at: u64,
+    /// Shown after a Tab that found nothing, until the next key.
+    note: String,
 }
 
 impl List {
@@ -85,17 +99,22 @@ impl List {
         if self.at == at { &self.choices.items } else { &[] }
     }
 
+    pub fn note(&self) -> &str {
+        &self.note
+    }
+
     pub fn close(&mut self) {
         *self = Self { at: self.at, ..Self::default() };
     }
 
     fn open(&mut self, line: &str, choices: Choices) {
-        *self = Self { line: line.into(), choices, selected: 0, moved: false, at: self.at };
+        *self = Self { line: line.into(), choices, at: self.at, ..Self::default() };
     }
 
     /// Handles a key of the console's prompt. Returns whether it was used, and
     /// the new line when it changed. `edited` reports typed text.
     pub fn key(&mut self, key: &str, line: &str, at: u64, source: &dyn Fn(&str) -> Choices) -> (bool, Option<String>) {
+        let noted = !std::mem::take(&mut self.note).is_empty();
         if self.at != at || (key != "edited" && self.line != line) {
             self.close();
             self.at = at;
@@ -112,6 +131,10 @@ impl List {
                 if choices.items.len() == 1 {
                     self.open(line, choices);
                     return (true, self.pick(0, source));
+                }
+                if choices.items.is_empty() {
+                    self.note = choices.note;
+                    return (true, None);
                 }
                 let (typed, head) = (&line[choices.start..], &line[..choices.start]);
                 let line = format!("{head}{}", choices.common(typed).unwrap_or_else(|| typed.into()));
@@ -132,6 +155,7 @@ impl List {
                 self.close();
                 (true, None)
             }
+            "edited" | "escape" if noted => (true, None),
             _ => (false, None),
         }
     }
@@ -143,6 +167,11 @@ impl List {
         if line.ends_with([' ', '[', '.']) { self.open(&line, source(&line)) } else { self.close() }
         Some(line)
     }
+}
+
+/// `Contract.function`, found by the function's own name too.
+pub fn function(name: &str) -> Choice {
+    Choice::new(name, "function").or(name.rsplit('.').next().unwrap_or_default())
 }
 
 /// Where the word at the end of `line` starts.
@@ -187,8 +216,22 @@ mod tests {
         assert!(list.items(8).is_empty(), "values from another step are not shown");
         assert_eq!(press(&mut list, "tab", "print "), (true, Some("print owner".into())));
         assert!(list.items(7).is_empty());
-        assert_eq!(press(&mut list, "tab", "print owner"), (true, Some("print owner".into())));
-        assert!(list.items(7).is_empty(), "a finished word offers nothing");
+        assert_eq!(press(&mut list, "tab", "print owner"), (true, None));
+        assert!(list.items(7).is_empty() && list.note().is_empty(), "a finished word offers nothing");
+    }
+
+    #[test]
+    fn a_tab_that_finds_nothing_says_so_until_the_next_key() {
+        let mut list = List::default();
+        assert_eq!(press(&mut list, "tab", "print zz"), (true, None), "the line stays");
+        assert_eq!(list.note(), "Nothing starts with zz.");
+        assert_eq!(press(&mut list, "edited", "print z"), (true, None));
+        assert!(list.note().is_empty());
+        press(&mut list, "tab", "print zz");
+        assert_eq!(press(&mut list, "escape", "print zz"), (true, None));
+        assert!(list.note().is_empty());
+        list.key("tab", "print ", 7, &|_| Choices::none("Start a test first."));
+        assert_eq!(list.note(), "Start a test first.");
     }
 
     #[test]
@@ -219,7 +262,7 @@ mod tests {
         assert!(list.items(7).is_empty());
         assert_eq!(press(&mut list, "tab", "print to"), (true, Some("print Total[".into())), "case does not matter");
         assert_eq!(press(&mut list, "tab", "print su"), (true, Some("print Total[".into())));
-        assert_eq!(press(&mut list, "tab", "print é"), (true, Some("print é".into())));
+        assert_eq!(press(&mut list, "tab", "print é"), (true, None));
     }
 
     #[test]

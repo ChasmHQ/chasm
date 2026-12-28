@@ -180,7 +180,10 @@ pub struct Session {
     pub pc_breaks: Vec<u64>,
     pub op_breaks: Vec<String>,
     pub break_on_entry: bool,
-    /// Conditions on breakpoints, keyed `line N`, `pc N` or `op OP`.
+    /// `Contract.function` names to stop in, and the steps that enter one.
+    pub function_breaks: Vec<String>,
+    entered: HashMap<usize, String>,
+    /// Conditions on breakpoints, keyed `line N`, `pc N`, `op OP` or `function NAME`.
     pub conditions: HashMap<String, String>,
     /// Standalone conditions: stop where one becomes true.
     pub when: Vec<String>,
@@ -321,6 +324,7 @@ impl Session {
                 || (session.pc_breaks.contains(&step.pc) && holds(session, format!("pc {}", step.pc), index))
                 || (session.op_breaks.iter().any(|op| op == &step.op) && holds(session, format!("op {}", step.op), index))
                 || (session.break_on_entry && entered)
+                || session.entered.get(&index).is_some_and(|name| session.function_breaks.contains(name) && holds(session, format!("function {name}"), index))
                 || session.watch_hit(index).is_some()
                 || session.when.iter().any(|condition| {
                     super::trace_condition::eval(session, index, condition).unwrap_or(false)
@@ -442,6 +446,7 @@ pub fn scenario(title: String, parts: Vec<(Session, Prestate)>) -> Result<Sessio
     merged.title = title;
     merged.cursor = 0;
     merged.index_lines();
+    merged.index_functions();
     merged.set_prestate(&prestate);
     Ok(merged)
 }
@@ -526,6 +531,7 @@ pub fn from_trace(title: String, target: &str, trace: &Value, programs: Vec<Prog
     session.collect_storage(logs);
     session.index_lines();
     session.locals = session.programs.iter().map(|program| program.ast.as_ref().map(|ast| super::trace_locals::Index::build(ast, program.source_id))).collect();
+    session.index_functions();
     Ok(session)
 }
 
@@ -548,6 +554,119 @@ impl Session {
             }
         }
         self.line_hits = hits;
+    }
+
+    /// Finds the steps that enter a function, from outside or from another one.
+    fn index_functions(&mut self) {
+        struct Open {
+            function: Option<usize>,
+            /// Reached by running into its code, as the dispatcher does; the
+            /// marked jump into the body then belongs to the same call.
+            outer: bool,
+            inner: bool,
+        }
+        let mut entered = HashMap::new();
+        let mut known: HashMap<(usize, usize), Option<usize>> = HashMap::new();
+        // Open functions of each external call, outermost first.
+        let mut calls: Vec<(u64, Vec<Open>)> = Vec::new();
+        let mut jumped = None;
+        for (at, step) in self.steps.iter().enumerate() {
+            if self.parts.iter().any(|part| part.first == at) {
+                calls.clear();
+            }
+            while calls.last().is_some_and(|(depth, _)| *depth > step.depth) {
+                calls.pop();
+            }
+            if calls.last().is_none_or(|(depth, _)| *depth < step.depth) {
+                calls.push((step.depth, Vec::new()));
+            }
+            let open = &mut calls.last_mut().unwrap().1;
+            let place = self.mapped.get(&step.address).and_then(|program| Some((*program, *self.pc_index[*program].get(&step.pc)?)));
+            let function = place.and_then(|(program, instruction)| {
+                *known.entry((program, instruction)).or_insert_with(|| {
+                    let index = self.locals.get(program)?.as_ref()?;
+                    let (start, _) = (*self.ranges[program].get(instruction)?)?;
+                    let found = index.function_at(start)?;
+                    index.functions.iter().position(|item| item.id == found.id)
+                })
+            });
+            let mut new = false;
+            if jumped.take() == Some(step.depth) {
+                match open.last_mut() {
+                    Some(top) if function.is_some() && top.function == function && top.outer && !top.inner => top.inner = true,
+                    _ => {
+                        open.push(Open { function, outer: false, inner: false });
+                        new = true;
+                    }
+                }
+            } else if function.is_some() {
+                match open.iter().rposition(|item| item.function == function) {
+                    Some(found) => open.truncate(found + 1),
+                    None => {
+                        open.push(Open { function, outer: true, inner: false });
+                        new = true;
+                    }
+                }
+            }
+            if let (true, Some(function), Some((program, _))) = (new, function, place) {
+                let name = self.locals[program].as_ref().map(|index| index.functions[function].name.clone()).unwrap_or_default();
+                if !name.is_empty() {
+                    entered.insert(at, name);
+                }
+            }
+            if step.op == "JUMP" {
+                match place.and_then(|(program, instruction)| self.jumps[program].get(instruction).copied()) {
+                    Some('i') => jumped = Some(step.depth),
+                    Some('o') => match open.last_mut() {
+                        Some(top) if top.outer && top.inner => top.inner = false,
+                        _ => {
+                            open.pop();
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        self.entered = entered;
+    }
+
+    /// Functions of the traced contracts, as `Contract.function`, with how
+    /// often the trace enters each; those it enters come first.
+    pub fn functions(&self) -> Vec<(String, usize)> {
+        let mut found: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        let mut programs: Vec<usize> = self.mapped.values().copied().collect();
+        programs.sort_unstable();
+        programs.dedup();
+        for index in programs.into_iter().filter_map(|program| self.locals.get(program)?.as_ref()) {
+            for function in index.functions.iter().filter(|function| !function.name.is_empty()) {
+                found.entry(&function.name).or_default();
+            }
+        }
+        for name in self.entered.values() {
+            *found.entry(name).or_default() += 1;
+        }
+        let mut found: Vec<(String, usize)> = found.into_iter().map(|(name, count)| (name.to_string(), count)).collect();
+        found.sort_by_key(|(_, count)| *count == 0);
+        found
+    }
+
+    /// The full name of `deposit`, `Vault.deposit`, or `Child.deposit` when
+    /// the child inherits it.
+    pub fn function_named(&self, typed: &str) -> Result<String, String> {
+        let known = self.functions();
+        if known.is_empty() {
+            return Err("Function names need the contract's source from this workspace.".into());
+        }
+        if known.iter().any(|(name, _)| name == typed) {
+            return Ok(typed.into());
+        }
+        let own = typed.rsplit('.').next().unwrap_or(typed);
+        let matches: Vec<&str> = known.iter().map(|(name, _)| name.as_str()).filter(|name| name.rsplit('.').next() == Some(own)).collect();
+        match matches.as_slice() {
+            [] => Err(format!("No function named {typed} in this trace. Tab after b lists them.")),
+            [name] => Ok(name.to_string()),
+            _ => Err(format!("{own} is in more than one contract: {}.", matches.join(", "))),
+        }
     }
 
     /// Steps that ran `line` (1-based) of the program at `address`.
@@ -1180,6 +1299,45 @@ mod tests {
         let mut code = HashMap::new();
         code.insert("0x00000000000000000000000000000000000000aa".to_string(), runtime);
         from_trace("t".into(), "0x00000000000000000000000000000000000000aa", &trace, vec![program], &code).unwrap()
+    }
+
+    /// The internal call fixture with the AST that names f() and g().
+    fn named_fixture() -> Session {
+        let plain = internal_call_fixture();
+        let mut program = plain.programs[0].clone();
+        let source = program.source.clone();
+        let function = |id: i64, name: &str| {
+            let start = source.find(&format!("function {name}")).unwrap();
+            let end = start + source[start..].find("\n  }").unwrap() + 4;
+            json!({"nodeType":"FunctionDefinition","id":id,"name":name,"kind":"function","implemented":true,"src":format!("{start}:{}:0", end - start)})
+        };
+        let bodiless = json!({"nodeType":"FunctionDefinition","id":9,"name":"later","kind":"function","implemented":false,"src":"0:1:0"});
+        program.ast = Some(json!({"nodeType":"SourceUnit","nodes":[{"nodeType":"ContractDefinition","name":"A","nodes":[function(2, "f"), function(3, "g"), bodiless]}]}));
+        let ops = ["JUMPDEST", "JUMP", "JUMPDEST", "JUMPDEST", "JUMP", "JUMPDEST"];
+        let logs: Vec<Value> = ops.iter().enumerate().map(|(pc, op)| json!({"pc":pc,"op":op,"gas":100,"gasCost":1,"depth":1,"stack":[],"memory":[]})).collect();
+        let trace = json!({"failed":false,"gas":21000,"returnValue":"","structLogs":logs});
+        let code = HashMap::from([("0x00000000000000000000000000000000000000aa".to_string(), program.runtime.clone())]);
+        from_trace("t".into(), "0x00000000000000000000000000000000000000aa", &trace, vec![program], &code).unwrap()
+    }
+
+    #[test]
+    fn a_function_breakpoint_stops_where_it_is_entered_and_not_where_it_is_returned_to() {
+        let mut session = named_fixture();
+        assert_eq!(session.functions(), [("A.f".to_string(), 1), ("A.g".to_string(), 1)]);
+        assert_eq!(session.function_named("g"), Ok("A.g".into()));
+        assert_eq!(session.function_named("Child.g"), Ok("A.g".into()), "an inherited function is found by its own name");
+        assert!(session.function_named("later").unwrap_err().contains("No function named later"));
+        session.function_breaks = vec!["A.g".into()];
+        assert!(session.resume(true));
+        assert_eq!(session.cursor, 2, "the first step of g");
+        session.go(5);
+        assert!(session.resume(false));
+        assert_eq!(session.cursor, 2, "backwards too");
+        session.function_breaks = vec!["A.f".into()];
+        session.go(1);
+        session.resume(true);
+        assert_eq!(session.cursor, 5, "coming back to f is not entering it");
+        assert!(internal_call_fixture().function_named("f").unwrap_err().contains("source"));
     }
 
     #[test]

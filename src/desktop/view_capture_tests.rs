@@ -164,7 +164,7 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
         ("converter", |state| state.open_activity(2)),
         ("macros", |state| state.open_activity(3)),
         ("foundry", |state| state.open_foundry_build()),
-        ("debugger", |state| state.open_activity(4)),
+        ("debugger", |state| state.open_debugger(1)),
         ("investigation", |state| state.open_activity(0)),
     ];
     for (width, height) in [(1180.0, 720.0), (1360.0, 820.0), (1600.0, 960.0)] {

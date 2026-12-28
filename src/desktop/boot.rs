@@ -86,8 +86,7 @@ pub(super) fn clear_session_inputs(ui: &MainWindow) {
     ui.global::<InvestigationData>().set_selected_evidence(-1);
     ui.global::<InvestigationData>().set_import_input("".into());
     let debug=ui.global::<DebugData>();
-    debug.set_workspace_tab(0);
-    debug.set_show_dock(false);
+    debug.set_session_tab(0);
     debug.set_run_to("".into());
     debug.set_evaluate_input("".into());
     debug.set_memory_offset("".into());

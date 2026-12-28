@@ -213,6 +213,8 @@ pub struct DesktopState {
     /// seconds leaves without saving.
     pub close_without_save: Option<std::time::Instant>,
     pub activity: i32,
+    /// The Debugger page shows one of two: 0 steps through a transaction, 1 runs a test.
+    pub debugger_mode: i32,
     pub submenu: i32,
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
@@ -274,8 +276,13 @@ pub struct DesktopState {
     pub debug_drafts: HashMap<String, String>,
     pub debug_launch_mode: i32,
     pub debug_foundry_target: String,
+    /// Test files of the project, and the tests in the chosen one.
+    pub debug_test_files: Vec<String>,
+    pub debug_tests: Vec<String>,
     pub debug_foundry_match: String,
     pub debug_foundry_trusted: bool,
+    /// Start was pressed after a failed run: start once that one is closed.
+    pub debug_start_again: bool,
     /// Breakpoints set before a Foundry test starts, one per line.
     pub debug_foundry_breakpoints: String,
     pub debug_foundry_run_to_break: bool,
@@ -416,6 +423,7 @@ impl DesktopState {
             mutation_gate: super::mutation_gate::MutationGate::default(),
             close_without_save: None,
             activity: 0,
+            debugger_mode: 0,
             submenu: 0,
             sidebar_width: 250.0,
             sidebar_collapsed: false,
@@ -467,16 +475,19 @@ impl DesktopState {
             debugger_live: false,
             debug: super::debug_session::DebugSession::default(),
             debug_drafts: HashMap::new(),
-            debug_launch_mode: 0,
+            debug_launch_mode: 1,
             debug_foundry_target: String::new(),
+            debug_test_files: Vec::new(),
+            debug_tests: Vec::new(),
             debug_foundry_match: String::new(),
             debug_foundry_trusted: false,
+            debug_start_again: false,
             debug_foundry_breakpoints: String::new(),
             debug_foundry_run_to_break: false,
             debug_capture_id: String::new(),
             debug_capture_status: String::new(),
             debug_build_info_id: String::new(),
-            debug_launch_summary: "Synthetic fixture selected. No project or chain transaction is implied.".into(),
+            debug_launch_summary: String::new(),
             debug_prepared_launch: None,
             debug_authority,
             console: super::console::ConsoleState::default(),
@@ -708,6 +719,21 @@ impl DesktopState {
         self.menu_open = -1;
         self.status_left = format!("Opened {}", self.heading());
         self.push_log(format!("Opened {}", self.heading()));
+    }
+
+    /// Opens the Debugger page on one of its two debuggers.
+    pub fn open_debugger(&mut self, mode: i32) {
+        self.debugger_mode = mode.clamp(0, 1);
+        if self.debugger_mode == 1 {
+            self.debug_test_files = super::foundry_tests::files(&self.workspace);
+            self.debug_tests = super::foundry_tests::names(&self.workspace, &self.debug_foundry_target);
+        }
+        self.open_activity(4);
+    }
+
+    /// Whether the test debugger is on screen, rather than another page or debugger.
+    pub fn test_debugger(&self) -> bool {
+        self.activity == 4 && self.debugger_mode == 1
     }
 
     pub fn open_toolchain(&mut self) {

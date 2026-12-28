@@ -12,6 +12,7 @@ si, stepi        one EVM instruction                   rsi  reverse
 fin, finish      run until this function returns       rfin reverse
 c, continue      run to the next breakpoint            rc   reverse
 b <line>         set a breakpoint on a source line
+b <function>     stop whenever it is entered: b deposit, b Vault.deposit
 d <line>         delete a breakpoint (d alone clears all)
 info b           list breakpoints
 goto <step>      jump to step number (1-based)
@@ -29,7 +30,7 @@ locals           Solidity locals of the function at the cursor
 calls            the call tree; frame <n> jumps to a frame's first step
 b *<pc>, b op <OP>, b entry   break on a pc, an opcode, or entering any call
 d *<pc>, d op <OP>, d entry   delete those breakpoints
-b <line|*pc|op OP> if <cond>  stop only where the condition holds
+b <line|function|*pc|op OP> if <cond>  stop only where the condition holds
 b if <cond>      stop where a condition becomes true; d if clears them
                  cond: $0 > 5, pc == 0x1a, depth == 2, balanceOf[0x…] >= 100, joined by && or ||
 watch <variable> stop where a write changes it (watch slot <n> for a raw slot); unwatch <variable>
@@ -84,7 +85,7 @@ pub fn complete(session: Option<&Session>, line: &str, labels: &HashMap<String, 
         let start = line.len() - line.trim_start().len();
         return Choices::matching(line, start, COMMANDS.iter().map(|(text, detail)| Choice::new(*text, *detail)));
     };
-    let Some((session, step)) = session.and_then(|session| Some((session, session.current()?))) else { return Choices::default() };
+    let Some((session, step)) = session.and_then(|session| Some((session, session.current()?))) else { return Choices::none("Load a transaction first.") };
     let word = complete::word_start(line);
     // Whole words between the command and the one being typed.
     let before: Vec<&str> = line[at..word.max(at)].split_whitespace().collect();
@@ -116,6 +117,11 @@ pub fn complete(session: Option<&Session>, line: &str, labels: &HashMap<String, 
                 let ran = source.iter().enumerate().filter(|(index, _)| session.line_hits(&step.address, index + 1) > 0);
                 items.extend(ran.map(|(index, text)| Choice::new((index + 1).to_string(), complete::short(text))));
             }
+            items.extend(session.functions().into_iter().map(|(name, count)| {
+                let mut choice = complete::function(&name);
+                choice.detail = if count == 0 { "function, not run".into() } else { format!("function, {count}×") };
+                choice
+            }));
             items
         }
         ("b" | "break", ["op"]) => opcodes(0..session.steps.len()),
@@ -127,6 +133,7 @@ pub fn complete(session: Option<&Session>, line: &str, labels: &HashMap<String, 
             let mut items: Vec<Choice> = lines.iter().map(|line| Choice::new(line.to_string(), "line")).collect();
             items.extend(session.pc_breaks.iter().map(|pc| Choice::new(format!("*{pc}"), "pc")));
             items.extend(session.op_breaks.iter().map(|op| Choice::new(format!("op {op}"), "opcode")));
+            items.extend(session.function_breaks.iter().map(|name| complete::function(name)));
             if session.break_on_entry {
                 items.push(Choice::new("entry", "entering any call"));
             }
@@ -261,12 +268,21 @@ pub fn run(session: &mut Session, line: &str) -> String {
             if let Err(error) = super::trace_condition::parse(&condition) {
                 return error;
             }
-            let target = args[..at].join(" ");
+            let mut target = args[..at].join(" ");
+            let function = !target.starts_with(['*']) && !target.starts_with("op ") && target != "entry" && target.parse::<usize>().is_err();
+            if function {
+                match session.function_named(&target) {
+                    Ok(name) => target = name,
+                    Err(error) => return error,
+                }
+            }
             let out = run(session, &format!("b {target}"));
             let key = if let Some(pc) = target.strip_prefix('*') {
                 parse_number(pc).map(|pc| format!("pc {pc}"))
             } else if let Some(op) = target.strip_prefix("op ") {
                 Some(format!("op {}", op.trim().to_ascii_uppercase()))
+            } else if function {
+                Some(format!("function {target}"))
             } else {
                 target.parse::<usize>().ok().map(|line| format!("line {line}"))
             };
@@ -393,12 +409,26 @@ pub fn run(session: &mut Session, line: &str) -> String {
                 session.toggle_breakpoint(line);
                 format!("Breakpoint on line {line}.")
             }
-            None => "Usage: b <line>".into(),
+            None => match args.first() {
+                None => "Usage: b <line>, b <function>, b *<pc>, b op <OPCODE>, b entry".into(),
+                Some(typed) => match session.function_named(typed) {
+                    Err(error) => error,
+                    Ok(name) if session.function_breaks.contains(&name) => format!("Already breaking in {name}."),
+                    Ok(name) => {
+                        session.function_breaks.push(name.clone());
+                        match session.functions().iter().find(|(other, _)| *other == name).map_or(0, |(_, count)| *count) {
+                            0 => format!("Break in {name}. This trace never enters it."),
+                            count => format!("Break in {name}, entered {count}×."),
+                        }
+                    }
+                },
+            },
         },
         "d" | "delete" => match args.first() {
             None => {
-                let count = session.breakpoints.len();
+                let count = session.breakpoints.len() + session.function_breaks.len();
                 session.breakpoints.clear();
+                session.function_breaks.clear();
                 format!("Deleted {count} breakpoints.")
             }
             Some(text) => match text.parse::<usize>() {
@@ -406,7 +436,16 @@ pub fn run(session: &mut Session, line: &str) -> String {
                     session.toggle_breakpoint(line);
                     format!("Deleted the breakpoint on line {line}.")
                 }
-                _ => format!("No breakpoint on line {text}."),
+                Ok(line) => format!("No breakpoint on line {line}."),
+                Err(_) => match session.function_named(text) {
+                    Ok(name) if session.function_breaks.contains(&name) => {
+                        session.function_breaks.retain(|item| *item != name);
+                        session.conditions.remove(&format!("function {name}"));
+                        format!("Deleted the breakpoint in {name}.")
+                    }
+                    Ok(name) => format!("No breakpoint in {name}."),
+                    Err(error) => error,
+                },
             },
         },
         "info" | "i" if matches!(args.first(), Some(&("b" | "break" | "breakpoints"))) => {
@@ -415,6 +454,7 @@ pub fn run(session: &mut Session, line: &str) -> String {
             let mut out: Vec<String> = lines.iter().map(|line| format!("line {line}")).collect();
             out.extend(session.pc_breaks.iter().map(|pc| format!("pc {pc}")));
             out.extend(session.op_breaks.iter().map(|op| format!("opcode {op}")));
+            out.extend(session.function_breaks.iter().map(|name| format!("function {name}")));
             if session.break_on_entry {
                 out.push("frame entry".into());
             }
@@ -715,6 +755,7 @@ mod tests {
         let mut session = session();
         assert_eq!(texts(None, "st"), ["step", "stepi"]);
         assert!(texts(None, "find ").is_empty(), "arguments need a trace");
+        assert_eq!(complete(None, "find ", &labels, &saved).note, "Load a transaction first.");
         assert_eq!(texts(Some(&session), "find "), ["SLOAD", "STOP"], "only what is still ahead");
         assert!(texts(Some(&session), "rfind ").is_empty());
         assert_eq!(texts(Some(&session), "b op s"), ["SLOAD", "STOP"]);

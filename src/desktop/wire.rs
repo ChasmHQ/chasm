@@ -10,7 +10,7 @@ macro_rules! on_int {
             if state.transition_pending() { return; }
             $apply(&mut state, value);
             drop(state);
-            if matches!(stringify!($method), "on_open_activity" | "on_select_contract" | "on_select_deployment" | "on_select_document" | "on_close_document") { panels::focus_current(); }
+            if matches!(stringify!($method), "on_open_activity" | "on_open_debugger" | "on_select_contract" | "on_select_deployment" | "on_select_document" | "on_close_document") { panels::focus_current(); }
             paint(&weak, &held);
         });
     }};
@@ -49,6 +49,7 @@ macro_rules! on_void {
 pub(super) fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: tokio::runtime::Handle) {
     native_live_wallet::wire(ui, state, runtime.clone());
     on_int!(ui, state, on_open_activity, |state: &mut DesktopState, value| state.open_activity(value));
+    on_int!(ui, state, on_open_debugger, |state: &mut DesktopState, mode| state.open_debugger(mode));
     {
         let held = state.clone();
         ui.global::<Logic>().on_request_input_edited(move || {
@@ -161,11 +162,7 @@ pub(super) fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: t
         state.sidebar_collapsed = false;
         if let Err(error) = save_sidebar(&state.workspace, 250.0, false) { state.notice = error; }
     });
-    on_void!(ui, state, on_toggle_sidebar, |state: &mut DesktopState| {
-        if !state.workspace_ready { return; }
-        state.sidebar_collapsed = !state.sidebar_collapsed;
-        if let Err(error) = save_sidebar(&state.workspace, state.sidebar_width, state.sidebar_collapsed) { state.notice = error; }
-    });
+    on_void!(ui, state, on_toggle_sidebar, panels::toggle_sidebar);
     on_void!(ui, state, on_refresh_wallet, |state: &mut DesktopState| {
         if state.can_start_wallet_operation() { state.refresh_keystores(); }
     });

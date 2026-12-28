@@ -12,7 +12,7 @@ fn debugger_panes_keep_session_and_fields_at_minimum_and_normal_viewports() {
     .unwrap();
     let ui = MainWindow::new().unwrap();
     ui.show().unwrap();
-    // The worker debugger uses the same stepping keys as the terminal TUI. Capture
+    // The test debugger uses the step debugger's stepping keys. Capture
     // these callbacks before wiring the real controller; no session or node is needed.
     let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let captured = actions.clone();
@@ -26,12 +26,18 @@ fn debugger_panes_keep_session_and_fields_at_minimum_and_normal_viewports() {
     ui.global::<DebugData>().set_breakpoint_here("Fixture.sol:2".into());
     // Give the workspace scope focus, as in an open workspace.
     ui.invoke_focus_workspace_shortcuts();
-    for key in [slint::platform::Key::F5, slint::platform::Key::F6, slint::platform::Key::F7,
-        slint::platform::Key::F8, slint::platform::Key::F9, slint::platform::Key::F10] {
+    for key in [slint::platform::Key::F5, slint::platform::Key::F11, slint::platform::Key::F10,
+        slint::platform::Key::F9, slint::platform::Key::F7] {
         ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
         ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: key.into() });
     }
-    assert_eq!(*actions.borrow(), ["continue", "finish", "step_line", "next_line", "breakpoint", "step_opcode"]);
+    let shift = slint::platform::Key::Shift;
+    let out = slint::platform::Key::F11;
+    ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: shift.into() });
+    ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: out.into() });
+    ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: out.into() });
+    ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: shift.into() });
+    assert_eq!(*actions.borrow(), ["continue", "step_line", "next_line", "breakpoint", "step_opcode", "finish"]);
     // In recorded-trace mode, these events must not be routed to the live worker.
     actions.borrow_mut().clear();
     ui.global::<AppData>().set_debugger_mode(0);
@@ -45,6 +51,7 @@ fn debugger_panes_keep_session_and_fields_at_minimum_and_normal_viewports() {
         .unwrap();
     let mut initial = DesktopState::new(root.path().into(), 1.0);
     initial.activity = 4;
+    initial.debugger_mode = 1;
     initial.layout = layout::Layout::preset(layout::Preset::Debugging);
     let start = initial.debug.begin_start().unwrap();
     let envelope = json!({"id":"layout-fixture","generation":1,"revision":1,"sequence":1,"state":"paused","busy":false,"snapshot":{"status":{"stopped":true,"pc":32,"location":{"file":"Fixture.sol","line":2}},"capabilities":{"source":true,"locals":true,"solidity":true,"restart":false},"panes":{"source":{"file":"Fixture.sol","items":[{"line":1,"text":"contract Fixture {","current":false},{"line":2,"text":"uint256 value;","current":true}]},"disassembly":{"rows":[{"pc":32,"text":"PUSH1 0x20","current":true}]},"frames":{"items":[{"name":"Fixture.run()","depth":0}]},"locals":{"items":[{"name":"value","value":"25"}]},"memory":{"offset":0,"items":[{"offset":0,"data":"0x00000000000000000000000000000019"}]},"stack":{"items":["0x19"]}}},"error":null,"result":{"evaluation":{"display":"25","kept":false}}});
@@ -63,8 +70,6 @@ fn debugger_panes_keep_session_and_fields_at_minimum_and_normal_viewports() {
                 state.zoom = *zoom;
                 state.zoom_index = index as i32;
                 state.layout = layout::Layout::preset(layout::Preset::Debugging);
-                state.layout.hide(&layout::PaneId::new(layout::PaneKind::Navigation, None)).unwrap();
-                state.layout.bottom_height = 170.0;
             }
             for view in 0..5 {
                 {

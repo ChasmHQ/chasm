@@ -24,7 +24,13 @@ build are gone. Technical detail for each area is in the
 - The **step debugger** moves forward and back through any transaction or call on the project node, with variables, storage by name, call tree and gas per line.
 - Conditional breakpoints, watchpoints, several transactions in one session, and comparison with a saved trace.
 - The **test debugger** runs Foundry tests and saved captures live, now in Rust. It was called *offline engine*.
-- **Tab completes commands** in both debugger consoles, from what the session holds: variables with their values, mapping keys by account name, lines that ran, opcodes and breakpoints.
+- The test debugger opens on one form: choose the test file and the test, trust the project, start. **Stop and close** returns to it. A compile error shows in the form.
+- The same click always opens the same view. Before, hiding a pane could leave the Macro library in the test debugger, and a layout preset could hide the sidebar for good.
+- **Both debuggers use the same keys:** F11 into, F10 over, Shift+F11 out, F7 one instruction. In the test debugger F6, F7, F8 and F10 meant something else before. `chasm cli` keeps its keys.
+- Locals, arguments, calls and the stack read as text instead of JSON.
+- **Breakpoints by function** in the step debugger too: `b deposit` or `b Vault.deposit`.
+- **Tab completes commands** in both debugger consoles, from what the session holds: variables with their values, mapping keys by account name, lines that ran, functions, opcodes and breakpoints. It says when nothing matches.
+- The *Panels* menu shows what is open, and says why a panel is not available on this page.
 - Contracts built in another Foundry folder map to source without recompiling.
 - `chasm cli` opens the same debugger in a terminal.
 

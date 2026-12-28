@@ -33,12 +33,14 @@ for AI clients see [AI_CONTROL.md](../AI_CONTROL.md).
 - **Variables.**
   - The call's decoded arguments.
   - Every storage write by variable name, with its old and new value. Mapping keys and array indexes are recovered from the trace.
-- **sevm-style console**, with Tab completion for commands, variables, mapping keys, lines and opcodes:
+- **sevm-style console**, with Tab completion for commands, variables, mapping keys, lines, functions and opcodes:
   - `s`, `n`, `si`, `fin`, `c`, `rc`;
   - `b 28`, `p stack[0]`, `x 0x40`, `sload 0`, `find SSTORE`, `args`, `writes`, `locals`, `gas`;
   - `p balanceOf[0xf39F…]`, `p position.amount` at any step, and `diff` for the whole state change, without `cast index`;
+  - `b deposit` or `b Vault.deposit` stops each time that function is entered;
   - `b op SSTORE if $1 > 100`, `watch balanceOf[0x…]`, several transactions in one session (`tx 2`), and `compare` against a saved trace.
 - **Panes float and dock** like any other pane; *Panels > Step debugger layout* lays them out like the sevm TUI. Panel controls distinguish undock, return to dock, position and hide; closing a floating panel window returns that panel to its previous dock location.
+- **Test debugger** for Foundry tests: open *Foundry test or capture*, choose the file and the test, tick *I trust this project* and press **Start test**. **Stop and close** returns to the form. It uses the step debugger's keys.
 - **Captures** from the test debugger are saved in `.chasm/captures/` and replay without the network. The native debugger can report terminal revert and known halt/out-of-gas reasons; a caught internal revert is not a terminal failure.
 - **Foundry test isolation.** Built-in cheat state and the session environment overlay are recreated between tests. Reset of an active local/Foundry session is still refused when a fresh session cannot be reconstructed safely.
 - **Saved traces** in `.chasm/traces/`. They reopen without the node.

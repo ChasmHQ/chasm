@@ -8,12 +8,14 @@ export struct ChoiceRow { text: string, detail: string }
 export component ChoiceList inherits Rectangle {
     in property <[ChoiceRow]> choices;
     in property <int> selected;
+    // Said instead of a list when Tab finds nothing.
+    in property <string> note;
     // Space above the prompt.
     in property <length> available;
     callback picked(int);
     private property <length> row-height: 1.375rem;
-    visible: root.choices.length > 0;
-    height: min(root.available, root.choices.length * root.row-height + 2px);
+    visible: root.choices.length > 0 || root.note != "";
+    height: min(root.available, max(root.choices.length, root.note == "" ? 0 : 1) * root.row-height + 2px);
     background: Theme.panel;
     border-width: 1px;
     border-color: Theme.edge;
@@ -25,10 +27,14 @@ export component ChoiceList inherits Rectangle {
     }
     changed selected => { root.reveal(); }
     changed choices => { list.content-y = 0px; root.reveal(); }
+    if root.note != "" && root.choices.length == 0: Text {
+        x: 0.625rem; width: parent.width - 1.25rem; height: parent.height;
+        text: root.note; color: Theme.muted; font-size: 0.75rem;
+        vertical-alignment: center; overflow: elide;
+    }
     list := ListView {
         x: 1px; y: 1px;
         width: parent.width - 2px; height: parent.height - 2px;
-        min-height: 0px;
         for item[index] in root.choices: Rectangle {
             height: root.row-height;
             background: index == root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
