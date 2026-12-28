@@ -112,7 +112,7 @@ pub fn bind(ui: &MainWindow, state: &State, runtime: tokio::runtime::Handle, inv
                 Ok(mut layout) => {
                     let mut state = state.lock().unwrap();
                     retain_live_owners(&mut layout, &state);
-                    // Layouts saved before the side Response pane existed gain it;
+                    // Layouts saved before the side Result pane existed gain it;
                     // one the user hid is stored as hidden and stays that way.
                     let response = PaneId::new(PaneKind::CallResult, None);
                     if layout.placement(&response).is_none() {
@@ -462,10 +462,23 @@ fn wire_host(ui: &MainWindow, registry: &Hosts, host: Option<PaneId>) {
         ui.invoke_drop_pane(pane, x, y);
     });
     let view = ui.as_weak();
+    let weak = Rc::downgrade(registry);
     ui.global::<PanelLogic>().on_viewport_changed(move || {
-        if let Some(ui) = view.upgrade() {
-            let zoom = ui.global::<super::Theme>().get_zoom();
-            update_viewport(&ui, zoom);
+        let Some(ui) = view.upgrade() else { return };
+        let zoom = ui.global::<super::Theme>().get_zoom();
+        update_viewport(&ui, zoom);
+        if ui.get_panel_host() {
+            return;
+        }
+        let Some(state) = weak.upgrade().and_then(|registry| registry.try_borrow().ok().map(|registry| registry.state.clone())) else { return };
+        let turned = {
+            let Ok(mut state) = state.try_lock() else { return };
+            let before = state.narrow();
+            state.window_width = ui.global::<PanelData>().get_viewport_width();
+            before != state.narrow()
+        };
+        if turned {
+            refresh_all();
         }
     });
     let weak = Rc::downgrade(registry);
@@ -1380,6 +1393,7 @@ fn menu_rows(state: &DesktopState) -> Vec<PanelMenuRow> {
             let reason = match kind {
                 PaneKind::Document | PaneKind::CallResult | PaneKind::Storage if state.activity == 4 => "not in the debugger",
                 PaneKind::CallResult if contract.is_none_or(|doc| doc.contract_view.target.is_none()) => "open a deployed contract",
+                PaneKind::CallResult if result_below(state) => "below the inputs",
                 PaneKind::Storage if contract.is_none() => "open a contract",
                 _ => "",
             };
@@ -1481,7 +1495,22 @@ fn document_for<'a>(state: &'a DesktopState, id: &PaneId) -> Option<&'a Document
         None => None,
     }
 }
-/// The generic Response pane shows the active contract instance's result,
+/// In a narrow window the docked Result pane gives its place to the request,
+/// and the result shows below the inputs instead.
+fn result_below(state: &DesktopState) -> bool {
+    state.narrow() && matches!(state.layout.placement(&PaneId::new(PaneKind::CallResult, None)), Some(Placement::Docked { .. }))
+}
+
+/// Whether the sidebar, with its function list, is beside this pane.
+fn beside_sidebar(state: &DesktopState, id: &PaneId) -> bool {
+    let sidebar = PaneId::new(PaneKind::Navigation, None);
+    id.owner.is_none()
+        && state.layout.maximized.is_none()
+        && displayed(state, &sidebar)
+        && matches!(state.layout.placement(&sidebar), Some(Placement::Docked { .. } | Placement::Floating { .. }))
+}
+
+/// The generic Result pane shows the active contract instance's result,
 /// unless that tab's result already has its own pane.
 fn side_response(state: &DesktopState, doc: &Document) -> bool {
     state.current_document_id().as_deref() == Some(doc.id.as_str())
@@ -1491,6 +1520,7 @@ fn side_response(state: &DesktopState, doc: &Document) -> bool {
             state.layout.placement(&PaneId::new(PaneKind::CallResult, None)),
             Some(Placement::Docked { .. } | Placement::Floating { .. })
         )
+        && !result_below(state)
         && state.layout.placement(&PaneId::new(PaneKind::CallResult, Some(doc.id.clone()))).is_none()
 }
 
@@ -1568,6 +1598,7 @@ fn projection(
         .map(|doc| {
             let mut view = super::native_contract::presentation(state, doc);
             view.result_side = side_response(state, doc);
+            view.functions_shown = !beside_sidebar(state, id);
             view.result_detached = view.result_side
                 || state.layout.placement(&PaneId::new(PaneKind::CallResult, Some(doc.id.clone()))).is_some();
             view.storage_detached =
@@ -1588,18 +1619,13 @@ fn projection(
         deployment,
     )
 }
-fn document_role(kind: i32) -> &'static str {
-    match kind {
-        0 => "Request",
-        1 => "Constructor",
-        2 => "Keystores",
-        3 => "Trace",
-        4 => "Lookup",
-        5 => "Conversion",
-        6 => "Macro library",
-        7 => "Build",
-        8 => "Toolchain",
-        _ => "Document",
+/// What a document pane's header names: the page, or the contract and its address.
+fn document_heading(document: Option<&Document>) -> String {
+    let Some(doc) = document else { return "Contracts".into() };
+    match (doc.kind, &doc.contract_view.target) {
+        (0, Some(target)) => format!("{} · {}", doc.contract_name().unwrap_or(&doc.title), super::render::short_address(&target.address)),
+        (0, None) => format!("{} · not deployed", doc.contract_name().unwrap_or(&doc.title)),
+        _ => doc.title.clone(),
     }
 }
 
@@ -1622,15 +1648,14 @@ fn zone_projection(state: &DesktopState, zone: Zone) -> ZoneProjection {
         .enumerate()
         .map(|(index, pane)| {
             let projected = projection(state, Some(&pane.id));
-            // The document strip already names the document; stacked pane tabs name the role.
-            let title = if pane.id.kind == PaneKind::Document { document_role(projected.3).to_string() } else { projected.1 };
+            let title = if pane.id.kind == PaneKind::Document { document_heading(document_for(state, &pane.id)) } else { projected.1 };
             PanelRow { id: pane.id.stable_key().into(), title: title.into(), active: Some(index) == active }
         })
         .collect();
     let (kind, mut title, owner, document_kind, document_title, document_body, contract, deployment) =
         projection(state, selected);
-    if selected.is_some_and(|id| id.kind == PaneKind::Document) {
-        title = document_role(document_kind).into();
+    if let Some(id) = selected.filter(|id| id.kind == PaneKind::Document) {
+        title = document_heading(document_for(state, id));
     }
     ZoneProjection {
         rows,

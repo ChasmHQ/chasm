@@ -1,10 +1,9 @@
 export global Theme {
     in property <float> zoom: 1;
     out property <length> unit: 1px * zoom;
-    out property <length> rail-width: 48 * unit;
+    out property <length> rail-width: 64 * unit;
     out property <length> sidebar-width: 250 * unit;
     out property <length> menu-height: 28 * unit;
-    out property <length> toolbar-height: 40 * unit;
     out property <length> tab-height: 32 * unit;
     out property <length> dock-height: 150 * unit;
     out property <length> status-height: 26 * unit;
@@ -202,7 +201,7 @@ export component CloseButton inherits ActionControl {
 export component RailIcon inherits ActionControl {
     in property <image> icon;
     checkable: true;
-    height: 2.625rem;
+    height: 3rem;
     horizontal-stretch: 1;
     vertical-stretch: 0;
     Rectangle {
@@ -216,10 +215,20 @@ export component RailIcon inherits ActionControl {
     Image {
         source: root.icon;
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: 0.375rem;
         width: 1.25rem;
         height: 1.25rem;
         colorize: root.selected ? Theme.icon-active : Theme.icon;
+        accessible-role: none;
+    }
+    Text {
+        y: 1.8125rem;
+        width: parent.width;
+        text: root.label;
+        color: root.selected ? Theme.text : Theme.muted;
+        font-size: 0.6875rem;
+        horizontal-alignment: center;
+        overflow: elide;
         accessible-role: none;
     }
 }
@@ -375,41 +384,6 @@ export component SideRow inherits ActionControl {
     }
 }
 
-export component DocTabChip inherits ActionControl {
-    in property <string> title;
-    in property <int> kind;
-    callback closed();
-    label: root.title;
-    checkable: true;
-    width: 10.625rem;
-    height: Theme.tab-height;
-    horizontal-stretch: 0;
-    Rectangle {
-        y: 0px;
-        width: parent.width;
-        height: 2 * Theme.unit;
-        background: Theme.accent;
-        visible: root.selected;
-    }
-    Text {
-        x: 0.75rem;
-        y: 0px;
-        width: max(0px, parent.width - 2.75rem);
-        height: parent.height;
-        text: root.title;
-        color: root.selected ? Theme.text : Theme.muted;
-        font-size: 0.8125rem;
-        vertical-alignment: center;
-        overflow: elide;
-        accessible-role: none;
-    }
-    CloseButton {
-        x: parent.width - self.width - 0.125rem;
-        y: (parent.height - self.height) / 2;
-        label: "Close \{root.title}";
-        clicked => { root.closed(); }
-    }
-}
 
 export component DockTab inherits ActionControl {
     // A flat tab leaves its background and underline to the enclosing tab.

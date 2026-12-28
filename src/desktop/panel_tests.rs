@@ -274,8 +274,20 @@ fn side_response_follows_the_bound_contract_tab_only() {
     });
     assert!(displayed(&state, &generic));
     let right = zone_projection(&state, Zone::Right);
-    assert_eq!((right.kind, right.title.as_str(), right.owner.as_str()), (2, "Response", state.documents[1].id.as_str()));
-    assert_eq!(zone_projection(&state, Zone::Center).title, "Request");
+    assert_eq!((right.kind, right.title.as_str(), right.owner.as_str()), (2, "Result", state.documents[1].id.as_str()));
+    assert_eq!(zone_projection(&state, Zone::Center).title, "Bank B · 0x0000…0001");
+    assert!(!zone_projection(&state, Zone::Center).contract.functions_shown, "the sidebar has the functions");
+    state.sidebar_collapsed = true;
+    assert!(zone_projection(&state, Zone::Center).contract.functions_shown);
+    state.sidebar_collapsed = false;
+    // Too narrow for three columns: the result goes below the inputs.
+    state.window_width = 1000.0;
+    assert!(!displayed(&state, &generic));
+    let center = zone_projection(&state, Zone::Center).contract;
+    assert!(!center.result_side && !center.result_detached);
+    assert_eq!(menu_rows(&state).into_iter().find(|row| row.id == "call_result").unwrap().reason, "below the inputs");
+    state.window_width = 1360.0;
+    assert!(displayed(&state, &generic));
     // An owned result pane wins, and the generic one steps aside.
     let owned = PaneId::new(PaneKind::CallResult, Some(state.documents[1].id.clone()));
     state.layout.ensure(owned, Zone::Bottom).unwrap();

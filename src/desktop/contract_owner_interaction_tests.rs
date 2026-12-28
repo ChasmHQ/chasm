@@ -28,12 +28,12 @@ mod fixture {
             ContractResult {
                 x: 0px; y: 0px; width: 800px; height: 180px;
                 owner: "owner-a";
-                view: { has-result: true, result-context: "Result A", simple-output: "A" };
+                view: { has-result: true, result-context: "Result A", result-body: "A" };
             }
             ContractResult {
                 x: 0px; y: 180px; width: 800px; height: 180px;
                 owner: root.selected-owner;
-                view: { has-result: true, result-context: "Result B", simple-output: "B" };
+                view: { has-result: true, result-context: "Result B", result-body: "B" };
             }
         }
     }
@@ -60,7 +60,7 @@ fn click_debug_steps(window: &slint::Window, calls: &RefCell<Vec<String>>, y: f3
             return;
         }
     }
-    panic!("Debug steps did not emit a callback in toolbar at y={y}");
+    panic!("Debug did not emit a callback in toolbar at y={y}");
 }
 
 /// "ether to wei" once sent 3 ether while the field still showed 3: typing
@@ -116,7 +116,7 @@ fn debug_steps_uses_result_panel_owner_not_selected_context() {
     });
 
     assert_eq!(ui.get_selected_owner(), "owner-b");
-    click_debug_steps(ui.window(), &calls, 47.0, "owner-a");
+    click_debug_steps(ui.window(), &calls, 16.0, "owner-a");
     // The click focuses the actual ActionControl; Return must route identically.
     calls.borrow_mut().clear();
     use slint::platform::WindowEvent;
@@ -124,7 +124,7 @@ fn debug_steps_uses_result_panel_owner_not_selected_context() {
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Return.into() });
     assert_eq!(calls.borrow().as_slice(), &["owner-a"]);
 
-    click_debug_steps(ui.window(), &calls, 227.0, "owner-b");
+    click_debug_steps(ui.window(), &calls, 196.0, "owner-b");
     assert_eq!(ui.get_selected_owner(), "owner-b");
     ui.hide().unwrap();
 }

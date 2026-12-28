@@ -90,7 +90,7 @@ class App(Session):
         time.sleep(0.4)
         self.fill("Constructor _name (string)", name)
         self.fill("Constructor _minDeposit (uint256)", minimum)
-        self.click("Deploy", nth=1)
+        self.click("Deploy")
         self.wait("Connected instance")
         time.sleep(0.5)
 
@@ -180,7 +180,7 @@ def contract(options):
         check("the sender is shown", u.has("Sender: Anvil #0"))
         field = u.find("Constructor _name (string)", role="TextInput", nth=1) or u.find("Constructor _name (string)", role="TextInput")
         check("input fields fill their row", field["w"] > 300, field)
-        u.click("Deploy", nth=1)
+        u.click("Deploy")
         u.wait("Connected instance")
         time.sleep(0.5)
         u.shot("deployed")
@@ -200,8 +200,11 @@ def contract(options):
         check("a change made outside the app shows up, cut to six decimals", u.account().endswith(", 1.234567 ETH"), u.account())
         rpc("anvil_setBalance", "0x" + OWNER, hex(10000 * 10**18))
         check("the result is not marked stale", not u.has("inputs changed since"))
-        right = max(item["x"] + item["w"] for item in u.shown() if item["label"] in ("Debug steps", "Copy", "Save..."))
+        check("the result says what happened, once", u.labels().count("Transaction confirmed") == 1 and u.has("SimpleVault.deposit()"), u.labels())
+        u.click("Show details")
+        right = max(item["x"] + item["w"] for item in u.shown() if item["label"] in ("Debug", "Copy", "Save..."))
         check("result actions fit the pane", right <= 1360, right)
+        u.click("Hide details")
 
         u.click("TX withdraw")
         u.fill("amount (uint256)", "3")
@@ -233,6 +236,7 @@ def contract(options):
         u.click("Send")
         u.wait("Transaction confirmed")
         check("withdraw", node() == 3 and u.block() == "block 3", (node(), u.block()))
+        u.click("Show details")
         u.click("Trace")
         u.click("Load trace")
         time.sleep(4)
@@ -456,7 +460,16 @@ def debugger(options):
         u.debug_revert()
         # Lists settle over a few frames, and only a rendered frame counts headlessly.
         u.shot("opening")
+        check("the first view is code, variables and console", bool(u.find("716 REVERT")) is False and u.has("Trace console") and u.has("amount"), u.labels())
+        check("rare steps wait in a menu", not u.find("← Into") and not u.find("Step instruction") and bool(u.find("← Over")))
+        u.click("More steps")
+        u.shot("more")
+        check("the menu names their keys", bool(u.find("← Into")) and bool(u.find("Step instruction")))
+        u.key("esc")
+        u.click("Debugger view")
+        u.click("Opcodes")
         time.sleep(0.5)
+        check("Step instruction comes with the opcodes", bool(u.find("Step instruction")) and bool(u.find("Next")))
         u.shot("debugger")
         # 720 is the height a new window opens with.
         for height in (720, 790, 820):
@@ -505,7 +518,7 @@ def debugger_views(options):
     def test_view(u, when):
         """The test debugger is on screen, and nothing of another page is."""
         labels = u.labels()
-        check(f"the test debugger shows {when}", "Debug a Foundry test" in labels and "Macro library" not in labels and "No tab open" not in labels, labels)
+        check(f"the test debugger shows {when}", "Debug a Foundry test" in labels and "Add step" not in labels and "No contract open" not in labels, labels)
 
     def first(u):
         u.wait("Deploy WorkshopVault", 120)
@@ -759,7 +772,7 @@ def complete(options):
         u.fill("Call value", "2000")
         u.click("Send")
         u.wait("Transaction confirmed")
-        u.click("Debug steps")
+        u.click("Debug")
         u.wait(" of ")
         time.sleep(1)
         line, found = tab("p")
@@ -919,7 +932,7 @@ def storage(options):
 
         u.click("Deploy Ledger")
         time.sleep(0.5)
-        u.click("Deploy", nth=1)
+        u.click("Deploy")
         u.wait("Connected instance")
         u.click("Storage")
         u.wait("2 variable(s)")
@@ -942,6 +955,69 @@ def storage(options):
     session(options, "storage", body, sources=ledger_sources)
 
 
+def navigation(options):
+    """Every open contract is reachable from the sidebar, and the result has a place at every size."""
+    def body(u):
+        u.wait("Deploy SimpleVault", 120)
+        u.deploy()
+        check("no document tabs and no toolbar", not u.find("Layout") and len([item for item in u.shown() if item["label"] == "SimpleVault" and item["role"] == "Button"]) == 1, u.labels())
+        check("the functions are listed once", not u.has("Functions"))
+        u.click("VIEW owner")
+        check("a view function only has Read", bool(u.find("Read")) and not u.find("Send") and not u.find("Try without sending"))
+        u.click("Read")
+        u.wait("Value read")
+        u.click("PAY deposit")
+        check("other functions have Send and a try", bool(u.find("Send")) and bool(u.find("Try without sending")) and not u.find("Read"))
+        u.click("Try without sending")
+        u.until(lambda _: any("BelowMinimum(sent: 0, minimum: 1)" in (item["value"] or "") for item in u.shown()), 30, "the revert reason")
+        u.fill("Call value", "5")
+        u.click("Try without sending")
+        u.wait("It would succeed. Nothing was sent.")
+        check("trying sends nothing", node() == 1, node())
+        u.shot("tried")
+
+        u.click("Deploy SimpleVault")
+        u.click("Details")
+        u.fill("Address to attach", VAULT)
+        u.click("Attach")
+        u.wait("Also open")
+        u.click("Explorer")
+        u.click("Chain")
+        check("the sidebar and the tab agree on Chain", len([item for item in u.shown() if item["label"] == "Chain"]) == 2)
+        u.click("Contracts")
+        rows = [item for item in u.shown() if item["label"].startswith("SimpleVault at ")]
+        check("both open contracts are in the sidebar", len(rows) == 2, u.labels())
+        u.click(rows[0]["label"])
+        u.click("PAY deposit")
+        check("its input and result are kept", u.value("Call value") == "5" and u.has("It would succeed"), u.value("Call value"))
+        u.shot("also-open")
+        u.click("Close SimpleVault")
+        time.sleep(0.4)
+        check("closing it stays on this page", not u.has("Also open") and u.has("Connected instance"), u.labels())
+
+        u.click("Hide panel")
+        time.sleep(0.5)
+        check("without the sidebar the page lists the functions", u.has("Functions"))
+        u.menu("View", "Show sidebar")
+        time.sleep(0.5)
+        check("and not beside it", not u.has("Functions"))
+
+        for width in (1100, 900):
+            u.send("resize", w=width, h=720)
+            time.sleep(0.8)
+            result = next((item for item in u.shown() if item["label"].startswith("It would succeed")), None)
+            if result is None:
+                u.click("Result")
+                result = next((item for item in u.shown() if item["label"].startswith("It would succeed")), None)
+                u.shot(f"result-{width}")
+                u.click("Interact")
+            send = u.find("Send")
+            u.shot(f"narrow-{width}")
+            check(f"at {width} px the inputs and the result fit", bool(result) and bool(send) and send["x"] + send["w"] <= width and result["x"] + result["w"] <= width, (send, result))
+
+    session(options, "navigation", body)
+
+
 def pages(options):
     """Every page and menu opens; compile errors and custom errors are explained."""
     def body(u):
@@ -960,7 +1036,7 @@ def pages(options):
 
         u.deploy()
         u.click("VIEW minDeposit")
-        u.click("Read / Simulate")
+        u.click("Read")
         time.sleep(2)
         check("a read returns its value", any("Return 1: 1" in (item["value"] or item["label"]) for item in u.shown()))
         u.click("PAY deposit")
@@ -1148,7 +1224,7 @@ def demo(options):
         u.click("Anvil dev key #0")
         u.click("Deploy DemoVault")
         time.sleep(0.4)
-        u.click("Deploy", nth=1)
+        u.click("Deploy")
         u.wait("Connected instance")
         u.click("PAY deposit")
         u.click("ether")
@@ -1178,11 +1254,14 @@ def demo(options):
         time.sleep(1)
         move(u, "2")
         u.wait("Transaction confirmed")
-        u.click("Debug steps")
+        u.click("Debug")
         u.wait(" of ")
         time.sleep(1)
         u.click("Variables")
         time.sleep(1)
+        u.click("Debugger view")
+        u.click("Opcodes")
+        time.sleep(0.5)
         u.click("Next")  # the first SSTORE
         time.sleep(0.5)
         u.click("Step instruction", contains=True)
@@ -1221,7 +1300,7 @@ def demo(options):
         u.wait("artifact is missing or changed", 60)
         u.click("Deploy DemoVault")
         time.sleep(0.5)
-        u.click("Deploy", nth=1)
+        u.click("Deploy")
         u.wait("Deployed DemoVault")
         time.sleep(1)
         move(u, "2", nth=1)  # the old deployment is still listed first
@@ -1232,7 +1311,7 @@ def demo(options):
     session(options, "demo", body, sources=sources)
 
 
-FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, debugger_views, test_debugger, menus, complete, macros, storage, pages, keystore, busy_ports, no_foundry, foundry, fork)}
+FLOWS = {flow.__name__: flow for flow in (welcome, contract, demo, ai, debugger, debugger_views, test_debugger, menus, complete, macros, storage, navigation, pages, keystore, busy_ports, no_foundry, foundry, fork)}
 
 
 def newest_test_binary():

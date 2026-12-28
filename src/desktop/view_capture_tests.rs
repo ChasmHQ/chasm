@@ -197,6 +197,7 @@ fn every_view_renders_at_supported_sizes_and_zooms() {
                     let mut state = state.lock().unwrap();
                     state.zoom = *zoom;
                     state.zoom_index = index as i32;
+                    state.window_width = width;
                     state.layout = layout::Layout::preset(if name == "debugger" {
                         layout::Preset::Debugging
                     } else if name == "investigation" {

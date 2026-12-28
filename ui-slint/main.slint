@@ -2,7 +2,7 @@ import { ComboBox, Palette } from "std-widgets.slint";
 import { LineEdit } from "line-edit.slint";
 import { BoundLineEdit } from "bound-input.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
-import { ActionControl, CloseButton, DocTabChip, DockTab, IconButton, MenuCaption, MenuRow, MenuTitle, RailIcon, SideHeader, SideNote, SideRow, Theme } from "theme.slint";
+import { ActionControl, CloseButton, DockTab, IconButton, MenuCaption, MenuRow, MenuTitle, RailIcon, SideHeader, SideNote, SideRow, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
 import { AutomationData, AutomationLogic, AutomationPanel } from "automation.slint";
 export { AutomationData, AutomationLogic, AutomationClient } from "automation.slint";
@@ -125,6 +125,10 @@ export global AppData {
     in property <[InputRow]> function-inputs;
     in property <[DeploymentRow]> deployments;
     in property <[InstanceRow]> instance-rows;
+    // Open contracts the other two lists do not lead to; `deployment` is -1 - the tab's index.
+    in property <[InstanceRow]> open-rows;
+    // The open contract has an address, so it is a row under Deployed or Also open.
+    in property <bool> contract-bound;
     in property <[TextRow]> keystores;
     in property <[DocTab]> documents;
     in property <[LogLine]> logs;
@@ -519,9 +523,9 @@ component InstanceRowView inherits ActionControl {
         }
         if root.item.function < 0: IconButton {
             icon: @image-url("icons/close.svg"); icon-only: true;
-            label: "Remove deployment record \{root.item.label}";
+            label: root.item.deployment < 0 ? "Close \{root.item.label}" : "Remove deployment record \{root.item.label}";
             height: Theme.row-height; border-radius: 0px; transparent-background: !self.hovered;
-            clicked => { Logic.remove-deployment(root.item.deployment); }
+            clicked => { if root.item.deployment < 0 { Logic.close-document(-1 - root.item.deployment); } else { Logic.remove-deployment(root.item.deployment); } }
         }
     }
 }
@@ -539,9 +543,9 @@ component NavigationView inherits Rectangle {
                     height: min(AppData.contracts.length * Theme.row-height, 10.5rem); min-width: 0px;
                     for row[index] in AppData.contracts: Rectangle {
                         height: Theme.row-height;
-                        background: AppData.selected-contract == row.name ? Theme.selected : name-row.hovered || deploy-button.hovered ? Theme.hover : transparent;
+                        background: AppData.selected-contract == row.name && !AppData.contract-bound ? Theme.selected : name-row.hovered || deploy-button.hovered ? Theme.hover : transparent;
                         HorizontalLayout {
-                            name-row := SideRow { icon: @image-url("icons/contracts.svg"); label: row.name; transparent-background: true; selected: AppData.selected-contract == row.name; clicked => { Logic.select-contract(index); } }
+                            name-row := SideRow { icon: @image-url("icons/contracts.svg"); label: row.name; transparent-background: true; selected: AppData.selected-contract == row.name && !AppData.contract-bound; clicked => { Logic.select-contract(index); } }
                             deploy-button := IconButton {
                                 icon: @image-url("icons/deploy.svg"); label: "Deploy"; accessible-label: "Deploy \{row.name}";
                                 height: Theme.row-height; y: 0px; border-radius: 0px;
@@ -567,21 +571,24 @@ component NavigationView inherits Rectangle {
                 SideHeader { title: "Deployed"; trailing: AppData.deployments.length > 0 ? "\{AppData.deployments.length}" : ""; }
                 if AppData.deployments.length == 0: SideNote { text: "No deployments yet. Select a contract to deploy, or attach an address in its Details tab."; color: Theme.faint; font-size: 0.75rem; wrap: word-wrap; }
                 for entry in AppData.instance-rows: InstanceRowView { item: entry; }
+                if AppData.open-rows.length > 0: SideHeader { title: "Also open"; }
+                for entry in AppData.open-rows: InstanceRowView { item: entry; }
             }
             if AppData.activity == 1: VerticalLayout {
-                SideHeader { title: "Chain"; }
+                SideHeader { title: "Explorer"; }
                 SideNote { text: AppData.block-label; color: Theme.text; wrap: word-wrap; }
                 SideRow { icon: @image-url("icons/refresh.svg"); label: "Refresh chain"; clicked => { Logic.fetch-block(); } }
+                SideRow { icon: @image-url("icons/block.svg"); label: "Chain"; selected: AppData.explorer-tab == 0; clicked => { AppData.explorer-tab = 0; } }
                 SideRow { icon: @image-url("icons/search.svg"); label: "Investigation"; selected: AppData.explorer-tab == 1; clicked => { AppData.explorer-tab = 1; InvestigationLogic.open-embedded(); } }
                 SideRow { icon: @image-url("icons/logs.svg"); label: "History"; selected: AppData.explorer-tab == 2; clicked => { AppData.explorer-tab = 2; } }
-                SideRow { icon: @image-url("icons/jobs.svg"); label: "Timeline and cheats"; selected: AppData.explorer-tab == 3; clicked => { AppData.explorer-tab = 3; } }
+                SideRow { icon: @image-url("icons/jobs.svg"); label: "Timeline"; selected: AppData.explorer-tab == 3; clicked => { AppData.explorer-tab = 3; } }
             }
             if AppData.activity == 2: VerticalLayout {
                 SideHeader { title: "Tools"; }
-                SideRow { icon: @image-url("icons/converter.svg"); label: "Hex"; clicked => { Logic.set-converter-tool(0); } }
-                SideRow { icon: @image-url("icons/converter.svg"); label: "Units"; clicked => { Logic.set-converter-tool(1); } }
-                SideRow { icon: @image-url("icons/converter.svg"); label: "Keccak"; clicked => { Logic.set-converter-tool(2); } }
-                SideRow { icon: @image-url("icons/converter.svg"); label: "Selector"; clicked => { Logic.set-converter-tool(3); } }
+                SideRow { icon: @image-url("icons/converter.svg"); label: "Hex"; selected: AppData.converter-tool == 0; clicked => { Logic.set-converter-tool(0); } }
+                SideRow { icon: @image-url("icons/converter.svg"); label: "Units"; selected: AppData.converter-tool == 1; clicked => { Logic.set-converter-tool(1); } }
+                SideRow { icon: @image-url("icons/converter.svg"); label: "Keccak"; selected: AppData.converter-tool == 2; clicked => { Logic.set-converter-tool(2); } }
+                SideRow { icon: @image-url("icons/converter.svg"); label: "Selector"; selected: AppData.converter-tool == 3; clicked => { Logic.set-converter-tool(3); } }
             }
             if AppData.activity == 3: VerticalLayout {
                 SideHeader { title: "Macros"; trailing: MacroData.macros.length > 0 ? "\{MacroData.macros.length}" : ""; }
@@ -734,10 +741,10 @@ component WorkspacePane inherits Rectangle {
     in property <DeploymentView> deployment-view;
     min-width: 0px; min-height: 0px; background: Theme.canvas;
     if root.kind == 0: NavigationView { }
-    // No tab open: say what to do instead of showing a blank pane.
+    // Nothing open: say what to do instead of showing a blank pane.
     if root.kind == 1 && root.document-kind < 0: VerticalLayout {
         padding: Theme.pad * 2; spacing: 0.5rem; alignment: start;
-        SelectableText { text: "No tab open"; font-size: 1rem; font-weight: 600; }
+        SelectableText { text: "No contract open"; font-size: 1rem; font-weight: 600; }
         SelectableText { text: AppData.compile-label == "Compile failed" ? "Compilation failed. Check the compiler notice or logs, fix the error, then Recompile (Ctrl+B)." : AppData.contracts.length == 0 ? "No contracts are loaded. Recompile (Ctrl+B), then check the compiler notice or logs if the list is still empty." : "Select a contract in the sidebar. Deploy it or attach an address in Details, then select a function to read or simulate and inspect its result."; color: Theme.muted; wrap: word-wrap; min-width: 0px; }
         HorizontalLayout {
             alignment: start; spacing: 0.375rem;
@@ -803,9 +810,10 @@ component PanelZone inherits Rectangle {
     border-width: PanelData.dragging && PanelData.drag-x >= self.absolute-position.x && PanelData.drag-x < self.absolute-position.x + self.width && PanelData.drag-y >= self.absolute-position.y && PanelData.drag-y < self.absolute-position.y + self.height ? 2px : 0px;
     border-color: Theme.accent;
     background: Theme.panel;
+    pointer := TouchArea {
     VerticalLayout {
         min-width: 0px; min-height: 0px;
-        if root.tabs.length <= 1: PanelHeader { title: root.title; pane-id: root.active; zone: root.zone; tab-index: root.active-index; tab-count: root.tabs.length; }
+        if root.tabs.length <= 1: PanelHeader { title: root.title; pane-id: root.active; zone: root.zone; tab-index: root.active-index; tab-count: root.tabs.length; pointed: pointer.has-hover; }
         if root.tabs.length > 1: HorizontalLayout {
             height: Theme.tab-height; min-width: 0px;
             pane-strip := Rectangle {
@@ -859,7 +867,7 @@ component PanelZone inherits Rectangle {
                     }
                 }
             }
-            PanelHeader { title: ""; pane-id: root.active; zone: root.zone; tab-index: root.active-index; tab-count: root.tabs.length; compact: true; width: 2.5rem; horizontal-stretch: 0; }
+            PanelHeader { title: ""; pane-id: root.active; zone: root.zone; tab-index: root.active-index; tab-count: root.tabs.length; compact: true; pointed: pointer.has-hover; width: 2.5rem; horizontal-stretch: 0; }
         }
         WorkspacePane {
             kind: root.kind; owner: root.owner; document-kind: root.document-kind;
@@ -867,6 +875,7 @@ component PanelZone inherits Rectangle {
             contract-view: root.contract-view; deployment-view: root.deployment-view;
             vertical-stretch: 1;
         }
+    }
     }
 }
 
@@ -1112,6 +1121,9 @@ export component MainWindow inherits Window {
                         tools-menu := MenuTitle { label: "Tools"; open: AppData.menu-open == 4; clicked => { Logic.toggle-menu(4); } pointer-entered(x, y) => { root.hover-label = "Tools"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         help-menu := MenuTitle { label: "Help"; accessible-description: "Ctrl+/"; open: AppData.menu-open == 5; clicked => { Logic.toggle-menu(5); } pointer-entered(x, y) => { root.hover-label = "Help"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
                         Rectangle { horizontal-stretch: 1; }
+                        Text { text: "\{AppData.mode-label} \{AppData.chain-label}\{AppData.chain-warning == "" ? "" : " source chain id"}"; color: AppData.chain-warning == "" ? Theme.muted : Theme.warn; font-size: 0.75rem; vertical-alignment: center; min-width: 0px; overflow: elide; }
+                        Rectangle { width: 0.5rem; horizontal-stretch: 0; }
+                        IconButton { height: Theme.menu-height; icon: @image-url("icons/refresh.svg"); label: "Recompile"; clicked => { Logic.recompile(); } }
                         if AppData.wallet-address != "": AccountChip {
                             clicked => { Logic.open-wallet(); }
                             pointer-entered(x, y) => { root.hover-label = "\{AppData.wallet-address} · balance on \{AppData.mode-label}"; root.hover-x = x; root.hover-y = y; }
@@ -1120,35 +1132,6 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if AppData.activity != 4: Rectangle {
-                    height: Theme.toolbar-height;
-                    background: Theme.panel;
-                    ScrollView {
-                        min-width: 0px;
-                        min-height: 0px;
-                        content-width: max(self.visible-width, toolbar-content.preferred-width);
-                        content-height: self.visible-height;
-                        vertical-scrollbar-policy: always-off;
-                        toolbar-content := HorizontalLayout {
-                            padding-left: 0.375rem;
-                            padding-right: 0.5rem;
-                            padding-top: (Theme.toolbar-height - Theme.control-height) / 2;
-                            padding-bottom: self.padding-top;
-                            spacing: 0.25rem;
-                            IconButton { icon: @image-url("icons/folder.svg"); label: "Open project"; enabled: !AppData.workspace-busy && !AppData.folder-picker-busy; clicked => { Logic.open-folder(); } }
-                            if AppData.activity == 0: IconButton { icon: @image-url("icons/refresh.svg"); label: "Recompile"; clicked => { Logic.recompile(); } }
-                            if AppData.activity == 0: IconButton { icon: @image-url("icons/deploy.svg"); label: "Deploy"; enabled: AppData.selected-contract != ""; clicked => { Logic.open-deploy(); } }
-                            if AppData.activity == 0: IconButton { icon: @image-url("icons/storage.svg"); label: "Open storage"; enabled: AppData.selected-contract != ""; clicked => { Logic.open-storage(); } }
-                            Rectangle { width: 1px; background: Theme.edge; horizontal-stretch: 0; }
-                            IconButton { icon: @image-url("icons/layout.svg"); label: "Layout"; clicked => { Logic.toggle-menu(6); } }
-                            Rectangle { horizontal-stretch: 1; }
-                            SelectableText { text: AppData.mode-label; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; }
-                            SelectableText { text: AppData.chain-label; color: AppData.chain-warning == "" ? Theme.muted : Theme.warn; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; }
-                            if AppData.chain-warning != "": SelectableText { text: "source chain id"; color: Theme.warn; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; }
-                            SelectableText { text: AppData.block-label; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; }
-                        }
-                    }
-                }
                 if root.testing && !DebugData.launch-form: DebugToolbar { }
                 Rectangle { height: 1px; background: Theme.edge; }
 
@@ -1181,13 +1164,13 @@ export component MainWindow inherits Window {
                                             accessible-role: none;
                                         }
                                     }
-                                    RailIcon { icon: @image-url("icons/contracts.svg"); label: "Contracts"; selected: AppData.activity == 0 && AppData.doc-kind != 2; clicked => { Logic.open-activity(0); } pointer-entered(x, y) => { root.hover-label = "Contracts"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
-                                    RailIcon { icon: @image-url("icons/search.svg"); label: "Explorer"; selected: AppData.activity == 1; clicked => { Logic.open-activity(1); } pointer-entered(x, y) => { root.hover-label = "Explorer"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
-                                    RailIcon { icon: @image-url("icons/converter.svg"); label: "Converter"; selected: AppData.activity == 2; clicked => { Logic.open-activity(2); } pointer-entered(x, y) => { root.hover-label = "Converter"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
-                                    RailIcon { icon: @image-url("icons/macros.svg"); label: "Macros"; selected: AppData.activity == 3; clicked => { Logic.open-activity(3); } pointer-entered(x, y) => { root.hover-label = "Macros"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
-                                    RailIcon { icon: @image-url("icons/debugger.svg"); label: "Debugger"; selected: AppData.activity == 4; clicked => { Logic.open-activity(4); } pointer-entered(x, y) => { root.hover-label = "Debugger"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
+                                    RailIcon { icon: @image-url("icons/contracts.svg"); label: "Contracts"; selected: AppData.activity == 0 && AppData.doc-kind != 2 && AppData.doc-kind != 7 && AppData.doc-kind != 8; clicked => { Logic.open-activity(0); } }
+                                    RailIcon { icon: @image-url("icons/search.svg"); label: "Explorer"; selected: AppData.activity == 1; clicked => { Logic.open-activity(1); } }
+                                    RailIcon { icon: @image-url("icons/converter.svg"); label: "Converter"; selected: AppData.activity == 2; clicked => { Logic.open-activity(2); } }
+                                    RailIcon { icon: @image-url("icons/macros.svg"); label: "Macros"; selected: AppData.activity == 3; clicked => { Logic.open-activity(3); } }
+                                    RailIcon { icon: @image-url("icons/debugger.svg"); label: "Debugger"; selected: AppData.activity == 4; clicked => { Logic.open-activity(4); } }
                                     Rectangle { vertical-stretch: 1; }
-                                    RailIcon { icon: @image-url("icons/wallet.svg"); label: "Wallet"; selected: AppData.activity == 0 && AppData.doc-kind == 2; clicked => { Logic.open-wallet(); } pointer-entered(x, y) => { root.hover-label = "Wallet"; root.hover-x = x; root.hover-y = y; } pointer-exited => { root.hover-label = ""; } }
+                                    RailIcon { icon: @image-url("icons/wallet.svg"); label: "Wallet"; selected: AppData.activity == 0 && AppData.doc-kind == 2; clicked => { Logic.open-wallet(); } }
                                 }
                             }
                         }
@@ -1214,63 +1197,6 @@ export component MainWindow inherits Window {
                             background: Theme.canvas;
                             clip: true;
                             VerticalLayout {
-                                if PanelData.maximized == "" && AppData.documents.length == 0 && AppData.activity != 4: Rectangle {
-                                    height: Theme.menu-height;
-                                    background: Theme.canvas;
-                                    HorizontalLayout {
-                                        padding-left: Theme.pad;
-                                        padding-right: Theme.pad;
-                                        spacing: 0.625rem;
-                                        SelectableText { text: AppData.heading; color: Theme.text; font-size: 0.8125rem; font-weight: 600; vertical-alignment: center; min-width: 0px; overflow: elide; horizontal-stretch: 1; }
-                                        SelectableText { text: AppData.compile-label; color: Theme.faint; font-size: 0.75rem; vertical-alignment: center; horizontal-stretch: 0; }
-                                    }
-                                }
-                                if PanelData.maximized == "" && AppData.documents.length > 0 && AppData.activity != 4: Rectangle {
-                                    height: Theme.tab-height;
-                                    background: Theme.bar;
-                                    document-scroll := ScrollView {
-                                        // Tabs share the strip down to a readable minimum; past that the
-                                        // strip scrolls and keeps the active tab in view.
-                                        property <length> chip: clamp(self.visible-width / max(1, AppData.documents.length) - 1px, 7rem, 10.625rem);
-                                        property <int> active: AppData.active-document;
-                                        // The active tab widens to show its whole title (text + inset + close button).
-                                        property <length> active-chip: clamp(active-title.preferred-width + 3rem, self.chip, max(self.chip, self.visible-width / 2));
-                                        active-title := Text { visible: false; text: AppData.active-document >= 0 ? AppData.documents[AppData.active-document].title : ""; font-size: 0.8125rem; }
-                                        function reveal() {
-                                            if self.active < 0 { return; }
-                                            let left = self.active * (self.chip + 1px);
-                                            if left + self.content-x < 0px {
-                                                self.content-x = -left;
-                                            } else if left + self.active-chip + self.content-x > self.visible-width {
-                                                // Snap to a tab edge so the first visible tab is whole, not cut mid-label.
-                                                let shift = max(0px, left + self.active-chip - self.visible-width);
-                                                self.content-x = -Math.min(left, Math.ceil(shift / (self.chip + 1px)) * (self.chip + 1px));
-                                            }
-                                        }
-                                        changed active-chip => { self.reveal(); }
-                                        changed active => { self.reveal(); }
-                                        changed chip => { self.reveal(); }
-                                        changed visible-width => { self.reveal(); }
-                                        min-width: 0px;
-                                        min-height: 0px;
-                                        content-width: max(self.visible-width, document-tabs.preferred-width);
-                                        content-height: self.visible-height;
-                                        vertical-scrollbar-policy: always-off;
-                                        document-tabs := HorizontalLayout {
-                                            spacing: 1px;
-                                            alignment: start;
-                                            for doc[index] in AppData.documents: DocTabChip {
-                                                width: index == AppData.active-document ? document-scroll.active-chip : document-scroll.chip;
-                                                title: doc.title;
-                                                kind: doc.kind;
-                                                selected: AppData.active-document == index;
-                                                clicked => { Logic.select-document(index); }
-                                                closed => { Logic.close-document(index); }
-                                            }
-                                        }
-                                    }
-                                }
-                                if PanelData.maximized == "": Rectangle { height: 1px; background: Theme.edge; }
 
                                 if root.stepping: TraceDebugger { vertical-stretch: 1; }
                                 if root.testing && DebugData.launch-form: DebugLaunchForm { vertical-stretch: 1; }
@@ -1460,12 +1386,12 @@ export component MainWindow inherits Window {
                             MenuCaption { text: "Keyboard shortcuts"; }
                             MenuRow { label: "Go to anything"; shortcut: "Ctrl+K"; enabled: false; }
                             MenuRow { label: "Switch page"; shortcut: "Ctrl+1..5"; enabled: false; }
-                            MenuRow { label: "Next / previous tab"; shortcut: "Ctrl+Tab"; enabled: false; }
-                            MenuRow { label: "Close tab"; shortcut: "Ctrl+W"; enabled: false; }
+                            MenuRow { label: "Next / previous open page"; shortcut: "Ctrl+Tab"; enabled: false; }
+                            MenuRow { label: "Close this page"; shortcut: "Ctrl+W"; enabled: false; }
                             MenuRow { label: "Show or hide the sidebar"; shortcut: "Ctrl+\\"; enabled: false; }
                             MenuRow { label: "Open project"; shortcut: "Ctrl+O"; enabled: false; }
                             MenuRow { label: "Recompile"; shortcut: "Ctrl+B"; enabled: false; }
-                            MenuRow { label: "Read / simulate"; shortcut: "Ctrl+Shift+E"; enabled: false; }
+                            MenuRow { label: "Read, or try without sending"; shortcut: "Ctrl+Shift+E"; enabled: false; }
                             MenuRow { label: "Send transaction"; shortcut: "Ctrl+Enter"; enabled: false; }
                             MenuRow { label: "This list"; shortcut: "Ctrl+/"; enabled: false; }
                             MenuCaption { text: "Debugger"; }

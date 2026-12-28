@@ -29,6 +29,7 @@ python tests/live/ui_flows.py contract   # one flow
 | `menus` | every enabled row of *Panels* and *View* changes the page, and a second click undoes it |
 | `complete` | Tab and function breakpoints in the consoles of both debuggers |
 | `storage` | one entry of a mapping, and of a mapping of mappings |
+| `navigation` | sidebar rows of open contracts, Read / Send / Try without sending, the result at 1360, 1100 and 900 px |
 | `macros` | deleting a macro, with its question; adding steps, Run on a macro with a mistake, and what is kept after a restart |
 | `pages` | every page and menu, compile errors, custom errors, 150% zoom |
 | `keystore` | creates an encrypted keystore in the session folder |

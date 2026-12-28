@@ -1,6 +1,6 @@
 # Rencana perbaikan tampilan debugger
 
-**Status:** D0–D3 selesai; D5–D8 selesai; D4, D9 dan D10 dicatat, belum dikerjakan. **Baseline:** `UI` di `3d1ffd3`. **Asal:** masukan penguji (27–28 Desember 2026), lalu dicoba ulang di aplikasi headless dengan fixture `examples/debugger` dan `SimpleVault`.
+**Status:** D0–D3 selesai; D4–D10 selesai. **Baseline:** `UI` di `3d1ffd3`. **Asal:** masukan penguji (27–28 Desember 2026), lalu dicoba ulang di aplikasi headless dengan fixture `examples/debugger` dan `SimpleVault`.
 
 ## Tujuan dan kriteria lulus
 
@@ -150,10 +150,10 @@ Keputusan pengguna: tab dokumen di atas dihapus. Tab hanya dipakai untuk submenu
 | D1 | Selesai |
 | D2 | Selesai |
 | D3 | Selesai |
-| D4 | Dicatat, belum dimulai |
+| D4 | Selesai |
 | D5 | Selesai |
 | D6 | Selesai |
 | D7 | Selesai |
 | D8 | Selesai, dengan daftar macro di sidebar (D10) |
-| D9 | Dicatat, belum dimulai |
-| D10 | Dicatat, belum dimulai |
+| D9 | Selesai |
+| D10 | Selesai |

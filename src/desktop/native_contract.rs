@@ -786,7 +786,7 @@ pub fn call_block_reason(state: &DesktopState, doc: &Document, send: bool) -> Op
     let read_only = ["view", "pure"].contains(&selected.mutability.as_str());
     if send {
         if read_only {
-            return Some("Read-only functions use Read / Simulate, not Send.");
+            return Some("Read-only functions use Read, not Send.");
         }
         match state.wallet_key.as_deref() {
             None => return Some("Unlock a local keystore or choose an Anvil development account before Send."),
@@ -1343,6 +1343,7 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
         storage_busy: view.storage_busy,
         can_read_storage: ready && storage_reason.is_none(),
         call_status: view.call_status.clone().into(),
+        call_note: view.call_status.clone().into(),
         signer: signer_label(state).into(),
         read_reason: call_block_reason(state, doc, false).unwrap_or_default().into(),
         send_reason: call_block_reason(state, doc, true).unwrap_or_default().into(),
@@ -1507,6 +1508,37 @@ pub fn presentation(state: &DesktopState, doc: &Document) -> ContractViewData {
             result.context.address,
             block,
         ).into();
+        let outcome = call_outcome(result);
+        let read_only = {
+            use ethers::abi::{FunctionExt, StateMutability};
+            result.abi.functions().any(|function| function.abi_signature() == result.context.signature && matches!(function.state_mutability, StateMutability::View | StateMutability::Pure))
+        };
+        let (status, tone) = match outcome {
+            CallOutcome::Simulation if read_only => ("Value read", 1),
+            CallOutcome::Simulation => ("It would succeed. Nothing was sent.", 1),
+            CallOutcome::Confirmed => ("Transaction confirmed", 1),
+            CallOutcome::Reverted => ("Transaction reverted", 2),
+            CallOutcome::Pending => ("Sent, not in a block yet", 0),
+            CallOutcome::Unknown => ("Outcome unknown. Check the chain before sending again.", 2),
+            CallOutcome::RpcError => ("The call failed", 2),
+        };
+        data.result_status = status.into();
+        data.result_tone = tone;
+        let height = block.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok()).map(|number| number.to_string()).unwrap_or(block.clone());
+        // A receipt names its own block; a call ran on the pinned one.
+        data.result_caption = format!(
+            "{}.{}{}{}",
+            result.context.contract,
+            result.context.signature,
+            if outcome == CallOutcome::Simulation { format!(" at block {height}") } else { String::new() },
+            if view.result_revision == view.revision { "" } else { " (inputs changed since)" },
+        ).into();
+        let said = result.simple.split_once('\n').filter(|(first, _)| first.starts_with("Transaction status: ")).map_or(result.simple.as_str(), |(_, rest)| rest);
+        data.result_body = super::address_book::annotate(said, &labels).into();
+        // The result says this already, right beside it.
+        if view.call_status == call_status(outcome) {
+            data.call_note = "".into();
+        }
         data.simple_output = super::address_book::annotate(
             &format!(
                 "{}\n{}\nFunction: {}\nPinned block: {}\n\n{}",

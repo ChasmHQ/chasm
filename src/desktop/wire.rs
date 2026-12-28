@@ -67,18 +67,7 @@ pub(super) fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: t
         let held_toggle = state.clone();
         ui.global::<Logic>().on_toggle_instance(move |deployment| {
             {
-                let mut state = held_toggle.lock().unwrap();
-                let Some(address) = state.deployments.get(deployment as usize).map(|item| item.address.to_lowercase()) else { return };
-                let crowded = state.deployments.len() > 3;
-                let active = state.current_contract_view().and_then(|view| view.target.as_ref()).is_some_and(|target| target.address.to_lowercase() == address);
-                let open = !state.collapsed_instances.contains(&address) && (!crowded || active || state.expanded_instances.contains(&address));
-                if open {
-                    state.collapsed_instances.insert(address.clone());
-                    state.expanded_instances.remove(&address);
-                } else {
-                    state.collapsed_instances.remove(&address);
-                    state.expanded_instances.insert(address);
-                }
+                render::toggle_row(&mut held_toggle.lock().unwrap(), deployment);
             }
             paint(&weak_toggle, &held_toggle);
         });
@@ -86,7 +75,10 @@ pub(super) fn wire(ui: &MainWindow, state: &Arc<Mutex<DesktopState>>, runtime: t
             {
                 let mut state = held.lock().unwrap();
                 if state.transition_pending() || state.send_busy { return; }
-                state.select_deployment(deployment);
+                match render::tab_of_row(deployment) {
+                    Some(tab) => state.select_document(tab as i32),
+                    None => state.select_deployment(deployment),
+                }
                 if function >= 0 {
                     if let Some(owner) = state.current_document_id() {
                         state.select_document_function(&owner, function);

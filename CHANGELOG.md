@@ -66,6 +66,12 @@ build are gone. Technical detail for each area is in the
 - Opt-in local API and MCP server with three permission tiers. No tier can read keys, and sensitive actions need local approval.
 
 ### Interface
+- The document tabs and the toolbar row are gone. The sidebar leads to every open contract, tabs only switch between parts of a page, and the page icons have names. *Recompile* is in the menu bar; the other buttons were already in the menus or the sidebar.
+- Functions are listed once, in the sidebar. The page lists them only while the sidebar is hidden.
+- View and pure functions have only **Read**; others have **Send** and **Try without sending**, right under the inputs.
+- A result starts with what happened. Raw JSON, trace, Copy and Save are under *Show details*. In a narrow window the result goes below the inputs.
+- The buttons to float, move and hide a panel show when the pointer or keyboard focus is on it.
+- The step debugger opens on the code, the variables and the console. The rarer steps are under **More**, and **View** has the opcode list with *Find*. No key changed.
 - The menu bar shows the account in use and its balance on the project's network. A click opens the Wallet.
 - Menus are shorter: entries that repeated the toolbar, the sidebar or a page's own buttons are gone, and so is the Run menu. The debuggers and their panels are named by what they do.
 - Panels dock, float and hide. The debugger fits small windows.

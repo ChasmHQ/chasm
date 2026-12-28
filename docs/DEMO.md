@@ -58,7 +58,7 @@ available, 5 requested. The step buttons also go backward.
    | amount | `2`, then **ether to wei** |
 
 3. Press **Send**. It succeeds.
-4. Press **Debug steps** in the result, open **Variables**, then press **Next** beside *Find SSTORE*.
+4. Press **Debug** in the result. Choose **View > Opcodes**, then press **Next** beside *SSTORE*.
 
 ![The write that empties account #0, while the signer is account #1](../screenshots/native/demo-move.png)
 

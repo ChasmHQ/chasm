@@ -55,7 +55,7 @@ impl PaneKind {
         match self {
             Self::Navigation => "Navigation",
             Self::Document => "Document",
-            Self::CallResult => "Response",
+            Self::CallResult => "Result",
             Self::Storage => "Storage",
             // Short and distinct: these sit side by side in narrow pane headers.
             Self::DebugCode => "Code",

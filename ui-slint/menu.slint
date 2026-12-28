@@ -1,0 +1,50 @@
+import { ActionControl, Theme } from "theme.slint";
+
+// A menu row with one line that says what it does.
+export component MenuChoice inherits ActionControl {
+    in property <string> hint;
+    in property <string> shortcut;
+    in property <bool> checked;
+    in property <bool> danger;
+    checkable: root.checked;
+    accessible-description: root.hint;
+    height: root.hint == "" ? Theme.row-height : 2.75rem;
+    min-width: 0px;
+    HorizontalLayout {
+        padding-left: 0.75rem; padding-right: 0.75rem; spacing: 0.5rem;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1;
+            Text { text: root.label; color: !root.enabled ? Theme.faint : root.danger ? Theme.danger : Theme.text; font-size: 0.8125rem; overflow: elide; min-width: 0px; accessible-role: none; }
+            if root.hint != "": Text { text: root.hint; color: root.enabled ? Theme.muted : Theme.faint; font-size: 0.75rem; overflow: elide; min-width: 0px; accessible-role: none; }
+        }
+        if root.shortcut != "": Text { text: root.shortcut; color: Theme.faint; font-size: 0.75rem; vertical-alignment: center; accessible-role: none; }
+        if root.checked: Text { text: "✓"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; accessible-role: none; }
+    }
+}
+
+// Covers the page while it is open: a click outside or Escape closes it.
+export component MenuBox inherits Rectangle {
+    in property <length> at-x;
+    in property <length> at-y;
+    in property <length> menu-width: 17rem;
+    callback closed();
+    TouchArea { clicked => { root.closed(); } scroll-event(event) => { return accept; } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.closed(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            x: max(0px, min(root.at-x, root.width - self.width - 0.25rem));
+            y: max(0px, min(root.at-y, root.height - self.height - 0.25rem));
+            width: min(root.menu-width, root.width);
+            height: rows.preferred-height;
+            background: Theme.panel;
+            border-width: 1px; border-color: Theme.edge; border-radius: Theme.radius;
+            drop-shadow-blur: 0.75rem; drop-shadow-color: #00000088;
+            TouchArea { }
+            rows := VerticalLayout { padding: 0.25rem; @children }
+        }
+    }
+}

@@ -6,6 +6,7 @@ import { ChoiceList, ChoiceRow } from "complete.slint";
 import { ListView, ScrollView, TextEdit } from "scroll.slint";
 import { ActionControl, DockTab, IconButton, SideHeader, Theme } from "theme.slint";
 import { SelectableText } from "selectable-text.slint";
+import { MenuBox, MenuChoice } from "menu.slint";
 
 export struct TraceLine { number: int, text: string, current: bool, breakpoint: bool, hits: int }
 export struct TraceOp { index: int, pc: string, op: string, gas: string, depth: int, current: bool }
@@ -27,6 +28,8 @@ export global TraceData {
     in property <string> title;
     in property <string> summary;
     in property <string> location;
+    // The source line alone; pc and opcode are in the opcode list.
+    in property <string> place;
     in property <int> cursor;
     in property <int> total;
     in property <string> file;
@@ -53,13 +56,13 @@ export global TraceData {
     in property <string> saved-folder;
     in-out property <string> input;
     in-out property <string> opcode-filter: "SSTORE";
-    in-out property <int> state-tab: 0;
+    in-out property <int> state-tab: 4;
     // Pane sizes in logical px and the compact density switch. Kept here so
     // they survive reloading the session.
     in-out property <float> opcodes-width: 260;
     in-out property <float> state-width: 380;
     in-out property <float> console-height: 150;
-    in-out property <bool> show-opcodes: true;
+    in-out property <bool> show-opcodes: false;
     in-out property <bool> show-state: true;
     in-out property <bool> show-console: true;
     in-out property <bool> compact;
@@ -155,6 +158,8 @@ component ToolButton inherits ActionControl {
     // Narrow toolbars drop the key and may shorten the text.
     in property <bool> dense;
     in property <string> short-text;
+    // Opens a menu below it.
+    in property <bool> opens-menu;
     callback hover-tip(string);
     changed hovered => { root.hover-tip(self.hovered ? root.tip : ""); }
     label: root.text;
@@ -165,6 +170,10 @@ component ToolButton inherits ActionControl {
     content := HorizontalLayout {
         padding-left: root.dense ? 0.375rem : 0.5rem; padding-right: root.dense ? 0.375rem : 0.5rem; spacing: 0.25rem;
         Text { text: root.dense && root.short-text != "" ? root.short-text : root.text; color: root.enabled ? Theme.text : Theme.faint; font-size: 0.8125rem; vertical-alignment: center; }
+        if root.opens-menu: Rectangle {
+            width: 0.75rem;
+            Image { source: @image-url("icons/chevron-down.svg"); width: 0.75rem; height: 0.75rem; y: (parent.height - self.height) / 2; colorize: Theme.icon; accessible-role: none; }
+        }
         if root.key != "" && !root.dense: Text { text: root.key; color: Theme.faint; font-size: 0.6875rem; vertical-alignment: center; }
     }
 }
@@ -239,6 +248,12 @@ export component TraceOpsPane inherits Rectangle {
         // Docked, the panel header names the pane; the column legend stays.
         if root.embedded: TracePaneHeader { title: "Executed opcodes"; key: "trace_ops"; dock-zone: 0; }
         if !root.embedded: SideHeader { title: "pc  op  gas"; }
+        if TraceData.loaded: HorizontalLayout {
+            height: Theme.control-height; padding-left: 0.5rem; padding-right: 0.25rem; spacing: 0.125rem;
+            LineEdit { y: 0.125rem; height: parent.height - 0.25rem; min-width: 0px; font-size: 0.75rem; label: "Find opcode"; hint: "Find opcode"; text <=> TraceData.opcode-filter; accepted => { TraceLogic.next-opcode(self.text, true); } }
+            ToolButton { text: "Prev"; dense: true; enabled: TraceData.opcode-filter != ""; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, false); } }
+            ToolButton { text: "Next"; dense: true; enabled: TraceData.opcode-filter != ""; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, true); } }
+        }
         if !TraceData.loaded: NoTrace { vertical-stretch: 1; }
         if TraceData.loaded: VerticalLayout {
             vertical-stretch: 1;
@@ -412,6 +427,10 @@ export component TraceConsolePane inherits Rectangle {
 
 export component TraceDebugger inherits Rectangle {
     private property <string> tip;
+    // The open menu: more, view or none.
+    private property <string> menu;
+    private property <length> menu-x;
+    private property <length> menu-y;
     // Instruction counts are only for reading opcodes; elsewhere they look like call counts.
     private property <bool> counts-shown: TraceData.ops-docked || root.ops-shown;
     // Too narrow for source, opcodes and state side by side.
@@ -423,6 +442,13 @@ export component TraceDebugger inherits Rectangle {
     background: Theme.canvas;
     min-width: 0px; min-height: 0px;
     forward-focus: keys;
+    function open(name: string, x: length, y: length) {
+        root.menu-x = x - root.absolute-position.x;
+        root.menu-y = y - root.absolute-position.y + 2px;
+        root.menu = name;
+    }
+    // Closes the menu and gives the step keys back.
+    function done() { root.menu = ""; keys.focus(); }
     keys := FocusScope {
         // Placed by hand: the content depends on this width, so it must not feed back into it.
         x: 0px; y: 0px; width: root.width; height: root.height;
@@ -467,7 +493,7 @@ export component TraceDebugger inherits Rectangle {
                 VerticalLayout {
                     padding: Theme.pad * 2; spacing: 0.5rem; alignment: start;
                     SelectableText { text: TraceData.busy ? "Recording the execution…" : TraceData.status != "" ? TraceData.status : "Nothing loaded"; font-size: 1rem; font-weight: 600; wrap: word-wrap; }
-                    SelectableText { text: "Pick a recent transaction below, paste a hash above, or use Debug in a contract's Response pane after a Send or Simulate. Every opcode is recorded once, so you can step forwards and backwards freely."; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; }
+                    SelectableText { text: "Pick a recent transaction below, paste a hash above, or use Debug in a contract's Result pane after a call. Every opcode is recorded once, so you can step forwards and backwards freely."; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; }
                     if TraceData.saved.length > 0: SideHeader { title: "Saved traces"; trailing: "reopen without the node"; }
                     if TraceData.saved.length > 0: SelectableText { text: TraceData.saved-folder; color: Theme.faint; font-family: "Cascadia Mono"; font-size: 0.6875rem; wrap: word-wrap; }
                     for item in TraceData.saved: HorizontalLayout {
@@ -510,21 +536,18 @@ export component TraceDebugger inherits Rectangle {
                     content-width: max(self.visible-width, tools.preferred-width);
                     content-height: self.visible-height;
                     tools := HorizontalLayout {
+                        alignment: start;
                         padding-left: 0.375rem; padding-right: Theme.pad; padding-top: 0.25rem; padding-bottom: 0.25rem; spacing: 0.125rem;
-                        ToolButton { text: "Back"; key: "Shift+F5"; dense: root.narrow; tip: "Run backwards to the previous breakpoint, or the start."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("back"); } }
-                        ToolButton { text: "Continue"; key: "F5"; dense: root.narrow; tip: "Run to the next breakpoint, or the end."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("continue"); } }
+                        ToolButton { text: "← Back"; dense: root.narrow; tip: "Shift+F5  Run backwards to the previous breakpoint, or the start."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("back"); } }
+                        ToolButton { text: "Continue"; dense: root.narrow; tip: "F5  Run to the next breakpoint, or the end."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("continue"); } }
                         Rectangle { width: 1px; background: Theme.line; }
-                        if root.narrow: Text { text: "Step"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-                        ToolButton { text: "Step into"; key: "F11"; short-text: "Into"; dense: root.narrow; tip: "Next source line, entering any call or internal function it makes."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step"); } }
-                        ToolButton { text: "Step over"; key: "F10"; short-text: "Over"; dense: root.narrow; tip: "Next line in this function. Calls and internal functions on this line run to completion."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("next"); } }
-                        ToolButton { text: "Step out"; key: "Shift+F11"; short-text: "Out"; dense: root.narrow; tip: "Run until this function returns, then stop in its caller."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish"); } }
-                        ToolButton { text: "Step instruction"; key: "F7"; short-text: "Instr"; dense: root.narrow; tip: "Exactly one EVM instruction forward (sevm stepi)."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op"); } }
+                        ToolButton { text: "← Over"; dense: root.narrow; tip: "Ctrl+F10  The previous line in this function, skipping calls."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("prev-next"); } }
+                        ToolButton { text: "Step over"; dense: root.narrow; tip: "F10  Next line in this function. Calls on this line run to completion."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("next"); } }
+                        ToolButton { text: "Step into"; dense: root.narrow; tip: "F11  Next source line, entering any function it calls."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step"); } }
+                        ToolButton { text: "Step out"; dense: root.narrow; tip: "Shift+F11  Run until this function returns, then stop in its caller."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish"); } }
+                        if root.counts-shown: ToolButton { text: "Step instruction"; dense: root.narrow; tip: "F7  Exactly one EVM instruction forward."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op"); } }
                         Rectangle { width: 1px; background: Theme.line; }
-                        Text { text: "Reverse"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-                        ToolButton { text: "← Into"; key: "Ctrl+F11"; dense: root.narrow; tip: "Reverse step into: the previous source line, wherever it ran."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("step-back"); } }
-                        ToolButton { text: "← Over"; key: "Ctrl+F10"; dense: root.narrow; tip: "Reverse step over: the previous line in this function, skipping calls."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("prev-next"); } }
-                        ToolButton { text: "← Out"; key: "Ctrl+Shift+F11"; dense: root.narrow; tip: "Reverse step out: back to the step that called this function."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("finish-back"); } }
-                        ToolButton { text: "← Instruction"; key: "F8"; short-text: "← Instr"; dense: root.narrow; tip: "Exactly one EVM instruction back."; hover-tip(text) => { root.tip = text; } clicked => { TraceLogic.navigate("op-back"); } }
+                        ToolButton { text: "More"; opens-menu: true; dense: root.narrow; accessible-label: "More steps"; clicked => { root.open("more", self.absolute-position.x, self.absolute-position.y + self.height); } }
                     }
                     }
                 }
@@ -538,24 +561,11 @@ export component TraceDebugger inherits Rectangle {
                     content-height: self.visible-height;
                     summary-row := HorizontalLayout {
                         padding-left: Theme.pad; padding-right: 0.375rem; spacing: 1rem;
-                        if !root.narrow: Text { text: TraceData.title; font-weight: 600; font-size: 0.8125rem; color: Theme.text; horizontal-stretch: 0; min-width: 0px; max-width: 16rem; overflow: elide; vertical-alignment: center; }
-                        Text { text: TraceData.location; color: Theme.accent; font-family: "Cascadia Mono"; font-size: 0.75rem; horizontal-stretch: 0; min-width: 0px; max-width: 22rem; overflow: elide; vertical-alignment: center; }
+                        Text { text: TraceData.place; color: Theme.accent; font-family: "Cascadia Mono"; font-size: 0.8125rem; horizontal-stretch: 0; min-width: 0px; max-width: 22rem; overflow: elide; vertical-alignment: center; }
+                        Text { text: root.narrow ? "\{TraceData.cursor + 1}/\{TraceData.total}" : "Step \{TraceData.cursor + 1} of \{TraceData.total}"; color: Theme.text; font-size: 0.8125rem; horizontal-stretch: 0; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; min-width: 0px; }
-                        HorizontalLayout {
-                            horizontal-stretch: 0; spacing: 0.125rem;
-                            if !root.narrow: Rectangle { width: 1px; background: Theme.line; }
-                            Text { text: "Find"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-                            LineEdit { width: 5.5rem; font-size: 0.75rem; text <=> TraceData.opcode-filter; accepted => { TraceLogic.next-opcode(self.text, true); } }
-                            ToolButton { text: "Prev"; dense: root.narrow; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, false); } }
-                            ToolButton { text: "Next"; dense: root.narrow; clicked => { TraceLogic.next-opcode(TraceData.opcode-filter, true); } }
-                            Rectangle { width: 1px; background: Theme.line; }
-                            if !root.narrow: Text { text: "Panes"; color: Theme.muted; font-size: 0.75rem; vertical-alignment: center; }
-                            DockTab { label: "Ops"; dense: root.narrow; min-width: self.preferred-width; selected: root.narrow ? TraceData.narrow-pane == 0 : TraceData.show-opcodes; clicked => { if root.narrow { TraceData.narrow-pane = TraceData.narrow-pane == 0 ? 2 : 0; } else { TraceData.show-opcodes = !TraceData.show-opcodes; } } }
-                            DockTab { label: "State"; dense: root.narrow; min-width: self.preferred-width; selected: root.narrow ? TraceData.narrow-pane == 1 : TraceData.show-state; clicked => { if root.narrow { TraceData.narrow-pane = TraceData.narrow-pane == 1 ? 2 : 1; } else { TraceData.show-state = !TraceData.show-state; } } }
-                            DockTab { label: "Console"; dense: root.narrow; min-width: self.preferred-width; selected: TraceData.show-console; clicked => { TraceData.show-console = !TraceData.show-console; } }
-                            DockTab { label: "Compact"; dense: root.narrow; min-width: self.preferred-width; selected: TraceData.compact; clicked => { TraceData.compact = !TraceData.compact; } }
-                            Text { text: root.narrow ? "\{TraceData.cursor + 1}/\{TraceData.total}" : "Step \{TraceData.cursor + 1} of \{TraceData.total}"; color: Theme.muted; font-family: "Cascadia Mono"; font-size: 0.75rem; vertical-alignment: center; }
-                        }
+                        if !root.narrow: Text { text: TraceData.title; font-size: 0.75rem; color: Theme.muted; horizontal-stretch: 0; min-width: 0px; max-width: 20rem; overflow: elide; vertical-alignment: center; }
+                        ToolButton { y: (parent.height - self.height) / 2; text: "View"; opens-menu: true; dense: root.narrow; accessible-label: "Debugger view"; clicked => { root.open("view", self.absolute-position.x, self.absolute-position.y + self.height); } }
                     }
                     }
                 }
@@ -664,5 +674,21 @@ export component TraceDebugger inherits Rectangle {
                 }
             }
         }
+    }
+    if root.menu == "more": MenuBox {
+        at-x: root.menu-x; at-y: root.menu-y; menu-width: 21rem;
+        closed => { root.done(); }
+        MenuChoice { label: "← Into"; shortcut: "Ctrl+F11"; hint: "The previous source line, wherever it ran"; clicked => { root.done(); TraceLogic.navigate("step-back"); } }
+        MenuChoice { label: "← Out"; shortcut: "Ctrl+Shift+F11"; hint: "Back to the step that called this function"; clicked => { root.done(); TraceLogic.navigate("finish-back"); } }
+        MenuChoice { label: "Step instruction"; shortcut: "F7"; hint: "Exactly one EVM instruction forward"; clicked => { root.done(); TraceLogic.navigate("op"); } }
+        MenuChoice { label: "← Instruction"; shortcut: "F8"; hint: "Exactly one EVM instruction back"; clicked => { root.done(); TraceLogic.navigate("op-back"); } }
+    }
+    if root.menu == "view": MenuBox {
+        at-x: root.width; at-y: root.menu-y; menu-width: 21rem;
+        closed => { root.done(); }
+        MenuChoice { label: "Opcodes"; hint: TraceData.ops-docked ? "In a panel of its own" : "Instructions with pc and gas, and Find"; checked: root.counts-shown; enabled: !TraceData.ops-docked; clicked => { if root.narrow { TraceData.narrow-pane = TraceData.narrow-pane == 0 ? 2 : 0; } else { TraceData.show-opcodes = !TraceData.show-opcodes; } root.done(); } }
+        MenuChoice { label: "State"; hint: TraceData.state-docked ? "In a panel of its own" : "Variables, stack, memory, storage, calls and gas"; checked: TraceData.state-docked || root.state-shown; enabled: !TraceData.state-docked; clicked => { if root.narrow { TraceData.narrow-pane = TraceData.narrow-pane == 1 ? 2 : 1; } else { TraceData.show-state = !TraceData.show-state; } root.done(); } }
+        MenuChoice { label: "Console"; hint: TraceData.console-docked ? "In a panel of its own" : "Type debugger commands"; checked: TraceData.console-docked || TraceData.show-console; enabled: !TraceData.console-docked; clicked => { TraceData.show-console = !TraceData.show-console; root.done(); } }
+        MenuChoice { label: "Compact"; hint: "Smaller rows, for small windows"; checked: TraceData.compact; clicked => { TraceData.compact = !TraceData.compact; root.done(); } }
     }
 }

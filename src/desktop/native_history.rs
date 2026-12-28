@@ -201,7 +201,7 @@ pub fn repeat(state: &mut DesktopState, entry: &Entry) -> Result<String, String>
     view.value_unit = 0;
     view.value_error.clear();
     view.reverted_call = None;
-    view.call_status = format!("Request refilled from history ({}). Press {} to run it again.", history::when(entry.time), if entry.kind == "send" { "Send" } else { "Read / Simulate" });
+    view.call_status = format!("Request refilled from history ({}). Press {} to run it again.", history::when(entry.time), if entry.kind == "send" { "Send" } else { "Read or Try without sending" });
     view.revision = view.revision.wrapping_add(1);
     state.view_revision = state.view_revision.wrapping_add(1);
     state.restore_contract_view();

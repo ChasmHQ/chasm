@@ -1527,6 +1527,10 @@ pub fn render(ui: &MainWindow, state: &DesktopState) {
         Some(location) => format!("{}:{}  pc {}  {}", location.file, location.line, step.pc, step.op),
         None => format!("pc {}  {}  (no source for {})", step.pc, step.op, short(&step.address)),
     }.into());
+    data.set_place(match &location {
+        Some(location) => format!("{}:{}", location.file, location.line),
+        None => format!("no source for {}", short(&step.address)),
+    }.into());
     data.set_summary(format!(
         "{}  gas used {}  {} steps{}{}",
         if session.failed { "REVERTED" } else { "success" },

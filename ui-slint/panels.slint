@@ -140,7 +140,7 @@ export component PanelDragHandle inherits Rectangle {
     callback clicked();
     min-width: 0px;
     background: PanelData.dragging && PanelData.drag-pane == root.pane-id ? Theme.selected : transparent;
-    if !root.icon-only: Text { text: root.label; color: Theme.text; font-size: 0.75rem; font-weight: 600; vertical-alignment: center; overflow: elide; accessible-role: none; }
+    if !root.icon-only: Text { x: Theme.pad; width: max(0px, parent.width - Theme.pad); text: root.label; color: Theme.text; font-size: 0.75rem; font-weight: 600; vertical-alignment: center; overflow: elide; accessible-role: none; }
     if root.icon-only: Image {
         source: root.icon;
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
@@ -189,15 +189,20 @@ export component PanelHeader inherits Rectangle {
     // Compact headers keep only the menu button; Undock and Hide move into it so
     // tabs sharing a narrow header keep their labels.
     in property <bool> compact: false;
+    // The pane under this header has the pointer.
+    in property <bool> pointed: false;
+    // Buttons stay reachable by keyboard; they are only drawn when they can be of use.
+    private property <float> tools: root.floating || root.pointed || position-button.has-focus || root.edge-focus ? 1 : 0;
+    private property <bool> edge-focus: false;
     height: Theme.tab-height;
     min-width: 0px;
     background: Theme.panel;
     HorizontalLayout {
         spacing: 0.25rem;
         PanelDragHandle { label: root.title; pane-id: root.pane-id; draggable: !root.floating; horizontal-stretch: 1; }
-        if !root.compact: IconButton { icon: root.floating ? @image-url("icons/panel-dock.svg") : @image-url("icons/panel-float.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked; label: root.floating ? "Dock panel" : "Undock panel"; clicked => { if root.floating { PanelLogic.dock(root.pane-id, -1); } else { PanelLogic.float(root.pane-id); } } }
-        position-button := IconButton { icon: @image-url("icons/panel-position.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked; label: "Panel position"; clicked => { positions.show(); } }
-        if !root.compact: IconButton { icon: @image-url("icons/panel-hide.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked && root.pane-id != "debug_code"; label: "Hide panel"; clicked => { PanelLogic.hide(root.pane-id); } }
+        if !root.compact: IconButton { opacity: root.tools; changed has-focus => { root.edge-focus = self.has-focus; } icon: root.floating ? @image-url("icons/panel-dock.svg") : @image-url("icons/panel-float.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked; label: root.floating ? "Dock panel" : "Undock panel"; clicked => { if root.floating { PanelLogic.dock(root.pane-id, -1); } else { PanelLogic.float(root.pane-id); } } }
+        position-button := IconButton { opacity: root.tools; icon: @image-url("icons/panel-position.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked; label: "Panel position"; clicked => { positions.show(); } }
+        if !root.compact: IconButton { opacity: root.tools; changed has-focus => { root.edge-focus = self.has-focus; } icon: @image-url("icons/panel-hide.svg"); icon-only: true; show-tooltip: true; enabled: !PanelData.blocked && root.pane-id != "debug_code"; label: "Hide panel"; clicked => { PanelLogic.hide(root.pane-id); } }
     }
     positions := PopupWindow {
         x: max(0px, position-button.x + position-button.width - self.width);

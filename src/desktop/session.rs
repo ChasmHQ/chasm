@@ -218,6 +218,8 @@ pub struct DesktopState {
     pub submenu: i32,
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
+    /// Width of the main window in logical pixels, before zoom.
+    pub window_width: f32,
     pub sidebar_drag: Option<(f32, f32)>,
     pub log_filter: String,
     pub zoom: f32,
@@ -427,6 +429,7 @@ impl DesktopState {
             submenu: 0,
             sidebar_width: 250.0,
             sidebar_collapsed: false,
+            window_width: 1360.0,
             sidebar_drag: None,
             log_filter: String::new(),
             zoom,
@@ -1086,7 +1089,6 @@ impl DesktopState {
                 4 => 1,
                 5 => 2,
                 6 => 3,
-                7 => 3,
                 _ => 0,
             };
             self.active_document = index;
@@ -1101,10 +1103,16 @@ impl DesktopState {
         }
     }
 
+    /// Too narrow for the sidebar, a request and a result side by side.
+    pub fn narrow(&self) -> bool {
+        self.window_width / self.zoom.max(0.1) < 1100.0
+    }
+
     pub fn close_document(&mut self, index: i32) {
         if (index as usize) >= self.documents.len() {
             return;
         }
+        let activity = self.activity;
         let removed = self.documents.remove(index as usize);
         if self.last_contracts_document.as_deref() == Some(removed.id.as_str()) {
             self.last_contracts_document = None;
@@ -1120,6 +1128,9 @@ impl DesktopState {
         }
         if self.documents.is_empty() {
             self.view_revision = self.view_revision.wrapping_add(1);
+        } else if activity == 0 && self.activity != 0 {
+            // Closing a contract must not switch to another page.
+            self.open_activity(0);
         }
     }
 

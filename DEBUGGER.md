@@ -4,9 +4,8 @@ In the **Debugger** sidebar, choose **Last transaction or call** or **Choose a t
 
 ## Open something to debug
 
-- **After a Send or Simulate:** in the contract's Response pane, press
-  **Debug steps**. It uses the result belonging to that pane's document, even
-  when another tab is active; a changed or closed result is refused.
+- **After a call:** in the contract's Result pane, press **Debug**. It uses
+  the result belonging to that pane's contract, even when another one is open; a changed or closed result is refused.
 - **After a Send that reverted before broadcast:** under the request, press
   **Debug this call**. The captured call is replayed as the same sender; a
   failing source line is shown only when the recorded code matches a source map.
@@ -107,14 +106,14 @@ trace ends there.
   Continue and Back stop when execution reaches that line.
 - With the Opcodes pane open, a number such as `36×` beside a line counts the EVM instructions that ran for it, not how often the line was called.
 - Leaving a function stops on its closing `}`. A breakpoint on the `function` line stops once per call.
-- **Find** jumps to the next or previous step with an opcode, for example
+- **Find**, above the opcode list, jumps to the next or previous step with an opcode, for example
   `SSTORE`, `CALL`, `LOG2` or `REVERT`.
 
 ## Layout
 
 - Drag the bars between Source, Opcodes and State, and above the Console, to resize them. With a bar focused, the arrow keys move it in 20 px steps.
-- **Panes** in the second toolbar row hides or shows Opcodes, State and Console.
-- **Compact** uses smaller rows and fonts for small windows.
+- The toolbar has the steps used most. **More** has the reverse steps into and out and the single instructions; every key works without opening it. Hover a button to see its key.
+- **View** shows or hides Opcodes, State and Console, and has **Compact**, with smaller rows for small windows. Opcodes are hidden at first. While they show, *Step instruction* is in the toolbar.
 - **Float** and **Dock** on the Opcodes, State and Console headers move a pane out of the view: into its own window, or into a dock zone next to the source. It then moves, stacks and maximizes like any other pane, and the place is saved with the layout. Closing a floating panel window returns it to the previous dock; **Hide panel** hides it instead. If a pending operation blocks docking, the floating panel remains open and a notice explains why. Use Panels or Reset layout to show a hidden panel again. Native window minimize is a separate OS action.
 - Splitters expose an accessible slider name and value and support arrow keys along their resizing axis. Blocked splitters ignore pointer, keyboard and accessibility actions. Slint's native tooltip is hover-triggered; keyboard-focus tooltip visibility and screen-reader behavior have not yet been verified in a native Windows session. An ignored Windows UI Automation fixture is available to check the production controls in a contained test child, but the native UIA fixture has not been run. It requires explicit opt-in and a dedicated interactive test session, not the user's active desktop. Compiling it does not establish that Windows UIA or a screen reader exposed the controls correctly. The separate synthetic accessibility metadata test `accessible_panel_controls_expose_state_and_guard_actions` requires `SLINT_EMIT_DEBUG_INFO=1` at build time and a rebuilt test binary; setting it only when running the test does not supply Slint element metadata. Neither fixture's result was verified for this documentation update.
 
@@ -242,7 +241,7 @@ panes were hidden or arranged before.
    run cannot start, the reason, such as a compile error, shows under the button. *Saved
    capture* and *Built-in example* are the other two tabs of the form.
 2. **While it is paused** the code is in the middle, *Variables*, *State* and *Session* are on
-   the right and the console is below. The toolbar says where it stopped.
+   the right and the console is below. The line under the toolbar says where it stopped.
 3. **Stop and close** ends the run and returns to the form, with your choices kept. Saved
    captures are not deleted.
 
